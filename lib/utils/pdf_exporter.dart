@@ -6,6 +6,7 @@ import 'dart:io';
 import 'package:share_plus/share_plus.dart';
 import 'package:path_provider/path_provider.dart';
 import '../../data/models/note_model.dart' as model;
+import 'package:pdfx/pdfx.dart' as pdfx;
 
 class NoteExporter {
   static Future<void> exportNoteToPdf(model.Note note) async {
@@ -15,8 +16,34 @@ class NoteExporter {
     // We used 800 x 1131 in Flutter. Scale factor:
     final scale = 595.0 / 800.0;
 
-    // We have 5 A4 pages vertically
-    for (int i = 0; i < 5; i++) {
+    int pageCount = 5;
+    List<pw.Image> bgImages = [];
+
+    if (note.pdfPath != null) {
+      try {
+        final pdfDoc = await pdfx.PdfDocument.openFile(note.pdfPath!);
+        pageCount = pdfDoc.pagesCount;
+        
+        for (int i = 1; i <= pageCount; i++) {
+          final page = await pdfDoc.getPage(i);
+          // Render to 2x resolution for better quality
+          final pageImage = await page.render(
+            width: page.width * 2, 
+            height: page.height * 2,
+            format: pdfx.PdfPageImageFormat.jpeg,
+          );
+          if (pageImage != null) {
+            bgImages.add(pw.Image(pw.MemoryImage(pageImage.bytes)));
+          }
+          await page.close();
+        }
+      } catch (e) {
+        print("Error rendering PDF background: $e");
+      }
+    }
+
+    // We have either 5 empty A4 pages or the PDF's pages
+    for (int i = 0; i < pageCount; i++) {
       pdf.addPage(
         pw.Page(
           pageFormat: PdfPageFormat.a4,
@@ -25,11 +52,21 @@ class NoteExporter {
 
             return pw.FullPage(
               ignoreMargins: true,
-              child: pw.ClipRect(
-                child: pw.Transform.translate(
-                  offset: PdfPoint(0, -pageOffsetY),
-                  child: pw.Stack(
-                    children: [
+              child: pw.Stack(
+                children: [
+                  // Draw Background PDF Page
+                  if (bgImages.isNotEmpty && i < bgImages.length)
+                    pw.Positioned.fill(
+                      child: bgImages[i],
+                    ),
+                  
+                  // Draw Strokes and Texts on top
+                  pw.Positioned.fill(
+                    child: pw.ClipRect(
+                      child: pw.Transform.translate(
+                        offset: PdfPoint(0, -pageOffsetY),
+                        child: pw.Stack(
+                          children: [
                       // Draw Strokes
                       pw.CustomPaint(
                         size: const PdfPoint(595, 842 * 5),
@@ -96,8 +133,11 @@ class NoteExporter {
                   ),
                 ),
               ),
-            );
-          },
+            ),
+          ],
+        ),
+      );
+    },
         ),
       );
     }

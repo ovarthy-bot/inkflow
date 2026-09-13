@@ -48,6 +48,7 @@ dependencies:
   google_mlkit_digital_ink_recognition: ^0.16.1
   file_picker: ^12.3.0
   pdfx: ^2.11.0
+  permission_handler: ^13.0.2
 
 dev_dependencies:
   flutter_test:

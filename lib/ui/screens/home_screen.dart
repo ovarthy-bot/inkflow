@@ -7,6 +7,7 @@ import 'canvas_screen.dart';
 import 'settings_screen.dart';
 import '../../utils/pdf_exporter.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:permission_handler/permission_handler.dart';
 
 class HomeScreen extends ConsumerStatefulWidget {
   const HomeScreen({super.key});
@@ -18,6 +19,22 @@ class HomeScreen extends ConsumerStatefulWidget {
 class _HomeScreenState extends ConsumerState<HomeScreen> {
   final TextEditingController _searchController = TextEditingController();
   String _searchQuery = '';
+  final Set<String> _selectedNotes = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _checkPermissions();
+  }
+
+  Future<void> _checkPermissions() async {
+    // Request commonly needed permissions on startup
+    await [
+      Permission.notification,
+      Permission.storage,
+      Permission.photos,
+    ].request();
+  }
 
   @override
   void dispose() {
@@ -44,50 +61,92 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     }).toList();
 
     return Scaffold(
-      appBar: AppBar(
-        title: _buildSearchBar(),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.picture_as_pdf),
-            tooltip: 'PDF İçe Aktar',
-            onPressed: () async {
-              final file = await FilePicker.pickFile(
-                type: FileType.custom,
-                allowedExtensions: ['pdf'],
-              );
-              
-              if (file != null && file.path != null) {
-                final newNote = Note(
-                  id: DateTime.now().millisecondsSinceEpoch.toString(),
-                  title: file.name,
-                  strokes: [],
-                  lastModified: DateTime.now(),
-                  pdfPath: file.path,
-                );
-                ref.read(notesProvider.notifier).addNote(newNote);
-                if (mounted) {
-                  Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                      builder: (context) => CanvasScreen(note: newNote),
-                    ),
-                  );
-                }
-              }
-            },
-          ),
-          IconButton(
-            icon: const Icon(Icons.settings),
-            tooltip: 'Ayarlar',
-            onPressed: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(builder: (context) => const SettingsScreen()),
-              );
-            },
-          ),
-        ],
-      ),
+      appBar: _selectedNotes.isNotEmpty
+          ? AppBar(
+              title: Text('${_selectedNotes.length} Seçili'),
+              leading: IconButton(
+                icon: const Icon(Icons.close),
+                onPressed: () => setState(() => _selectedNotes.clear()),
+              ),
+              actions: [
+                IconButton(
+                  icon: const Icon(Icons.picture_as_pdf),
+                  tooltip: 'Toplu PDF Paylaş',
+                  onPressed: () async {
+                    for (final id in _selectedNotes) {
+                       final note = allNotes.firstWhere((n) => n.id == id);
+                       await NoteExporter.exportNoteToPdf(note);
+                    }
+                    setState(() => _selectedNotes.clear());
+                  },
+                ),
+                IconButton(
+                  icon: const Icon(Icons.text_snippet),
+                  tooltip: 'Toplu Metin Paylaş',
+                  onPressed: () async {
+                    for (final id in _selectedNotes) {
+                       final note = allNotes.firstWhere((n) => n.id == id);
+                       await NoteExporter.exportNoteToText(note);
+                    }
+                    setState(() => _selectedNotes.clear());
+                  },
+                ),
+                IconButton(
+                  icon: const Icon(Icons.delete, color: Colors.red),
+                  tooltip: 'Toplu Sil',
+                  onPressed: () {
+                    for (final id in _selectedNotes) {
+                      ref.read(notesProvider.notifier).deleteNote(id);
+                    }
+                    setState(() => _selectedNotes.clear());
+                  },
+                ),
+              ],
+            )
+          : AppBar(
+              title: _buildSearchBar(),
+              actions: [
+                IconButton(
+                  icon: const Icon(Icons.picture_as_pdf),
+                  tooltip: 'PDF İçe Aktar',
+                  onPressed: () async {
+                    final file = await FilePicker.pickFile(
+                      type: FileType.custom,
+                      allowedExtensions: ['pdf'],
+                    );
+                    
+                    if (file != null && file.path != null) {
+                      final newNote = Note(
+                        id: DateTime.now().millisecondsSinceEpoch.toString(),
+                        title: file.name,
+                        strokes: [],
+                        lastModified: DateTime.now(),
+                        pdfPath: file.path,
+                      );
+                      ref.read(notesProvider.notifier).addNote(newNote);
+                      if (mounted) {
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (context) => CanvasScreen(note: newNote),
+                          ),
+                        );
+                      }
+                    }
+                  },
+                ),
+                IconButton(
+                  icon: const Icon(Icons.settings),
+                  tooltip: 'Ayarlar',
+                  onPressed: () {
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(builder: (context) => const SettingsScreen()),
+                    );
+                  },
+                ),
+              ],
+            ),
       body: filteredNotes.isEmpty
           ? const Center(child: Text('Not bulunamadı. Yeni bir not oluşturun!'))
           : GridView.builder(
@@ -101,10 +160,34 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               itemCount: filteredNotes.length,
               itemBuilder: (context, index) {
                 final note = filteredNotes[index];
+                final isSelected = _selectedNotes.contains(note.id);
                 return _NoteCard(
                   note: note,
-                  onDelete: () {
-                    ref.read(notesProvider.notifier).deleteNote(note.id);
+                  isSelected: isSelected,
+                  onTap: () {
+                    if (_selectedNotes.isNotEmpty) {
+                      setState(() {
+                        if (isSelected) {
+                          _selectedNotes.remove(note.id);
+                        } else {
+                          _selectedNotes.add(note.id);
+                        }
+                      });
+                    } else {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (context) => CanvasScreen(note: note),
+                        ),
+                      );
+                    }
+                  },
+                  onLongPress: () {
+                    if (_selectedNotes.isEmpty) {
+                      setState(() {
+                        _selectedNotes.add(note.id);
+                      });
+                    }
                   },
                 );
               },
@@ -168,48 +251,16 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
 class _NoteCard extends StatelessWidget {
   final Note note;
-  final VoidCallback onDelete;
+  final bool isSelected;
+  final VoidCallback onTap;
+  final VoidCallback onLongPress;
   
-  const _NoteCard({required this.note, required this.onDelete});
-
-  void _showOptions(BuildContext context) {
-    showModalBottomSheet(
-      context: context,
-      builder: (context) {
-        return SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ListTile(
-                leading: const Icon(Icons.picture_as_pdf),
-                title: const Text('PDF Olarak Paylaş'),
-                onTap: () {
-                  Navigator.pop(context);
-                  NoteExporter.exportNoteToPdf(note);
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.text_snippet),
-                title: const Text('Metin Olarak Paylaş'),
-                onTap: () {
-                  Navigator.pop(context);
-                  NoteExporter.exportNoteToText(note);
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.delete, color: Colors.red),
-                title: const Text('Sil', style: TextStyle(color: Colors.red)),
-                onTap: () {
-                  Navigator.pop(context);
-                  onDelete();
-                },
-              ),
-            ],
-          ),
-        );
-      },
-    );
-  }
+  const _NoteCard({
+    required this.note,
+    required this.isSelected,
+    required this.onTap,
+    required this.onLongPress,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -218,20 +269,21 @@ class _NoteCard extends StatelessWidget {
     return Card(
       elevation: 2,
       clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: isSelected 
+            ? BorderSide(color: theme.colorScheme.primary, width: 3) 
+            : BorderSide.none,
+      ),
       child: InkWell(
-        onTap: () {
-          Navigator.push(
-            context,
-            MaterialPageRoute(
-              builder: (context) => CanvasScreen(note: note),
-            ),
-          );
-        },
-        onLongPress: () => _showOptions(context),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
+        onTap: onTap,
+        onLongPress: onLongPress,
+        child: Stack(
           children: [
-            Expanded(
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(
               child: Container(
                 color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.3),
                 child: Padding(
@@ -288,6 +340,18 @@ class _NoteCard extends StatelessWidget {
                 ],
               ),
             ),
+              ],
+            ),
+            if (isSelected)
+              Positioned(
+                top: 8,
+                right: 8,
+                child: CircleAvatar(
+                  radius: 12,
+                  backgroundColor: theme.colorScheme.primary,
+                  child: const Icon(Icons.check, size: 16, color: Colors.white),
+                ),
+              ),
           ],
         ),
       ),

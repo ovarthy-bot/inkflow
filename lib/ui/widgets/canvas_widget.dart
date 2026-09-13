@@ -3,6 +3,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:perfect_freehand/perfect_freehand.dart';
 import 'package:flutter/services.dart';
+import 'package:file_picker/file_picker.dart';
 import '../../providers/note_providers.dart';
 import '../../providers/settings_provider.dart';
 import '../../data/models/note_model.dart' as model;
@@ -56,6 +57,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
 
   PdfController? _pdfController;
   bool _hasPdf = false;
+  int _pdfPageCount = 1;
   
   final TransformationController _transformationController = TransformationController();
 
@@ -68,9 +70,37 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
   void _initPdfController(String pdfPath) {
     if (_pdfController == null) {
       _hasPdf = true;
+      final docFuture = PdfDocument.openFile(pdfPath);
       _pdfController = PdfController(
-        document: PdfDocument.openFile(pdfPath),
+        document: docFuture,
       );
+      docFuture.then((doc) {
+        if (mounted) {
+          setState(() {
+            _pdfPageCount = doc.pagesCount;
+          });
+        }
+      }).catchError((_) {});
+    }
+  }
+
+  Future<void> _importPdf(model.Note activeNote) async {
+    final file = await FilePicker.pickFile(
+      type: FileType.custom,
+      allowedExtensions: ['pdf'],
+    );
+    if (file != null && file.path != null) {
+      setState(() {
+        activeNote.pdfPath = file.path;
+        activeNote.lastModified = DateTime.now();
+        // Reset old controller
+        _pdfController?.dispose();
+        _pdfController = null;
+        _hasPdf = false;
+        _pdfPageCount = 1;
+      });
+      ref.read(notesProvider.notifier).updateNote(activeNote);
+      _initPdfController(file.path!);
     }
   }
 
@@ -168,7 +198,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                   child: Center(
                     child: Container(
                       width: 800,
-                      height: 1131, // 1 A4 page initially (can be scaled/panned infinitely)
+                      height: 1131.0 * (_hasPdf ? _pdfPageCount : 1), // Dynamically scale height based on PDF pages
                       color: canvasBackgroundColor,
                       child: ClipRect(
                         child: LayoutBuilder(
@@ -184,7 +214,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                               constrained: false,
                               child: SizedBox(
                                 width: 800,
-                                height: 1131,
+                                height: 1131.0 * (_hasPdf ? _pdfPageCount : 1),
                                 child: RawGestureDetector(
                                   gestures: {
                                     StylusDrawingGestureRecognizer: GestureRecognizerFactoryWithHandlers<StylusDrawingGestureRecognizer>(
@@ -349,7 +379,9 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                           fontFamily: 'Calibri',
                           fontWeight: textData.isBold ? FontWeight.bold : FontWeight.normal,
                           fontSize: textData.fontSize,
-                          color: Color(textData.colorValue),
+                          color: (canvasBackgroundColor == Colors.black && textData.colorValue == Colors.black.value)
+                              ? Colors.white
+                              : Color(textData.colorValue),
                         ),
                         decoration: const InputDecoration(
                           border: InputBorder.none,
@@ -383,7 +415,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                         fontWeight: textData.isBold ? FontWeight.bold : FontWeight.normal,
                         fontSize: textData.fontSize,
                         color: (canvasBackgroundColor == Colors.black && textData.colorValue == Colors.black.value)
-                            ? Colors.grey.shade600
+                            ? Colors.white
                             : Color(textData.colorValue),
                       ),
                     ),
@@ -623,7 +655,21 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
 
                 const SizedBox(width: 24),
 
-                const SizedBox(width: 24),
+                // PDF Import
+                IconButton(
+                  icon: const Icon(Icons.picture_as_pdf),
+                  color: theme.colorScheme.onSurfaceVariant,
+                  tooltip: 'PDF İçe Aktar',
+                  onPressed: () async {
+                    // Need to import file_picker
+                    // The import is missing in this file maybe? We should add it if missing.
+                    // Wait, let's just trigger a method or import it at the top.
+                    // I will add _importPdf() method below.
+                    _importPdf(activeNote);
+                  },
+                ),
+
+                const SizedBox(width: 8),
                 
                 // Undo / Redo (Moved to end)
                 IconButton(
@@ -841,7 +887,7 @@ class StrokePainter extends CustomPainter {
     
     Color finalColor = Color(textData.colorValue);
     if (backgroundColor == Colors.black && finalColor == Colors.black) {
-      finalColor = Colors.grey.shade600;
+      finalColor = Colors.white;
     }
     
     final textSpan = TextSpan(
@@ -892,9 +938,9 @@ class StrokePainter extends CustomPainter {
 
     Color finalColor = Color(strokeData.colorValue);
     
-    // Smart Color: if background is AMOLED Black and stroke is Black, render as grey
+    // Smart Color: if background is AMOLED Black and stroke is Black, render as white
     if (backgroundColor == Colors.black && finalColor == Colors.black) {
-      finalColor = Colors.grey.shade600;
+      finalColor = Colors.white;
     }
 
     final paint = Paint()
