@@ -56,6 +56,11 @@ class SPenReceiver : BroadcastReceiver() {
             return
         }
 
+        if (MainActivity.isAppForeground) {
+            Log.d(TAG, "App is already active, ignoring S-Pen remove in receiver")
+            return
+        }
+
         Log.d(TAG, "SPEN_REMOVED — attempting to launch InkFlow memo")
 
         val pendingResult = goAsync()

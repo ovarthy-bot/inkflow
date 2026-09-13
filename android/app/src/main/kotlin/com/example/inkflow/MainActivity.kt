@@ -26,6 +26,17 @@ class MainActivity : FlutterActivity() {
 
     companion object {
         private const val REQUEST_NOTIFICATION_PERMISSION = 1001
+        var isAppForeground = false
+    }
+
+    override fun onStart() {
+        super.onStart()
+        isAppForeground = true
+    }
+
+    override fun onStop() {
+        super.onStop()
+        isAppForeground = false
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -113,7 +124,13 @@ class MainActivity : FlutterActivity() {
         setIntent(intent)
 
         if (intent.getBooleanExtra("isSPenLaunch", false)) {
-            Log.d(TAG, "onNewIntent: SPen launch received (app already running)")
+            Log.d(TAG, "onNewIntent: SPen launch received")
+
+            if (isAppForeground) {
+                Log.d(TAG, "App is already active, ignoring S-Pen remove")
+                intent.removeExtra("isSPenLaunch")
+                return
+            }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                 setShowWhenLocked(true)

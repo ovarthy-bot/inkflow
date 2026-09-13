@@ -45,6 +45,9 @@ dependencies:
   pdf: ^3.13.0
   printing: ^5.15.0
   share_plus: ^13.3.0
+  google_mlkit_digital_ink_recognition: ^0.16.1
+  file_picker: ^12.3.0
+  pdfx: ^2.11.0
 
 dev_dependencies:
   flutter_test:

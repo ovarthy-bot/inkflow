@@ -21,6 +21,9 @@ class Note extends HiveObject {
   @HiveField(5)
   List<TextData> texts;
 
+  @HiveField(6)
+  String? pdfPath;
+
   Note({
     required this.id,
     this.title = '',
@@ -28,6 +31,7 @@ class Note extends HiveObject {
     required this.lastModified,
     List<StrokeData>? strokes,
     List<TextData>? texts,
+    this.pdfPath,
   }) : strokes = strokes ?? [],
        texts = texts ?? [];
 
@@ -38,6 +42,7 @@ class Note extends HiveObject {
     'lastModified': lastModified.toIso8601String(),
     'strokes': strokes.map((s) => s.toJson()).toList(),
     'texts': texts.map((t) => t.toJson()).toList(),
+    'pdfPath': pdfPath,
   };
 
   factory Note.fromJson(Map<String, dynamic> json) => Note(
@@ -51,6 +56,7 @@ class Note extends HiveObject {
     texts: (json['texts'] as List<dynamic>?)
         ?.map((t) => TextData.fromJson(t as Map<String, dynamic>))
         .toList() ?? [],
+    pdfPath: json['pdfPath'],
   );
 }
 
@@ -103,18 +109,23 @@ class OffsetData {
   @HiveField(2)
   final double pressure;
 
-  OffsetData(this.dx, this.dy, [this.pressure = 1.0]);
+  @HiveField(3)
+  final int? timeMs;
+
+  OffsetData(this.dx, this.dy, [this.pressure = 1.0, this.timeMs]);
 
   Map<String, dynamic> toJson() => {
     'dx': dx,
     'dy': dy,
     'pressure': pressure,
+    'timeMs': timeMs,
   };
 
   factory OffsetData.fromJson(Map<String, dynamic> json) => OffsetData(
     (json['dx'] as num).toDouble(),
     (json['dy'] as num).toDouble(),
     (json['pressure'] as num?)?.toDouble() ?? 1.0,
+    json['timeMs'] as int?,
   );
 }
 
@@ -132,6 +143,7 @@ class NoteAdapter extends TypeAdapter<Note> {
       lastModified: DateTime.fromMillisecondsSinceEpoch(reader.readInt()),
       strokes: List<StrokeData>.from(reader.readList().cast<StrokeData>()),
       texts: reader.availableBytes > 0 ? List<TextData>.from(reader.readList().cast<TextData>()) : [],
+      pdfPath: reader.availableBytes > 0 ? reader.readString() : null,
     );
   }
 
@@ -143,6 +155,9 @@ class NoteAdapter extends TypeAdapter<Note> {
     writer.writeInt(obj.lastModified.millisecondsSinceEpoch);
     writer.writeList(obj.strokes);
     writer.writeList(obj.texts);
+    if (obj.pdfPath != null) {
+      writer.writeString(obj.pdfPath!);
+    }
   }
 }
 
@@ -179,14 +194,20 @@ class OffsetDataAdapter extends TypeAdapter<OffsetData> {
       final dx = reader.readDouble();
       final dy = reader.readDouble();
       double pressure = 1.0;
+      int? timeMs;
       if (reader.availableBytes > 0) {
         try {
           pressure = reader.readDouble();
         } catch (_) {}
       }
-      return OffsetData(dx, dy, pressure);
+      if (reader.availableBytes > 0) {
+        try {
+          timeMs = reader.readInt();
+        } catch (_) {}
+      }
+      return OffsetData(dx, dy, pressure, timeMs);
     } catch (e) {
-      return OffsetData(0, 0, 1.0);
+      return OffsetData(0, 0, 1.0, null);
     }
   }
 
@@ -195,6 +216,9 @@ class OffsetDataAdapter extends TypeAdapter<OffsetData> {
     writer.writeDouble(obj.dx);
     writer.writeDouble(obj.dy);
     writer.writeDouble(obj.pressure);
+    if (obj.timeMs != null) {
+      writer.writeInt(obj.timeMs!);
+    }
   }
 }
 

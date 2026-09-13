@@ -5,18 +5,77 @@ import '../../data/models/note_model.dart';
 import '../widgets/canvas_widget.dart';
 import 'canvas_screen.dart';
 import 'settings_screen.dart';
+import '../../utils/pdf_exporter.dart';
+import 'package:file_picker/file_picker.dart';
 
-class HomeScreen extends ConsumerWidget {
+class HomeScreen extends ConsumerStatefulWidget {
   const HomeScreen({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final notes = ref.watch(notesProvider);
+  ConsumerState<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends ConsumerState<HomeScreen> {
+  final TextEditingController _searchController = TextEditingController();
+  String _searchQuery = '';
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // Tüm notları al ve tarihe göre yeniden eskiye sırala
+    final allNotes = ref.watch(notesProvider).toList()
+      ..sort((a, b) => b.lastModified.compareTo(a.lastModified));
+
+    // Arama filtresi: Başlıkta veya içerikte (metinler veya OCR content) arama yap
+    final filteredNotes = allNotes.where((note) {
+      if (_searchQuery.isEmpty) return true;
+      
+      final query = _searchQuery.toLowerCase();
+      final titleMatch = note.title.toLowerCase().contains(query);
+      final textMatch = note.texts.any((t) => t.text.toLowerCase().contains(query));
+      final contentMatch = note.content.toLowerCase().contains(query);
+      
+      return titleMatch || textMatch || contentMatch;
+    }).toList();
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('InkFlow Notes'),
+        title: _buildSearchBar(),
         actions: [
+          IconButton(
+            icon: const Icon(Icons.picture_as_pdf),
+            tooltip: 'PDF İçe Aktar',
+            onPressed: () async {
+              final file = await FilePicker.pickFile(
+                type: FileType.custom,
+                allowedExtensions: ['pdf'],
+              );
+              
+              if (file != null && file.path != null) {
+                final newNote = Note(
+                  id: DateTime.now().millisecondsSinceEpoch.toString(),
+                  title: file.name,
+                  strokes: [],
+                  lastModified: DateTime.now(),
+                  pdfPath: file.path,
+                );
+                ref.read(notesProvider.notifier).addNote(newNote);
+                if (mounted) {
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (context) => CanvasScreen(note: newNote),
+                    ),
+                  );
+                }
+              }
+            },
+          ),
           IconButton(
             icon: const Icon(Icons.settings),
             tooltip: 'Ayarlar',
@@ -29,8 +88,8 @@ class HomeScreen extends ConsumerWidget {
           ),
         ],
       ),
-      body: notes.isEmpty
-          ? const Center(child: Text('Henüz not yok. Yeni bir not oluşturun!'))
+      body: filteredNotes.isEmpty
+          ? const Center(child: Text('Not bulunamadı. Yeni bir not oluşturun!'))
           : GridView.builder(
               padding: const EdgeInsets.all(16),
               gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
@@ -39,10 +98,15 @@ class HomeScreen extends ConsumerWidget {
                 crossAxisSpacing: 16,
                 mainAxisSpacing: 16,
               ),
-              itemCount: notes.length,
+              itemCount: filteredNotes.length,
               itemBuilder: (context, index) {
-                final note = notes[index];
-                return _NoteCard(note: note);
+                final note = filteredNotes[index];
+                return _NoteCard(
+                  note: note,
+                  onDelete: () {
+                    ref.read(notesProvider.notifier).deleteNote(note.id);
+                  },
+                );
               },
             ),
       floatingActionButton: FloatingActionButton(
@@ -65,11 +129,87 @@ class HomeScreen extends ConsumerWidget {
       ),
     );
   }
+
+  Widget _buildSearchBar() {
+    return Container(
+      height: 40,
+      decoration: BoxDecoration(
+        color: Theme.of(context).colorScheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: TextField(
+        controller: _searchController,
+        decoration: InputDecoration(
+          hintText: 'Notlarda ara (Metin ve El Yazısı)...',
+          prefixIcon: const Icon(Icons.search),
+          suffixIcon: _searchQuery.isNotEmpty
+              ? IconButton(
+                  icon: const Icon(Icons.clear, size: 20),
+                  onPressed: () {
+                    _searchController.clear();
+                    setState(() {
+                      _searchQuery = '';
+                    });
+                  },
+                )
+              : null,
+          border: InputBorder.none,
+          contentPadding: const EdgeInsets.symmetric(vertical: 10),
+        ),
+        onChanged: (value) {
+          setState(() {
+            _searchQuery = value;
+          });
+        },
+      ),
+    );
+  }
 }
 
 class _NoteCard extends StatelessWidget {
-  final note;
-  const _NoteCard({required this.note});
+  final Note note;
+  final VoidCallback onDelete;
+  
+  const _NoteCard({required this.note, required this.onDelete});
+
+  void _showOptions(BuildContext context) {
+    showModalBottomSheet(
+      context: context,
+      builder: (context) {
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                leading: const Icon(Icons.picture_as_pdf),
+                title: const Text('PDF Olarak Paylaş'),
+                onTap: () {
+                  Navigator.pop(context);
+                  NoteExporter.exportNoteToPdf(note);
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.text_snippet),
+                title: const Text('Metin Olarak Paylaş'),
+                onTap: () {
+                  Navigator.pop(context);
+                  NoteExporter.exportNoteToText(note);
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.delete, color: Colors.red),
+                title: const Text('Sil', style: TextStyle(color: Colors.red)),
+                onTap: () {
+                  Navigator.pop(context);
+                  onDelete();
+                },
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -87,6 +227,7 @@ class _NoteCard extends StatelessWidget {
             ),
           );
         },
+        onLongPress: () => _showOptions(context),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -127,7 +268,7 @@ class _NoteCard extends StatelessWidget {
               ),
             ),
             Padding(
-              padding: const EdgeInsets.all(12),
+               padding: const EdgeInsets.all(12),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [

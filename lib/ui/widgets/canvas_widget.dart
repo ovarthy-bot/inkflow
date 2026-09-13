@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import '../../providers/note_providers.dart';
 import '../../providers/settings_provider.dart';
 import '../../data/models/note_model.dart' as model;
+import 'package:pdfx/pdfx.dart';
 
 class CanvasWidget extends ConsumerStatefulWidget {
   final bool isMinimal;
@@ -33,7 +34,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
   
   String _debugPenState = "Waiting for pen..."; // For debugging Lenovo Pen
   
-  double _strokeSize = 5.0;
+  double _strokeSize = 2.0;
   double _eraserSize = 20.0;
   Color _selectedColor = Colors.black;
 
@@ -51,13 +52,26 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     Colors.red,
   ];
 
-  // Platform channel for native Windows barrel button detection
   static const _penChannel = MethodChannel('inkflow/pen_barrel');
+
+  PdfController? _pdfController;
+  bool _hasPdf = false;
+  
+  final TransformationController _transformationController = TransformationController();
 
   @override
   void initState() {
     super.initState();
     _penChannel.setMethodCallHandler(_handlePenChannel);
+  }
+
+  void _initPdfController(String pdfPath) {
+    if (_pdfController == null) {
+      _hasPdf = true;
+      _pdfController = PdfController(
+        document: PdfDocument.openFile(pdfPath),
+      );
+    }
   }
 
   @override
@@ -78,6 +92,8 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
       }
     }
     _textFocusNode.dispose();
+    _pdfController?.dispose();
+    _transformationController.dispose();
     _penChannel.setMethodCallHandler(null);
     super.dispose();
   }
@@ -117,6 +133,10 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
       );
     }
 
+    if (activeNote.pdfPath != null) {
+      _initPdfController(activeNote.pdfPath!);
+    }
+
     final settings = ref.watch(settingsProvider);
     final isTouchDrawingEnabled = settings.isTouchDrawingEnabled;
     final canvasBackgroundColor = settings.backgroundColor;
@@ -148,94 +168,128 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                   child: Center(
                     child: Container(
                       width: 800,
-                      height: 1131 * 5, // 5 A4 pages vertically
+                      height: 1131, // 1 A4 page initially (can be scaled/panned infinitely)
                       color: canvasBackgroundColor,
                       child: ClipRect(
                         child: LayoutBuilder(
                           builder: (context, constraints) {
                             final actualCanvasWidth = constraints.maxWidth;
-                            return Stack(
-                              children: [
-                                // 1. Background Grid Layer
-                                Positioned.fill(
-                                  child: RepaintBoundary(
-                                    child: CustomPaint(
-                                      painter: GridPainter(
-                                        gridColor: canvasBackgroundColor == Colors.black 
-                                            ? Colors.white12 
-                                            : Colors.black12,
+                            return InteractiveViewer(
+                              clipBehavior: Clip.none,
+                              transformationController: _transformationController,
+                              minScale: 0.1,
+                              maxScale: 20.0,
+                              boundaryMargin: const EdgeInsets.all(double.infinity),
+                              panEnabled: true, // Allow 1-finger pan for extremely smooth navigation
+                              constrained: false,
+                              child: SizedBox(
+                                width: 800,
+                                height: 1131,
+                                child: RawGestureDetector(
+                                  gestures: {
+                                    StylusDrawingGestureRecognizer: GestureRecognizerFactoryWithHandlers<StylusDrawingGestureRecognizer>(
+                                      () => StylusDrawingGestureRecognizer(
+                                        isTouchDrawingEnabled: ref.read(settingsProvider).isTouchDrawingEnabled,
+                                      ),
+                                      (instance) {},
+                                    ),
+                                  },
+                                  child: Stack(
+                                  children: [
+                                    // 0. PDF Background Layer
+                                    if (_hasPdf && _pdfController != null)
+                                      Positioned.fill(
+                                        child: IgnorePointer(
+                                          child: PdfView(
+                                            controller: _pdfController!,
+                                            scrollDirection: Axis.vertical,
+                                            physics: const NeverScrollableScrollPhysics(),
+                                            pageSnapping: false,
+                                          ),
+                                        ),
+                                      ),
+                                    // 1. Background Grid Layer
+                                    Positioned.fill(
+                                      child: RepaintBoundary(
+                                        child: CustomPaint(
+                                          painter: GridPainter(
+                                            gridColor: canvasBackgroundColor == Colors.black 
+                                                ? Colors.white12 
+                                                : Colors.black12,
+                                          ),
+                                        ),
                                       ),
                                     ),
-                                  ),
-                                ),
-                                // 2. Drawing Layer
-                                Positioned.fill(
-                                  child: RepaintBoundary(
-                                    child: Listener(
-                                      onPointerDown: (event) {
-                                        if (_activeEditingTextId != null) {
-                                          // Save current text
-                                          try {
-                                            final currentText = activeNote.texts.firstWhere((t) => t.id == _activeEditingTextId);
-                                            if (_textController.text.trim().isEmpty) {
-                                              activeNote.texts.remove(currentText);
-                                            } else {
-                                              currentText.text = _textController.text;
+                                    // 2. Drawing Layer
+                                    Positioned.fill(
+                                      child: RepaintBoundary(
+                                        child: Listener(
+                                          onPointerDown: (event) {
+                                            if (_activeEditingTextId != null) {
+                                              // Save current text
+                                              try {
+                                                final currentText = activeNote.texts.firstWhere((t) => t.id == _activeEditingTextId);
+                                                if (_textController.text.trim().isEmpty) {
+                                                  activeNote.texts.remove(currentText);
+                                                } else {
+                                                  currentText.text = _textController.text;
+                                                }
+                                                setState(() {
+                                                  _activeEditingTextId = null;
+                                                  activeNote.lastModified = DateTime.now();
+                                                });
+                                                ref.read(notesProvider.notifier).updateNote(activeNote);
+                                              } catch (_) {}
+                                            } else if (_isTextMode) {
+                                              _createNewText(event.localPosition, activeNote);
+                                              return;
                                             }
-                                            setState(() {
-                                              _activeEditingTextId = null;
-                                              activeNote.lastModified = DateTime.now();
-                                            });
-                                            ref.read(notesProvider.notifier).updateNote(activeNote);
-                                          } catch (_) {}
-                                        } else if (_isTextMode) {
-                                          _createNewText(event.localPosition, activeNote);
-                                          return;
-                                        }
-                                        
-                                        if (_isTextMode) return;
-                                        print('>>> POINTER DOWN | kind=${event.kind.name} | buttons=${event.buttons} | device=${event.device} | pressure=${event.pressure}');
-                                        _onPointerDown(event, activeNote);
-                                      },
-                                        onPointerMove: (event) {
-                                          // Log only first move to avoid spam
-                                          if (_currentStroke != null && _currentStroke!.points.length == 1) {
-                                            print('>>> POINTER MOVE | kind=${event.kind.name} | buttons=${event.buttons} | device=${event.device}');
-                                          }
-                                          _onPointerMove(event, activeNote);
-                                        },
-                                        onPointerUp: (event) {
-                                          print('>>> POINTER UP   | kind=${event.kind.name} | buttons=${event.buttons} | device=${event.device}');
-                                          _onPointerUp(event, activeNote);
-                                        },
-                                        onPointerCancel: (event) {
-                                          print('>>> POINTER CANCEL | kind=${event.kind.name} | buttons=${event.buttons}');
-                                          _onPointerUp(event, activeNote);
-                                        },
-                                        onPointerSignal: (event) {
-                                          print('>>> POINTER SIGNAL | type=${event.runtimeType} | kind=${event.kind.name} | buttons=${event.buttons}');
-                                        },
-                                        child: Container(
-                                          color: Colors.transparent, // Transparent to show grid
-                                          width: double.infinity,
-                                          height: double.infinity,
-                                          child: CustomPaint(
-                                            painter: StrokePainter(
-                                              strokes: activeNote.strokes,
-                                              currentStroke: _currentStroke,
-                                              backgroundColor: canvasBackgroundColor,
+                                            
+                                            if (_isTextMode) return;
+                                            print('>>> POINTER DOWN | kind=${event.kind.name} | buttons=${event.buttons} | device=${event.device} | pressure=${event.pressure}');
+                                            _onPointerDown(event, activeNote);
+                                          },
+                                          onPointerMove: (event) {
+                                            if (_currentStroke != null && _currentStroke!.points.length == 1) {
+                                              print('>>> POINTER MOVE | kind=${event.kind.name} | buttons=${event.buttons} | device=${event.device}');
+                                            }
+                                            _onPointerMove(event, activeNote);
+                                          },
+                                          onPointerUp: (event) {
+                                            print('>>> POINTER UP   | kind=${event.kind.name} | buttons=${event.buttons} | device=${event.device}');
+                                            _onPointerUp(event, activeNote);
+                                          },
+                                          onPointerCancel: (event) {
+                                            print('>>> POINTER CANCEL | kind=${event.kind.name} | buttons=${event.buttons}');
+                                            _onPointerUp(event, activeNote);
+                                          },
+                                          onPointerSignal: (event) {
+                                            print('>>> POINTER SIGNAL | type=${event.runtimeType} | kind=${event.kind.name} | buttons=${event.buttons}');
+                                          },
+                                          child: Container(
+                                            color: Colors.transparent,
+                                            width: double.infinity,
+                                            height: double.infinity,
+                                            child: CustomPaint(
+                                              painter: StrokePainter(
+                                                strokes: activeNote.strokes,
+                                                currentStroke: _currentStroke,
+                                                backgroundColor: canvasBackgroundColor,
+                                              ),
                                             ),
                                           ),
                                         ),
                                       ),
                                     ),
-                                  ),
-                                
-                                // 3. Text Layer
-                                _buildTextOverlays(activeNote, canvasBackgroundColor, actualCanvasWidth),
-                              ],
-                            );
-                          }
+                                    
+                                    // 3. Text Layer
+                                    _buildTextOverlays(activeNote, canvasBackgroundColor, actualCanvasWidth),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          );
+                        }
                         ),
                       ),
                     ),
@@ -302,6 +356,13 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                           isDense: true,
                           contentPadding: EdgeInsets.zero,
                         ),
+                        onChanged: (value) {
+                          setState(() {
+                            textData.text = value;
+                            activeNote.lastModified = DateTime.now();
+                          });
+                          ref.read(notesProvider.notifier).updateNote(activeNote);
+                        },
                         onSubmitted: (value) {
                           setState(() {
                             if (value.trim().isEmpty) {
@@ -348,7 +409,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
       x: position.dx,
       y: position.dy,
       colorValue: _selectedColor.value,
-      fontSize: 12.0,
+      fontSize: 24.0,
       isBold: _isTextBold,
     );
     setState(() {
@@ -670,7 +731,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
       _debugPenState = "Down: eraser=$effectiveEraser, hl=$effectiveHighlighter";
       
       _currentStroke = model.StrokeData(
-        points: [model.OffsetData(offset.dx, offset.dy, pressure)],
+        points: [model.OffsetData(offset.dx, offset.dy, pressure, DateTime.now().millisecondsSinceEpoch)],
         colorValue: strokeColor,
         size: strokeSize,
         isEraser: effectiveEraser,
@@ -688,7 +749,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
 
     setState(() {
       _debugPenState = "Move: buttons=${event.buttons}, kind=${event.kind.name}";
-      _currentStroke!.points.add(model.OffsetData(offset.dx, offset.dy, pressure));
+      _currentStroke!.points.add(model.OffsetData(offset.dx, offset.dy, pressure, DateTime.now().millisecondsSinceEpoch));
     });
   }
 
@@ -913,4 +974,32 @@ class _EraserIconPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+}
+
+class StylusDrawingGestureRecognizer extends OneSequenceGestureRecognizer {
+  final bool isTouchDrawingEnabled;
+
+  StylusDrawingGestureRecognizer({required this.isTouchDrawingEnabled});
+
+  @override
+  void addAllowedPointer(PointerDownEvent event) {
+    if (event.kind == PointerDeviceKind.stylus || event.kind == PointerDeviceKind.invertedStylus) {
+      startTrackingPointer(event.pointer, event.transform);
+      resolve(GestureDisposition.accepted);
+    } else if (isTouchDrawingEnabled && event.kind == PointerDeviceKind.touch) {
+      startTrackingPointer(event.pointer, event.transform);
+      resolve(GestureDisposition.accepted);
+    } else {
+      resolve(GestureDisposition.rejected);
+    }
+  }
+
+  @override
+  String get debugDescription => 'stylusDrawing';
+
+  @override
+  void didStopTrackingLastPointer(int pointer) {}
+
+  @override
+  void handleEvent(PointerEvent event) {}
 }
