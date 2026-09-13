@@ -1,0 +1,79 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../widgets/canvas_widget.dart';
+import '../../providers/note_providers.dart';
+import '../../utils/pdf_exporter.dart';
+import '../../data/models/note_model.dart';
+
+class CanvasScreen extends ConsumerWidget {
+  final Note note;
+  
+  const CanvasScreen({super.key, required this.note});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    // Set active note on build so CanvasWidget uses it
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      ref.read(activeNoteProvider.notifier).setNote(note);
+    });
+
+    return Scaffold(
+      appBar: AppBar(
+        title: TextField(
+          controller: TextEditingController(text: note.title)
+            ..selection = TextSelection.collapsed(offset: note.title.length),
+          decoration: const InputDecoration(
+            border: InputBorder.none,
+            hintText: 'Note Title',
+          ),
+          style: Theme.of(context).textTheme.titleLarge?.copyWith(
+            fontWeight: FontWeight.bold,
+          ),
+          onChanged: (value) {
+            note.title = value;
+            note.lastModified = DateTime.now();
+            ref.read(notesProvider.notifier).updateNote(note);
+          },
+        ),
+        actions: [
+          PopupMenuButton<String>(
+            icon: const Icon(Icons.share),
+            tooltip: 'Paylaş',
+            onSelected: (value) async {
+              if (value == 'pdf') {
+                await NoteExporter.exportNoteToPdf(note);
+              } else if (value == 'text') {
+                await NoteExporter.exportNoteToText(note);
+              }
+            },
+            itemBuilder: (BuildContext context) => <PopupMenuEntry<String>>[
+              const PopupMenuItem<String>(
+                value: 'text',
+                child: Row(
+                  children: [
+                    Icon(Icons.text_snippet_outlined),
+                    SizedBox(width: 8),
+                    Text('Metin Olarak Paylaş'),
+                  ],
+                ),
+              ),
+              const PopupMenuItem<String>(
+                value: 'pdf',
+                child: Row(
+                  children: [
+                    Icon(Icons.picture_as_pdf_outlined),
+                    SizedBox(width: 8),
+                    Text('PDF Olarak Paylaş'),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+      body: const SafeArea(
+        child: CanvasWidget(),
+      ),
+    );
+  }
+}
