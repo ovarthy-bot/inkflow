@@ -117,43 +117,7 @@ class _QuickMemoScreenState extends ConsumerState<QuickMemoScreen>
         children: [
           // Ana içerik
           SafeArea(
-            child: Column(
-              children: [
-                // Minimalist Top Bar
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 8.0),
-                  color: Colors.black,
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      const Text(
-                        'Quick Memo',
-                        style: TextStyle(
-                          color: Colors.white54,
-                          fontSize: 16,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                      ElevatedButton.icon(
-                        onPressed: _showSavedAnimationAndExit,
-                        icon: const Icon(Icons.check, size: 18),
-                        label: const Text('Save & Exit'),
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: Colors.white24,
-                          foregroundColor: Colors.white,
-                          elevation: 0,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-
-                // Canvas (Full screen)
-                const Expanded(
-                  child: CanvasWidget(isMinimal: true),
-                ),
-              ],
-            ),
+            child: const CanvasWidget(isMinimal: true),
           ),
 
           // "Not Kaydedildi" Overlay Animasyonu

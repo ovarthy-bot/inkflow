@@ -200,8 +200,9 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
 
     return Column(
       children: [
-        _buildToolbar(activeNote, canvasBackgroundColor),
+        if (!widget.isMinimal) ...[        _buildToolbar(activeNote, canvasBackgroundColor),
         const Divider(height: 1),
+        ],
         // Canvas Area
         Expanded(
           child: CallbackShortcuts(
@@ -234,7 +235,9 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                               transformationController: _transformationController,
                               minScale: 0.1,
                               maxScale: 20.0,
-                              boundaryMargin: const EdgeInsets.all(double.infinity),
+                              boundaryMargin: _hasPdf
+                                  ? const EdgeInsets.all(0)
+                                  : const EdgeInsets.all(double.infinity),
                               // Disable pan while drawing to prevent simultaneous scroll.
                               panEnabled: _panEnabled,
                               scaleEnabled: _panEnabled,
