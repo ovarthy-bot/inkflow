@@ -52,6 +52,34 @@ class CanvasScreen extends ConsumerWidget {
               }
             },
           ),
+          IconButton(
+            icon: const Icon(Icons.delete_outline),
+            tooltip: 'Notu Sil',
+            onPressed: () async {
+              final confirmed = await showDialog<bool>(
+                context: context,
+                builder: (context) => AlertDialog(
+                  title: const Text('Notu sil'),
+                  content: const Text('Bu not çöp kutusuna taşınacak. Devam edilsin mi?'),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(context, false),
+                      child: const Text('Vazgeç'),
+                    ),
+                    TextButton(
+                      onPressed: () => Navigator.pop(context, true),
+                      child: const Text('Sil', style: TextStyle(color: Colors.red)),
+                    ),
+                  ],
+                ),
+              );
+              if (confirmed == true) {
+                ref.read(notesProvider.notifier).deleteNote(note.id);
+                ref.read(activeNoteProvider.notifier).setNote(null);
+                if (context.mounted) Navigator.pop(context);
+              }
+            },
+          ),
           PopupMenuButton<String>(
             icon: const Icon(Icons.share),
             tooltip: 'Paylaş',

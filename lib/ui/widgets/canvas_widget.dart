@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:perfect_freehand/perfect_freehand.dart';
 import 'package:flutter/services.dart';
-import 'package:file_picker/file_picker.dart';
 import '../../providers/note_providers.dart';
 import '../../providers/settings_provider.dart';
 import '../../data/models/note_model.dart' as model;
@@ -110,25 +109,6 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     }
   }
 
-  Future<void> _importPdf(model.Note activeNote) async {
-    final file = await FilePicker.pickFile(
-      type: FileType.custom,
-      allowedExtensions: ['pdf'],
-    );
-    if (file != null && file.path != null) {
-      setState(() {
-        activeNote.pdfPath = file.path;
-        activeNote.lastModified = DateTime.now();
-        // Reset old controller
-        _pdfPages = [];
-        _hasPdf = false;
-        _pdfPageCount = 1;
-      });
-      ref.read(notesProvider.notifier).updateNote(activeNote);
-      _initPdfController(file.path!);
-    }
-  }
-
   @override
   void dispose() {
     if (_activeEditingTextId != null) {
@@ -200,8 +180,9 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
 
     return Column(
       children: [
-        _buildToolbar(activeNote, canvasBackgroundColor),
+        if (!widget.isMinimal) ...[        _buildToolbar(activeNote, canvasBackgroundColor),
         const Divider(height: 1),
+        ],
         // Canvas Area
         Expanded(
           child: CallbackShortcuts(
@@ -234,7 +215,11 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                               transformationController: _transformationController,
                               minScale: 0.1,
                               maxScale: 20.0,
-                              boundaryMargin: const EdgeInsets.all(double.infinity),
+                              // Not alanı dışına kaydırma (pan) kapalı: sınır her zaman
+                              // içerik alanıyla sınırlı. Zoom (minScale/maxScale,
+                              // scaleEnabled) burada değiştirilmedi, stabil çalışmaya
+                              // devam ediyor.
+                              boundaryMargin: const EdgeInsets.all(0),
                               // Disable pan while drawing to prevent simultaneous scroll.
                               panEnabled: _panEnabled,
                               scaleEnabled: _panEnabled,
@@ -712,22 +697,10 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
 
                 const SizedBox(width: 24),
 
-                // PDF Import
-                IconButton(
-                  icon: const Icon(Icons.picture_as_pdf),
-                  color: theme.colorScheme.onSurfaceVariant,
-                  tooltip: 'PDF İçe Aktar',
-                  onPressed: () async {
-                    // Need to import file_picker
-                    // The import is missing in this file maybe? We should add it if missing.
-                    // Wait, let's just trigger a method or import it at the top.
-                    // I will add _importPdf() method below.
-                    _importPdf(activeNote);
-                  },
-                ),
+                // Not: PDF içe aktarma butonu buradan kaldırıldı — üst
+                // toolbar'da (AppBar) zaten bir PDF içe aktarma butonu var,
+                // aynı işlevin iki kez gösterilmesine gerek yok.
 
-                const SizedBox(width: 8),
-                
                 // Undo / Redo (Moved to end)
                 IconButton(
                   icon: const Icon(Icons.undo),

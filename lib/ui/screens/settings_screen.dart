@@ -199,6 +199,24 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with WidgetsBin
               ),
               onTap: _deviceAdminGranted == true ? null : _requestDeviceAdmin,
             ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: Text(
+                'Not: Ekran, S Pen yuvaya takıldığında SADECE memo (hızlı not) '
+                'ekranı aktifken kapatılır. Bu kapatma, Android\'in cihaz '
+                'yöneticisi (device admin) kilitleme API\'siyle yapılır; '
+                'güvenlik amacıyla işletim sistemi bu tür programatik '
+                'kilitlemelerden sonra bir sonraki açılışta yüz tanıma / '
+                'parmak izi yerine PIN, desen ya da şifre istenmesini '
+                'zorunlu kılabilir. Bu, Android\'in kendi davranışıdır ve '
+                'uygulama tarafından değiştirilemez; biyometrik kilit '
+                'açma bir sonraki manuel kilit açışınızdan sonra normal '
+                'şekilde tekrar çalışır.',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
             const Divider(),
             // Bildirim izni
             ListTile(

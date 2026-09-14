@@ -6,6 +6,7 @@ import '../../providers/note_providers.dart';
 import '../../data/models/note_model.dart';
 import '../widgets/canvas_widget.dart';
 import 'package:intl/intl.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 class QuickMemoScreen extends ConsumerStatefulWidget {
   const QuickMemoScreen({super.key});
@@ -44,6 +45,11 @@ class _QuickMemoScreenState extends ConsumerState<QuickMemoScreen>
       curve: Curves.easeIn,
     );
 
+    // Native tarafa (SPenReceiver) memo ekranının aktif olduğunu bildir.
+    // S Pen yuvaya takıldığında ekranın otomatik kapatılması SADECE bu
+    // ekran aktifken (bu flag true iken) tetiklenmeli.
+    _setMemoScreenActiveFlag(true);
+
     // Create a new empty note specifically for this session
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final now = DateTime.now();
@@ -56,7 +62,11 @@ class _QuickMemoScreenState extends ConsumerState<QuickMemoScreen>
         strokes: [],
       );
 
-      ref.read(notesProvider.notifier).addNote(memo);
+      // Not: memo burada kasıtlı olarak notesProvider'a (repository'ye)
+      // henüz eklenmiyor / kaydedilmiyor. Sadece aktif not olarak
+      // ayarlanıyor. İçine bir şey çizilir/yazılırsa _showSavedAnimationAndExit
+      // içinde gerçek kayıt yapılır; hiçbir şey girilmeden çıkılırsa hiç
+      // diske yazılmamış olur (boş not kaydedilmez).
       ref.read(activeNoteProvider.notifier).setNote(memo);
     });
   }
@@ -65,7 +75,21 @@ class _QuickMemoScreenState extends ConsumerState<QuickMemoScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _overlayController.dispose();
+    // Memo ekranı artık aktif değil — S Pen takıldığında bir daha bu
+    // ekrandan dolayı otomatik ekran kapatma tetiklenmesin.
+    _setMemoScreenActiveFlag(false);
     super.dispose();
+  }
+
+  Future<void> _setMemoScreenActiveFlag(bool active) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('isMemoScreenActive', active);
+    } catch (_) {
+      // Ayar yazılamazsa (ör. hızlı ardışık dispose/init), sessizce geç —
+      // native taraf en kötü ihtimalle bir sonraki S Pen olayında
+      // güncellenmiş değeri okuyacaktır.
+    }
   }
 
   @override
@@ -81,9 +105,10 @@ class _QuickMemoScreenState extends ConsumerState<QuickMemoScreen>
     if (_isSaved) return; // Çift kayıtı önle
     _isSaved = true;
 
-    // Notu kaydet
+    // Notu kaydet — yalnızca içinde gerçek bir içerik varsa (çizim, metin
+    // veya eklenmiş bir PDF). Hiçbir şey girilmediyse hiç kayıt yapılmaz.
     final activeNote = ref.read(activeNoteProvider);
-    if (activeNote != null && activeNote.strokes.isNotEmpty) {
+    if (activeNote != null && !activeNote.isEmptyContent) {
       ref.read(notesProvider.notifier).updateNote(activeNote);
     }
 
@@ -117,43 +142,7 @@ class _QuickMemoScreenState extends ConsumerState<QuickMemoScreen>
         children: [
           // Ana içerik
           SafeArea(
-            child: Column(
-              children: [
-                // Minimalist Top Bar
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 8.0),
-                  color: Colors.black,
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      const Text(
-                        'Quick Memo',
-                        style: TextStyle(
-                          color: Colors.white54,
-                          fontSize: 16,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                      ElevatedButton.icon(
-                        onPressed: _showSavedAnimationAndExit,
-                        icon: const Icon(Icons.check, size: 18),
-                        label: const Text('Save & Exit'),
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: Colors.white24,
-                          foregroundColor: Colors.white,
-                          elevation: 0,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-
-                // Canvas (Full screen)
-                const Expanded(
-                  child: CanvasWidget(isMinimal: true),
-                ),
-              ],
-            ),
+            child: const CanvasWidget(isMinimal: true),
           ),
 
           // "Not Kaydedildi" Overlay Animasyonu

@@ -44,12 +44,30 @@ class SPenReceiver : BroadcastReceiver() {
         Log.d(TAG, "SPEN_BROADCAST_RECEIVED penInsert=$penInsert")
 
         if (penInsert) {
-            Log.d(TAG, "SPEN_INSERT_EVENT (pen docked) — locking and turning screen off")
+            // Ekranı SADECE memo (Quick Memo) ekranı o an aktifken otomatik
+            // kapat. Diğer tüm durumlarda (uygulama kapalı, ana ekran, not
+            // listesi, ayarlar, vb.) bu olayı yok say — S Pen'in yuvaya
+            // takılması kendi başına uygulamayı kapatmamalı/kilitlememeli.
+            val prefs = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+            val memoScreenActive = prefs.getBoolean("flutter.isMemoScreenActive", false)
 
-            // Do not depend on Activity foreground state. The S Pen insertion
-            // broadcast is also delivered while InkFlow is backgrounded.
+            if (!memoScreenActive || !MainActivity.isAppForeground) {
+                Log.d(TAG, "SPEN_INSERT_EVENT ignored — memo screen not active (memoScreenActive=$memoScreenActive, appForeground=${MainActivity.isAppForeground})")
+                return
+            }
+
+            Log.d(TAG, "SPEN_INSERT_EVENT (pen docked while memo screen active) — locking and turning screen off")
+
             // DevicePolicyManager.lockNow() is the supported Android API that
-            // locks the device and puts the display to sleep.
+            // locks the device and puts the display to sleep. Not: bu çağrı,
+            // Android'in cihaz-yönetici (device admin) ile yapılan programatik
+            // kilitlemelerde güvenlik gereği bir sonraki açılışta birincil
+            // kimlik doğrulamayı (PIN/desen/şifre) zorunlu kılması nedeniyle
+            // yüz tanıma/parmak izi gibi biyometrik yöntemleri bir kerelik
+            // devre dışı bırakabilir. Bu, işletim sisteminin lockNow() için
+            // tasarladığı davranıştır ve uygulama tarafında atlatılamaz; bu
+            // yüzden bu çağrı artık yalnızca kullanıcının bilerek memo
+            // ekranını kullandığı anda tetikleniyor.
             if (MainActivity.lockDevice(context)) {
                 Log.d(TAG, "Device locked successfully; display should turn off")
                 return

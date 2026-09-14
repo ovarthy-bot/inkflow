@@ -46,6 +46,7 @@ class NoteRepository {
     await _box!.put(note.id, note);
   }
 
+  /// Notu kalıcı olarak siler (çöp kutusundan da kaldırır).
   Future<void> deleteNote(String id) async {
     if (_box == null || !_box!.isOpen) await init();
     await _box!.delete(id);

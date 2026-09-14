@@ -39,7 +39,9 @@ class NotesNotifier extends Notifier<List<Note>> {
 
   Future<void> _loadNotes() async {
     final repository = ref.read(noteRepositoryProvider);
-    state = await repository.getAllNotes();
+    final allNotes = await repository.getAllNotes();
+    // Çöp kutusundaki notlar ana listede gösterilmez.
+    state = allNotes.where((n) => !n.isDeleted).toList();
   }
 
   Future<void> addNote(Note note) async {
@@ -51,10 +53,15 @@ class NotesNotifier extends Notifier<List<Note>> {
   Future<void> updateNote(Note note) async {
     final repository = ref.read(noteRepositoryProvider);
     await repository.saveNote(note);
-    state = [
-      for (final n in state)
-        if (n.id == note.id) note else n,
-    ];
+    final exists = state.any((n) => n.id == note.id);
+    state = exists
+        ? [
+            for (final n in state)
+              if (n.id == note.id) note else n,
+          ]
+        // Not, ilk kez burada kaydediliyorsa (ör. boşken oluşturulup henüz
+        // listeye eklenmemiş bir hızlı not) listeye ekle.
+        : [...state, note];
 
     // Arka planda OCR işlemini başlat (Sadece UI'ı yormamak için async bırakıyoruz)
     _runOcrOnNote(note);
@@ -80,10 +87,60 @@ class NotesNotifier extends Notifier<List<Note>> {
     }
   }
 
+  /// Notu kalıcı olarak silmek yerine çöp kutusuna taşır (soft delete).
   Future<void> deleteNote(String id) async {
+    final repository = ref.read(noteRepositoryProvider);
+    Note? target;
+    for (final n in state) {
+      if (n.id == id) {
+        target = n;
+        break;
+      }
+    }
+    if (target == null) return;
+
+    target.isDeleted = true;
+    target.deletedAt = DateTime.now();
+    await repository.saveNote(target);
+
+    // Çöp kutusuna taşınan not artık ana listede görünmemeli.
+    state = state.where((n) => n.id != id).toList();
+  }
+
+  /// Çöp kutusundaki bir notu geri yükler.
+  Future<void> restoreNote(String id) async {
+    final repository = ref.read(noteRepositoryProvider);
+    final allNotes = await repository.getAllNotes();
+    Note? target;
+    for (final n in allNotes) {
+      if (n.id == id) {
+        target = n;
+        break;
+      }
+    }
+    if (target == null) return;
+
+    target.isDeleted = false;
+    target.deletedAt = null;
+    await repository.saveNote(target);
+    state = [...state, target];
+  }
+
+  /// Notu çöp kutusundan kalıcı olarak siler.
+  Future<void> permanentlyDeleteNote(String id) async {
     final repository = ref.read(noteRepositoryProvider);
     await repository.deleteNote(id);
     state = state.where((n) => n.id != id).toList();
   }
 }
+
+/// Çöp kutusundaki (soft-delete edilmiş) notları döndürür.
+/// notesProvider yalnızca silinmemiş notları tutar, bu yüzden çöp kutusu
+/// verisini doğrudan repository'den okuyoruz.
+final trashedNotesProvider = FutureProvider.autoDispose<List<Note>>((ref) async {
+  final repository = ref.watch(noteRepositoryProvider);
+  final allNotes = await repository.getAllNotes();
+  return allNotes.where((n) => n.isDeleted).toList()
+    ..sort((a, b) => (b.deletedAt ?? b.lastModified).compareTo(a.deletedAt ?? a.lastModified));
+});
 

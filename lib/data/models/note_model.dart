@@ -23,6 +23,12 @@ class Note extends HiveObject {
   @HiveField(6)
   String? pdfPath;
 
+  @HiveField(7)
+  bool isDeleted;
+
+  @HiveField(8)
+  DateTime? deletedAt;
+
   Note({
     required this.id,
     this.title = '',
@@ -31,8 +37,15 @@ class Note extends HiveObject {
     List<StrokeData>? strokes,
     List<TextData>? texts,
     this.pdfPath,
+    this.isDeleted = false,
+    this.deletedAt,
   }) : strokes = strokes ?? [],
        texts = texts ?? [];
+
+  /// Not içerisinde kullanıcı tarafından girilmiş hiçbir içerik yoksa true döner
+  /// (boş çizim, boş metin, PDF yok). Boş notların kaydedilmemesi için kullanılır.
+  bool get isEmptyContent =>
+      strokes.isEmpty && texts.isEmpty && pdfPath == null;
 
   Map<String, dynamic> toJson() => {
     'id': id,
@@ -42,6 +55,8 @@ class Note extends HiveObject {
     'strokes': strokes.map((s) => s.toJson()).toList(),
     'texts': texts.map((t) => t.toJson()).toList(),
     'pdfPath': pdfPath,
+    'isDeleted': isDeleted,
+    'deletedAt': deletedAt?.toIso8601String(),
   };
 
   factory Note.fromJson(Map<String, dynamic> json) => Note(
@@ -56,6 +71,8 @@ class Note extends HiveObject {
         ?.map((t) => TextData.fromJson(t as Map<String, dynamic>))
         .toList() ?? [],
     pdfPath: json['pdfPath'],
+    isDeleted: json['isDeleted'] ?? false,
+    deletedAt: json['deletedAt'] != null ? DateTime.parse(json['deletedAt']) : null,
   );
 }
 
@@ -135,14 +152,51 @@ class NoteAdapter extends TypeAdapter<Note> {
 
   @override
   Note read(BinaryReader reader) {
+    final id = reader.readString();
+    final title = reader.readString();
+    final content = reader.readString();
+    final lastModified = DateTime.fromMillisecondsSinceEpoch(reader.readInt());
+    final strokes = List<StrokeData>.from(reader.readList().cast<StrokeData>());
+    final texts = reader.availableBytes > 0
+        ? List<TextData>.from(reader.readList().cast<TextData>())
+        : <TextData>[];
+
+    // pdfPath (v1'den beri var) ve isDeleted / deletedAt (yeni alanlar)
+    // buradan okunur. Uygulamanın önceki sürümünden kalan kayıtlarda bu
+    // alanlar hiç yoktur ya da farklı bir bayt düzenindedir; herhangi bir
+    // uyuşmazlıkta sessizce güvenli varsayılanlara düşülür.
+    String? pdfPath;
+    bool isDeleted = false;
+    DateTime? deletedAt;
+    try {
+      if (reader.availableBytes > 0) {
+        final hasPdfFlag = reader.readBool();
+        if (hasPdfFlag) pdfPath = reader.readString();
+      }
+      if (reader.availableBytes > 0) {
+        isDeleted = reader.readBool();
+      }
+      if (reader.availableBytes > 0) {
+        final hasDeletedAt = reader.readBool();
+        if (hasDeletedAt) {
+          deletedAt = DateTime.fromMillisecondsSinceEpoch(reader.readInt());
+        }
+      }
+    } catch (_) {
+      // Eski format (bool bayrağı olmadan doğrudan pdfPath string'i) ile
+      // karşılaşırsak: yeni alanları güvenli varsayılanlarında bırakıyoruz.
+    }
+
     return Note(
-      id: reader.readString(),
-      title: reader.readString(),
-      content: reader.readString(),
-      lastModified: DateTime.fromMillisecondsSinceEpoch(reader.readInt()),
-      strokes: List<StrokeData>.from(reader.readList().cast<StrokeData>()),
-      texts: reader.availableBytes > 0 ? List<TextData>.from(reader.readList().cast<TextData>()) : [],
-      pdfPath: reader.availableBytes > 0 ? reader.readString() : null,
+      id: id,
+      title: title,
+      content: content,
+      lastModified: lastModified,
+      strokes: strokes,
+      texts: texts,
+      pdfPath: pdfPath,
+      isDeleted: isDeleted,
+      deletedAt: deletedAt,
     );
   }
 
@@ -154,8 +208,14 @@ class NoteAdapter extends TypeAdapter<Note> {
     writer.writeInt(obj.lastModified.millisecondsSinceEpoch);
     writer.writeList(obj.strokes);
     writer.writeList(obj.texts);
+    writer.writeBool(obj.pdfPath != null);
     if (obj.pdfPath != null) {
       writer.writeString(obj.pdfPath!);
+    }
+    writer.writeBool(obj.isDeleted);
+    writer.writeBool(obj.deletedAt != null);
+    if (obj.deletedAt != null) {
+      writer.writeInt(obj.deletedAt!.millisecondsSinceEpoch);
     }
   }
 }

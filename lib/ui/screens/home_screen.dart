@@ -1,3 +1,4 @@
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../providers/note_providers.dart';
@@ -5,9 +6,11 @@ import '../../data/models/note_model.dart';
 import '../widgets/canvas_widget.dart';
 import 'canvas_screen.dart';
 import 'settings_screen.dart';
+import 'trash_screen.dart';
 import '../../utils/pdf_exporter.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:pdfx/pdfx.dart' as pdfx;
 
 class HomeScreen extends ConsumerStatefulWidget {
   const HomeScreen({super.key});
@@ -123,6 +126,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                         lastModified: DateTime.now(),
                         pdfPath: file.path,
                       );
+                      ref.read(activeNoteProvider.notifier).setNote(newNote);
                       ref.read(notesProvider.notifier).addNote(newNote);
                       if (mounted) {
                         Navigator.push(
@@ -133,6 +137,16 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                         );
                       }
                     }
+                  },
+                ),
+                IconButton(
+                  icon: const Icon(Icons.delete_outline),
+                  tooltip: 'Çöp Kutusu',
+                  onPressed: () {
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(builder: (context) => const TrashScreen()),
+                    );
                   },
                 ),
                 IconButton(
@@ -174,6 +188,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                         }
                       });
                     } else {
+                      ref.read(activeNoteProvider.notifier).setNote(note);
                       Navigator.push(
                         context,
                         MaterialPageRoute(
@@ -200,6 +215,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             strokes: [],
             lastModified: DateTime.now(),
           );
+          // activeNoteProvider'ı burada, senkron olarak set ediyoruz.
+          // CanvasScreen'in postFrameCallback'ine kadar beklenirse, ekran
+          // ilk karede eski aktif notu (son görüntülenen notu) gösterip
+          // ardından yeni nota geçiyordu — bu da "+ bazen son notu açıyor"
+          // hissi veriyordu. Senkron set ederek bu yarış durumunu ortadan
+          // kaldırıyoruz.
+          ref.read(activeNoteProvider.notifier).setNote(newNote);
           ref.read(notesProvider.notifier).addNote(newNote);
           Navigator.push(
             context,
@@ -249,7 +271,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 }
 
-class _NoteCard extends StatelessWidget {
+class _NoteCard extends StatefulWidget {
   final Note note;
   final bool isSelected;
   final VoidCallback onTap;
@@ -263,8 +285,55 @@ class _NoteCard extends StatelessWidget {
   });
 
   @override
+  State<_NoteCard> createState() => _NoteCardState();
+}
+
+class _NoteCardState extends State<_NoteCard> {
+  Uint8List? _pdfThumbnail;
+  bool _loadingPdf = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadPdfThumbnail();
+  }
+
+  @override
+  void didUpdateWidget(covariant _NoteCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.note.pdfPath != widget.note.pdfPath) {
+      _loadPdfThumbnail();
+    }
+  }
+
+  Future<void> _loadPdfThumbnail() async {
+    if (widget.note.pdfPath == null || _loadingPdf) return;
+    _loadingPdf = true;
+    try {
+      final doc = await pdfx.PdfDocument.openFile(widget.note.pdfPath!);
+      final page = await doc.getPage(1);
+      final pageImage = await page.render(
+        width: page.width / 2,
+        height: page.height / 2,
+        format: pdfx.PdfPageImageFormat.jpeg,
+      );
+      await page.close();
+      if (mounted && pageImage != null) {
+        setState(() {
+          _pdfThumbnail = pageImage.bytes;
+        });
+      }
+    } catch (e) {
+      // PDF could not be loaded — fall back to stroke-only preview
+    }
+    _loadingPdf = false;
+  }
+
+  @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final note = widget.note;
+    final isSelected = widget.isSelected;
     
     return Card(
       elevation: 2,
@@ -276,8 +345,8 @@ class _NoteCard extends StatelessWidget {
             : BorderSide.none,
       ),
       child: InkWell(
-        onTap: onTap,
-        onLongPress: onLongPress,
+        onTap: widget.onTap,
+        onLongPress: widget.onLongPress,
         child: Stack(
           children: [
             Column(
@@ -295,6 +364,67 @@ class _NoteCard extends StatelessWidget {
                             ? 800.0 
                             : MediaQuery.of(context).size.width;
                         
+                        // PDF thumbnail preview
+                        if (note.pdfPath != null && _pdfThumbnail != null) {
+                          return FittedBox(
+                            fit: BoxFit.cover,
+                            alignment: Alignment.topCenter,
+                            child: SizedBox(
+                              width: canvasWidth,
+                              height: canvasWidth,
+                              child: Stack(
+                                children: [
+                                  // PDF background
+                                  Positioned.fill(
+                                    child: Image.memory(
+                                      _pdfThumbnail!,
+                                      fit: BoxFit.fill,
+                                    ),
+                                  ),
+                                  // Strokes overlay
+                                  if (note.strokes.isNotEmpty || note.texts.isNotEmpty)
+                                    Positioned.fill(
+                                      child: CustomPaint(
+                                        painter: StrokePainter(
+                                          strokes: note.strokes,
+                                          texts: note.texts,
+                                          currentStroke: null,
+                                          backgroundColor: Colors.white,
+                                          hasPdf: true,
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          );
+                        }
+
+                        // PDF loading placeholder
+                        if (note.pdfPath != null && _pdfThumbnail == null) {
+                          return Center(
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Icon(
+                                  Icons.picture_as_pdf,
+                                  size: 40,
+                                  color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.5),
+                                ),
+                                const SizedBox(height: 8),
+                                Text(
+                                  'PDF',
+                                  style: TextStyle(
+                                    color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.5),
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          );
+                        }
+                        
+                        // Regular note preview (strokes + texts)
                         return FittedBox(
                           fit: BoxFit.cover,
                           alignment: Alignment.topCenter,

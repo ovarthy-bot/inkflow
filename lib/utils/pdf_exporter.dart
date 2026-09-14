@@ -160,10 +160,11 @@ class NoteExporter {
       if (!opaqueOnly && !isTransparent) continue;
 
       // Build the pure RGB PdfColor (no alpha — we handle it via graphic state)
+      // Flutter 3.22+ Color.r/.g/.b already return 0.0–1.0; do NOT divide by 255
       final pdfColor = PdfColor(
-        strokeFlutterColor.r / 255.0,
-        strokeFlutterColor.g / 255.0,
-        strokeFlutterColor.b / 255.0,
+        strokeFlutterColor.r,
+        strokeFlutterColor.g,
+        strokeFlutterColor.b,
       );
 
       if (isTransparent) {
