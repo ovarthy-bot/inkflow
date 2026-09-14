@@ -3,6 +3,8 @@ package com.example.inkflow
 import android.Manifest
 import android.app.KeyguardManager
 import android.app.NotificationManager
+import android.app.admin.DevicePolicyManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -26,7 +28,30 @@ class MainActivity : FlutterActivity() {
 
     companion object {
         private const val REQUEST_NOTIFICATION_PERMISSION = 1001
+        private const val REQUEST_DEVICE_ADMIN = 1002
         var isAppForeground = false
+
+        fun isDeviceAdminActive(context: Context): Boolean {
+            val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+            val admin = ComponentName(context, InkFlowDeviceAdminReceiver::class.java)
+            return dpm.isAdminActive(admin)
+        }
+
+        fun lockDevice(context: Context): Boolean {
+            return try {
+                val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+                val admin = ComponentName(context, InkFlowDeviceAdminReceiver::class.java)
+                if (!dpm.isAdminActive(admin)) {
+                    false
+                } else {
+                    dpm.lockNow()
+                    true
+                }
+            } catch (e: Exception) {
+                Log.e("MainActivity", "Device lock failed: ${e.message}")
+                false
+            }
+        }
     }
 
     override fun onStart() {
@@ -112,6 +137,13 @@ class MainActivity : FlutterActivity() {
                     requestFullScreenIntentPermission()
                     result.success(null)
                 }
+                "checkDeviceAdmin" -> {
+                    result.success(isDeviceAdminActive(this))
+                }
+                "requestDeviceAdmin" -> {
+                    requestDeviceAdmin()
+                    result.success(null)
+                }
                 else -> result.notImplemented()
             }
         }
@@ -122,6 +154,33 @@ class MainActivity : FlutterActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+
+        if (intent.getBooleanExtra("isSPenDocked", false)) {
+            Log.d(TAG, "onNewIntent: SPen docked received, closing app.")
+            intent.removeExtra("isSPenDocked")
+            
+            // Tell Flutter to handle dock event
+            methodChannel?.invokeMethod("onSPenDocked", null)
+            
+            // Remove every flag that could keep the display awake. Then use
+            // the supported device-admin lock API so the display actually
+            // goes to sleep instead of merely showing the keyguard.
+            window.clearFlags(
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
+                        WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                        WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                setTurnScreenOn(false)
+                setShowWhenLocked(false)
+            }
+            if (!lockDevice(this)) {
+                Log.w(TAG, "Device-admin lock unavailable; finishing Activity only")
+            }
+            finishAndRemoveTask()
+            return
+        }
 
         if (intent.getBooleanExtra("isSPenLaunch", false)) {
             Log.d(TAG, "onNewIntent: SPen launch received")
@@ -177,6 +236,22 @@ class MainActivity : FlutterActivity() {
             }
         } catch (e: Exception) {
             Log.e(TAG, "dismissKeyguard failed: ${e.message}")
+        }
+    }
+
+    private fun requestDeviceAdmin() {
+        try {
+            val admin = ComponentName(this, InkFlowDeviceAdminReceiver::class.java)
+            val intent = Intent(android.app.admin.DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
+                putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, admin)
+                putExtra(
+                    DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                    "S Pen yuvaya takıldığında InkFlow'un ekranı güvenli şekilde kapatabilmesi için gereklidir."
+                )
+            }
+            startActivityForResult(intent, REQUEST_DEVICE_ADMIN)
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not request device admin: ${e.message}")
         }
     }
 

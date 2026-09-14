@@ -44,7 +44,29 @@ class SPenReceiver : BroadcastReceiver() {
         Log.d(TAG, "SPEN_BROADCAST_RECEIVED penInsert=$penInsert")
 
         if (penInsert) {
-            Log.d(TAG, "SPEN_INSERT_EVENT (pen docked, ignoring)")
+            Log.d(TAG, "SPEN_INSERT_EVENT (pen docked) — locking and turning screen off")
+
+            // Do not depend on Activity foreground state. The S Pen insertion
+            // broadcast is also delivered while InkFlow is backgrounded.
+            // DevicePolicyManager.lockNow() is the supported Android API that
+            // locks the device and puts the display to sleep.
+            if (MainActivity.lockDevice(context)) {
+                Log.d(TAG, "Device locked successfully; display should turn off")
+                return
+            }
+
+            // Fallback until the one-time device-admin permission is enabled.
+            val closeIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra("isSPenDocked", true)
+            }
+            try {
+                context.startActivity(closeIntent)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to send close intent: ${e.message}")
+            }
             return
         }
 

@@ -1,7 +1,7 @@
-import 'package:flutter/material.dart' show Color, Colors, Offset;
+import 'package:flutter/material.dart' show Color;
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
-import 'dart:typed_data';
+
 import 'dart:io';
 import 'package:share_plus/share_plus.dart';
 import 'package:path_provider/path_provider.dart';
@@ -16,7 +16,7 @@ class NoteExporter {
     // We used 800 x 1131 in Flutter. Scale factor:
     final scale = 595.0 / 800.0;
 
-    int pageCount = 5;
+    int pageCount = 1;
     List<pw.Image> bgImages = [];
 
     if (note.pdfPath != null) {
@@ -63,77 +63,61 @@ class NoteExporter {
                   // Draw Strokes and Texts on top
                   pw.Positioned.fill(
                     child: pw.ClipRect(
-                      child: pw.Transform.translate(
-                        offset: PdfPoint(0, -pageOffsetY),
-                        child: pw.Stack(
-                          children: [
-                      // Draw Strokes
-                      pw.CustomPaint(
-                        size: const PdfPoint(595, 842 * 5),
-                        painter: (PdfGraphics canvas, PdfPoint size) {
-                          for (final stroke in note.strokes) {
-                            if (stroke.points.isEmpty) continue;
-
-                            // Smart Color logic for PDF export (white background always)
-                            PdfColor pdfColor = PdfColor.fromInt(stroke.colorValue);
-
-                            // If highlighter, apply transparency
-                            if (stroke.colorValue == const Color(0x80FFFF00).value) {
-                               pdfColor = PdfColor.fromInt(Colors.yellow.value).withAlpha(0.5);
-                            }
-
-                            canvas.setFillColor(pdfColor);
-                            
-                            // Simple rendering of dots/lines
-                            if (stroke.points.length == 1) {
-                               final pt = stroke.points.first;
-                               canvas.drawEllipse(pt.dx * scale, pt.dy * scale, stroke.size * scale, stroke.size * scale);
-                               canvas.fillPath();
-                            } else {
-                              for (int j = 0; j < stroke.points.length - 1; j++) {
-                                final pt1 = stroke.points[j];
-                                final pt2 = stroke.points[j + 1];
-                                
-                                canvas.drawLine(
-                                  pt1.dx * scale, 
-                                  pt1.dy * scale, 
-                                  pt2.dx * scale, 
-                                  pt2.dy * scale
-                                );
-                              }
-                              canvas.setLineWidth(stroke.size * scale);
-                              canvas.setLineCap(PdfLineCap.round);
-                              canvas.setLineJoin(PdfLineJoin.round);
-                              canvas.setStrokeColor(pdfColor);
-                              canvas.strokePath();
-                            }
-                          }
-                        },
-                      ),
-                      
-                      // Texts
-                      ...note.texts.map((textData) {
-                        return pw.Positioned(
-                          left: textData.x * scale,
-                          top: textData.y * scale,
-                          child: pw.Container(
-                            width: (800 - textData.x - 16 > 0 ? 800 - textData.x - 16 : 800) * scale,
-                            child: pw.Text(
-                              textData.text,
-                              style: pw.TextStyle(
-                                fontSize: textData.fontSize * scale,
-                                fontWeight: textData.isBold ? pw.FontWeight.bold : pw.FontWeight.normal,
-                                color: PdfColor.fromInt(textData.colorValue),
-                              ),
-                            ),
+                      child: pw.Stack(
+                        children: [
+                          // Draw Strokes — opaque strokes first, then transparent
+                          pw.CustomPaint(
+                            size: const PdfPoint(595, 842),
+                            painter: (PdfGraphics canvas, PdfPoint size) {
+                              // Draw opaque strokes first (normal pen)
+                              _drawStrokes(
+                                canvas: canvas,
+                                strokes: note.strokes,
+                                pageOffsetY: pageOffsetY,
+                                scale: scale,
+                                opaqueOnly: true,
+                              );
+                            },
                           ),
-                        );
-                      }).toList(),
-                    ],
+
+                          // Transparent strokes (highlighter) drawn separately
+                          // so they composite correctly over the background
+                          pw.CustomPaint(
+                            size: const PdfPoint(595, 842),
+                            painter: (PdfGraphics canvas, PdfPoint size) {
+                              _drawStrokes(
+                                canvas: canvas,
+                                strokes: note.strokes,
+                                pageOffsetY: pageOffsetY,
+                                scale: scale,
+                                opaqueOnly: false,
+                              );
+                            },
+                          ),
+                          
+                          // Texts
+                          ...note.texts.map((textData) {
+                            final localY = (textData.y * scale) - pageOffsetY;
+                            return pw.Positioned(
+                              left: textData.x * scale,
+                              top: localY,
+                              child: pw.Container(
+                                width: (800 - textData.x - 16 > 0 ? 800 - textData.x - 16 : 800) * scale,
+                                child: pw.Text(
+                                  textData.text,
+                                  style: pw.TextStyle(
+                                    fontSize: textData.fontSize * scale,
+                                    fontWeight: textData.isBold ? pw.FontWeight.bold : pw.FontWeight.normal,
+                                    color: PdfColor.fromInt(textData.colorValue),
+                                  ),
+                                ),
+                              ),
+                            );
+                          }),
+                        ],
+                      ),
+                    ),
                   ),
-                ),
-              ),
-            ),
           ],
         ),
       );
@@ -152,6 +136,86 @@ class NoteExporter {
       [XFile(file.path)],
       subject: note.title,
     );
+  }
+
+  /// Draws strokes onto the PDF canvas.
+  /// [opaqueOnly] = true → draws only fully opaque strokes (normal pen)
+  /// [opaqueOnly] = false → draws only semi-transparent strokes (highlighter)
+  static void _drawStrokes({
+    required PdfGraphics canvas,
+    required List<model.StrokeData> strokes,
+    required double pageOffsetY,
+    required double scale,
+    required bool opaqueOnly,
+  }) {
+    for (final stroke in strokes) {
+      if (stroke.points.isEmpty) continue;
+      if (stroke.isEraser) continue;
+
+      final strokeFlutterColor = Color(stroke.colorValue);
+      final isTransparent = (strokeFlutterColor.a * 255.0).round() < 255;
+
+      // Filter by opacity type
+      if (opaqueOnly && isTransparent) continue;
+      if (!opaqueOnly && !isTransparent) continue;
+
+      // Build the pure RGB PdfColor (no alpha — we handle it via graphic state)
+      final pdfColor = PdfColor(
+        strokeFlutterColor.r / 255.0,
+        strokeFlutterColor.g / 255.0,
+        strokeFlutterColor.b / 255.0,
+      );
+
+      if (isTransparent) {
+        // Use PDF graphic state for transparency (proper alpha in PDF)
+        final opacity = strokeFlutterColor.a;
+        canvas.setGraphicState(
+          PdfGraphicState(opacity: opacity, strokeOpacity: opacity),
+        );
+      }
+
+      canvas.setFillColor(pdfColor);
+      canvas.setStrokeColor(pdfColor);
+
+      if (stroke.points.length == 1) {
+        final pt = stroke.points.first;
+        final localY = (pt.dy * scale) - pageOffsetY;
+        final radius = stroke.size * scale * 0.5;
+        canvas.drawEllipse(
+          pt.dx * scale,
+          842.0 - localY,
+          radius,
+          radius,
+        );
+        canvas.fillPath();
+      } else {
+        // Draw as thick rounded line segments using filled ellipses
+        // This mimics perfect_freehand's output better than strokePath
+        canvas.setLineWidth(stroke.size * scale);
+        canvas.setLineCap(PdfLineCap.round);
+        canvas.setLineJoin(PdfLineJoin.round);
+
+        bool first = true;
+        for (final pt in stroke.points) {
+          final px = pt.dx * scale;
+          final py = 842.0 - ((pt.dy * scale) - pageOffsetY);
+          if (first) {
+            canvas.moveTo(px, py);
+            first = false;
+          } else {
+            canvas.lineTo(px, py);
+          }
+        }
+        canvas.strokePath();
+      }
+
+      if (isTransparent) {
+        // Reset graphic state back to fully opaque
+        canvas.setGraphicState(
+          const PdfGraphicState(opacity: 1.0, strokeOpacity: 1.0),
+        );
+      }
+    }
   }
 
   static Future<void> exportNoteToText(model.Note note) async {

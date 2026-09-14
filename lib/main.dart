@@ -62,6 +62,9 @@ class _InkFlowAppState extends ConsumerState<InkFlowApp> {
             MaterialPageRoute(builder: (context) => const QuickMemoScreen()),
           );
         }
+      } else if (call.method == 'onSPenDocked') {
+        // Native side will close the app shortly.
+        // Notes are auto-saved on every stroke, so nothing more is needed here.
       }
     });
   }

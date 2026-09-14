@@ -4,6 +4,7 @@ import '../widgets/canvas_widget.dart';
 import '../../providers/note_providers.dart';
 import '../../utils/pdf_exporter.dart';
 import '../../data/models/note_model.dart';
+import 'package:file_picker/file_picker.dart' as file_picker;
 
 class CanvasScreen extends ConsumerWidget {
   final Note note;
@@ -36,6 +37,21 @@ class CanvasScreen extends ConsumerWidget {
           },
         ),
         actions: [
+          IconButton(
+            icon: const Icon(Icons.picture_as_pdf),
+            tooltip: 'PDF İçe Aktar',
+            onPressed: () async {
+              final file = await file_picker.FilePicker.pickFile(
+                type: file_picker.FileType.custom,
+                allowedExtensions: ['pdf'],
+              );
+              if (file != null && file.path != null) {
+                note.pdfPath = file.path;
+                note.lastModified = DateTime.now();
+                ref.read(notesProvider.notifier).updateNote(note);
+              }
+            },
+          ),
           PopupMenuButton<String>(
             icon: const Icon(Icons.share),
             tooltip: 'Paylaş',

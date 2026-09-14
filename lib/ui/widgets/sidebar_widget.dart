@@ -118,7 +118,7 @@ class _NoteCard extends StatelessWidget {
         borderRadius: BorderRadius.circular(16),
         side: BorderSide(
           color: isActive 
-            ? theme.colorScheme.primary.withOpacity(0.5) 
+            ? theme.colorScheme.primary.withValues(alpha: 0.5) 
             : Colors.transparent,
           width: 1,
         ),
@@ -153,7 +153,7 @@ class _NoteCard extends StatelessWidget {
                       child: Icon(
                         Icons.delete_outline, 
                         size: 20, 
-                        color: theme.colorScheme.onSurfaceVariant.withOpacity(0.7),
+                        color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.7),
                       ),
                     ),
                   ),
@@ -173,7 +173,7 @@ class _NoteCard extends StatelessWidget {
                     Icon(
                       Icons.draw,
                       size: 14,
-                      color: theme.colorScheme.primary.withOpacity(0.6),
+                      color: theme.colorScheme.primary.withValues(alpha: 0.6),
                     ),
                 ],
               ),

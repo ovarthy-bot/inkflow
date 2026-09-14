@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/gestures.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:perfect_freehand/perfect_freehand.dart';
 import 'package:flutter/services.dart';
@@ -8,6 +7,7 @@ import '../../providers/note_providers.dart';
 import '../../providers/settings_provider.dart';
 import '../../data/models/note_model.dart' as model;
 import 'package:pdfx/pdfx.dart';
+import 'package:flutter/gestures.dart';
 
 class CanvasWidget extends ConsumerStatefulWidget {
   final bool isMinimal;
@@ -21,6 +21,12 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
   model.StrokeData? _currentStroke;
   
   bool _isDrawing = false;
+  // Two-finger gestures belong exclusively to InteractiveViewer. Tracking touch
+  // pointers here prevents touch-to-draw from stealing the pinch gesture.
+  final Set<int> _activeTouchPointers = <int>{};
+  bool _multiTouchGesture = false;
+  // Pan is disabled while stylus/pen is drawing to prevent simultaneous scroll.
+  bool _panEnabled = true;
   
   // Toolbar State
   bool _isTextMode = false;
@@ -40,7 +46,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
   Color _selectedColor = Colors.black;
 
   // Highlighter settings
-  static const Color _highlighterColor = Color(0x80FFFF00); // Semi-transparent yellow
+  static const Color _highlighterColor = Color(0x66FFF200); // Translucent yellow; preserves PDF text
   static const double _highlighterSize = 18.0;
   
   // Undo/Redo State
@@ -55,7 +61,8 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
 
   static const _penChannel = MethodChannel('inkflow/pen_barrel');
 
-  PdfController? _pdfController;
+  String? _currentPdfPath;
+  List<Uint8List?> _pdfPages = [];
   bool _hasPdf = false;
   int _pdfPageCount = 1;
   
@@ -68,16 +75,35 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
   }
 
   void _initPdfController(String pdfPath) {
-    if (_pdfController == null) {
+    if (!_hasPdf) {
       _hasPdf = true;
-      final docFuture = PdfDocument.openFile(pdfPath);
-      _pdfController = PdfController(
-        document: docFuture,
-      );
-      docFuture.then((doc) {
+      _pdfPages = [];
+      PdfDocument.openFile(pdfPath).then((doc) async {
         if (mounted) {
           setState(() {
             _pdfPageCount = doc.pagesCount;
+            _pdfPages = List.filled(doc.pagesCount, null);
+          });
+        }
+        for (int i = 1; i <= doc.pagesCount; i++) {
+          try {
+            final page = await doc.getPage(i);
+            final pageImage = await page.render(width: page.width, height: page.height, format: PdfPageImageFormat.jpeg);
+            if (mounted && pageImage != null) {
+              setState(() {
+                _pdfPages[i - 1] = pageImage.bytes;
+              });
+            }
+            await page.close();
+          } catch (e) {
+            print("Error rendering page $i: $e");
+          }
+        }
+        if (mounted) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            final width = MediaQuery.of(context).size.width;
+            final scale = width / 800.0;
+            _transformationController.value = Matrix4.identity()..scale(scale);
           });
         }
       }).catchError((_) {});
@@ -94,8 +120,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
         activeNote.pdfPath = file.path;
         activeNote.lastModified = DateTime.now();
         // Reset old controller
-        _pdfController?.dispose();
-        _pdfController = null;
+        _pdfPages = [];
         _hasPdf = false;
         _pdfPageCount = 1;
       });
@@ -122,7 +147,6 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
       }
     }
     _textFocusNode.dispose();
-    _pdfController?.dispose();
     _transformationController.dispose();
     _penChannel.setMethodCallHandler(null);
     super.dispose();
@@ -163,7 +187,10 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
       );
     }
 
-    if (activeNote.pdfPath != null) {
+    if (activeNote.pdfPath != null && activeNote.pdfPath != _currentPdfPath) {
+      _currentPdfPath = activeNote.pdfPath;
+      _pdfPages = [];
+      _hasPdf = false;
       _initPdfController(activeNote.pdfPath!);
     }
 
@@ -193,48 +220,41 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
               autofocus: true,
               child: Container(
                 color: Theme.of(context).colorScheme.surfaceVariant,
-                child: SingleChildScrollView(
-                  physics: _isDrawing ? const NeverScrollableScrollPhysics() : const BouncingScrollPhysics(),
-                  child: Center(
-                    child: Container(
-                      width: 800,
-                      height: 1131.0 * (_hasPdf ? _pdfPageCount : 1), // Dynamically scale height based on PDF pages
-                      color: canvasBackgroundColor,
-                      child: ClipRect(
-                        child: LayoutBuilder(
-                          builder: (context, constraints) {
-                            final actualCanvasWidth = constraints.maxWidth;
-                            return InteractiveViewer(
+                child: Center(
+                  child: Container(
+                    width: 800,
+                    height: 1131.0 * (_hasPdf ? _pdfPageCount : 1), // Dynamically scale height based on PDF pages
+                    color: canvasBackgroundColor,
+                    child: ClipRect(
+                      child: LayoutBuilder(
+                        builder: (context, constraints) {
+                          final actualCanvasWidth = constraints.maxWidth;
+                          return InteractiveViewer(
                               clipBehavior: Clip.none,
                               transformationController: _transformationController,
                               minScale: 0.1,
                               maxScale: 20.0,
                               boundaryMargin: const EdgeInsets.all(double.infinity),
-                              panEnabled: true, // Allow 1-finger pan for extremely smooth navigation
+                              // Disable pan while drawing to prevent simultaneous scroll.
+                              panEnabled: _panEnabled,
+                              scaleEnabled: _panEnabled,
                               constrained: false,
                               child: SizedBox(
                                 width: 800,
                                 height: 1131.0 * (_hasPdf ? _pdfPageCount : 1),
-                                child: RawGestureDetector(
-                                  gestures: {
-                                    StylusDrawingGestureRecognizer: GestureRecognizerFactoryWithHandlers<StylusDrawingGestureRecognizer>(
-                                      () => StylusDrawingGestureRecognizer(
-                                        isTouchDrawingEnabled: ref.read(settingsProvider).isTouchDrawingEnabled,
-                                      ),
-                                      (instance) {},
-                                    ),
-                                  },
-                                  child: Stack(
+                                child: Stack(
                                   children: [
                                     // 0. PDF Background Layer
-                                    if (_hasPdf && _pdfController != null)
+                                    if (_hasPdf && _pdfPages.isNotEmpty)
                                       Positioned.fill(
                                         child: IgnorePointer(
-                                          child: PdfView(
-                                            controller: _pdfController!,
-                                            scrollDirection: Axis.vertical,
-                                            physics: const NeverScrollableScrollPhysics(),
-                                            pageSnapping: false,
+                                          child: Column(
+                                            children: _pdfPages.map((bytes) => Expanded(
+                                              child: SizedBox(
+                                                width: double.infinity,
+                                                child: bytes != null ? Image.memory(bytes, fit: BoxFit.fill) : const SizedBox(),
+                                              ),
+                                            )).toList(),
                                           ),
                                         ),
                                       ),
@@ -255,6 +275,27 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                       child: RepaintBoundary(
                                         child: Listener(
                                           onPointerDown: (event) {
+                                            // Track touch pointers for multi-touch detection
+                                            if (event.kind == PointerDeviceKind.touch) {
+                                              _activeTouchPointers.add(event.pointer);
+                                              if (_activeTouchPointers.length >= 2) {
+                                                // Two or more fingers: switch to pan/zoom mode
+                                                setState(() {
+                                                  _multiTouchGesture = true;
+                                                  _panEnabled = true;
+                                                  // Cancel any in-progress stroke
+                                                  _currentStroke = null;
+                                                });
+                                                return;
+                                              }
+                                            }
+
+                                            // Stylus/pen: always lock pan so drawing doesn't scroll
+                                            if (event.kind == PointerDeviceKind.stylus ||
+                                                event.kind == PointerDeviceKind.invertedStylus) {
+                                              if (_panEnabled) setState(() => _panEnabled = false);
+                                            }
+
                                             if (_activeEditingTextId != null) {
                                               // Save current text
                                               try {
@@ -276,26 +317,43 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                             }
                                             
                                             if (_isTextMode) return;
-                                            print('>>> POINTER DOWN | kind=${event.kind.name} | buttons=${event.buttons} | device=${event.device} | pressure=${event.pressure}');
                                             _onPointerDown(event, activeNote);
                                           },
                                           onPointerMove: (event) {
-                                            if (_currentStroke != null && _currentStroke!.points.length == 1) {
-                                              print('>>> POINTER MOVE | kind=${event.kind.name} | buttons=${event.buttons} | device=${event.device}');
-                                            }
                                             _onPointerMove(event, activeNote);
                                           },
                                           onPointerUp: (event) {
-                                            print('>>> POINTER UP   | kind=${event.kind.name} | buttons=${event.buttons} | device=${event.device}');
+                                            if (event.kind == PointerDeviceKind.touch) {
+                                              _activeTouchPointers.remove(event.pointer);
+                                              if (_activeTouchPointers.isEmpty) {
+                                                setState(() {
+                                                  _multiTouchGesture = false;
+                                                  // Re-enable pan once all fingers lifted
+                                                  _panEnabled = true;
+                                                });
+                                              }
+                                            } else if (event.kind == PointerDeviceKind.stylus ||
+                                                       event.kind == PointerDeviceKind.invertedStylus) {
+                                              // Re-enable pan after pen lifted
+                                              if (!_panEnabled) setState(() => _panEnabled = true);
+                                            }
                                             _onPointerUp(event, activeNote);
                                           },
                                           onPointerCancel: (event) {
-                                            print('>>> POINTER CANCEL | kind=${event.kind.name} | buttons=${event.buttons}');
+                                            if (event.kind == PointerDeviceKind.touch) {
+                                              _activeTouchPointers.remove(event.pointer);
+                                              if (_activeTouchPointers.isEmpty) {
+                                                setState(() {
+                                                  _multiTouchGesture = false;
+                                                  _panEnabled = true;
+                                                });
+                                              }
+                                            } else {
+                                              if (!_panEnabled) setState(() => _panEnabled = true);
+                                            }
                                             _onPointerUp(event, activeNote);
                                           },
-                                          onPointerSignal: (event) {
-                                            print('>>> POINTER SIGNAL | type=${event.runtimeType} | kind=${event.kind.name} | buttons=${event.buttons}');
-                                          },
+                                          onPointerSignal: (event) {},  
                                           child: Container(
                                             color: Colors.transparent,
                                             width: double.infinity,
@@ -305,6 +363,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                 strokes: activeNote.strokes,
                                                 currentStroke: _currentStroke,
                                                 backgroundColor: canvasBackgroundColor,
+                                                hasPdf: _hasPdf,
                                               ),
                                             ),
                                           ),
@@ -313,14 +372,12 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                     ),
                                     
                                     // 3. Text Layer
-                                    _buildTextOverlays(activeNote, canvasBackgroundColor, actualCanvasWidth),
+                                    _buildTextOverlays(activeNote, canvasBackgroundColor, actualCanvasWidth, _hasPdf),
                                   ],
                                 ),
                               ),
-                            ),
                           );
                         }
-                        ),
                       ),
                     ),
                   ),
@@ -333,7 +390,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     );
   }
 
-  Widget _buildTextOverlays(model.Note activeNote, Color canvasBackgroundColor, double actualCanvasWidth) {
+  Widget _buildTextOverlays(model.Note activeNote, Color canvasBackgroundColor, double actualCanvasWidth, bool hasPdf) {
     return Stack(
       children: activeNote.texts.map((textData) {
         final isEditing = textData.id == _activeEditingTextId;
@@ -379,7 +436,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                           fontFamily: 'Calibri',
                           fontWeight: textData.isBold ? FontWeight.bold : FontWeight.normal,
                           fontSize: textData.fontSize,
-                          color: (canvasBackgroundColor == Colors.black && textData.colorValue == Colors.black.value)
+                          color: (!hasPdf && canvasBackgroundColor == Colors.black && textData.colorValue == Colors.black.value)
                               ? Colors.white
                               : Color(textData.colorValue),
                         ),
@@ -414,7 +471,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                         fontFamily: 'Calibri',
                         fontWeight: textData.isBold ? FontWeight.bold : FontWeight.normal,
                         fontSize: textData.fontSize,
-                        color: (canvasBackgroundColor == Colors.black && textData.colorValue == Colors.black.value)
+                        color: (!hasPdf && canvasBackgroundColor == Colors.black && textData.colorValue == Colors.black.value)
                             ? Colors.white
                             : Color(textData.colorValue),
                       ),
@@ -748,6 +805,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
   }
 
   void _onPointerDown(PointerEvent event, model.Note activeNote) {
+    if (event.kind == PointerDeviceKind.touch && _multiTouchGesture) return;
     if (!_shouldDraw(event)) return;
     
     // Barrel button detection: combine native Windows channel + Dart-side fallback
@@ -788,6 +846,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
   }
 
   void _onPointerMove(PointerEvent event, model.Note activeNote) {
+    if (event.kind == PointerDeviceKind.touch && _multiTouchGesture) return;
     if (_currentStroke == null) return;
     
     final offset = event.localPosition;
@@ -852,12 +911,14 @@ class StrokePainter extends CustomPainter {
   final List<model.TextData>? texts;
   final model.StrokeData? currentStroke;
   final Color backgroundColor;
+  final bool hasPdf;
 
   StrokePainter({
     required this.strokes, 
     this.texts,
     this.currentStroke,
     this.backgroundColor = Colors.white,
+    this.hasPdf = false,
   });
 
   @override
@@ -886,7 +947,7 @@ class StrokePainter extends CustomPainter {
     if (textData.text.trim().isEmpty) return;
     
     Color finalColor = Color(textData.colorValue);
-    if (backgroundColor == Colors.black && finalColor == Colors.black) {
+    if (!hasPdf && backgroundColor == Colors.black && finalColor == Colors.black) {
       finalColor = Colors.white;
     }
     
@@ -939,7 +1000,7 @@ class StrokePainter extends CustomPainter {
     Color finalColor = Color(strokeData.colorValue);
     
     // Smart Color: if background is AMOLED Black and stroke is Black, render as white
-    if (backgroundColor == Colors.black && finalColor == Colors.black) {
+    if (!hasPdf && backgroundColor == Colors.black && finalColor == Colors.black) {
       finalColor = Colors.white;
     }
 
@@ -1022,30 +1083,3 @@ class _EraserIconPainter extends CustomPainter {
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
-class StylusDrawingGestureRecognizer extends OneSequenceGestureRecognizer {
-  final bool isTouchDrawingEnabled;
-
-  StylusDrawingGestureRecognizer({required this.isTouchDrawingEnabled});
-
-  @override
-  void addAllowedPointer(PointerDownEvent event) {
-    if (event.kind == PointerDeviceKind.stylus || event.kind == PointerDeviceKind.invertedStylus) {
-      startTrackingPointer(event.pointer, event.transform);
-      resolve(GestureDisposition.accepted);
-    } else if (isTouchDrawingEnabled && event.kind == PointerDeviceKind.touch) {
-      startTrackingPointer(event.pointer, event.transform);
-      resolve(GestureDisposition.accepted);
-    } else {
-      resolve(GestureDisposition.rejected);
-    }
-  }
-
-  @override
-  String get debugDescription => 'stylusDrawing';
-
-  @override
-  void didStopTrackingLastPointer(int pointer) {}
-
-  @override
-  void handleEvent(PointerEvent event) {}
-}

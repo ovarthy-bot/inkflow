@@ -41,7 +41,7 @@ class SettingsNotifier extends Notifier<AppSettings> {
     final prefs = await SharedPreferences.getInstance();
     
     final themeIndex = prefs.getInt('themeMode') ?? ThemeMode.system.index;
-    final colorValue = prefs.getInt('backgroundColor') ?? const Color(0xFFFFF9C4).value;
+    final colorValue = prefs.getInt('backgroundColor') ?? const Color(0xFFFFF9C4).toARGB32();
     final touchDrawing = prefs.getBool('isTouchDrawingEnabled') ?? false;
     final autoLaunch = prefs.getBool('autoLaunchOnSPenRemove') ?? true;
 
@@ -62,7 +62,7 @@ class SettingsNotifier extends Notifier<AppSettings> {
   Future<void> updateBackgroundColor(Color color) async {
     state = state.copyWith(backgroundColor: color);
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setInt('backgroundColor', color.value);
+    await prefs.setInt('backgroundColor', color.toARGB32());
   }
 
   Future<void> updateTouchDrawing(bool enabled) async {

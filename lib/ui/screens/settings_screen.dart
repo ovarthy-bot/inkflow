@@ -15,6 +15,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with WidgetsBin
   bool? _overlayGranted;
   bool? _notificationGranted;
   bool? _fullScreenIntentGranted;
+  bool? _deviceAdminGranted;
 
   @override
   void initState() {
@@ -41,6 +42,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with WidgetsBin
     _refreshOverlayStatus();
     _refreshNotificationStatus();
     _refreshFullScreenIntentStatus();
+    _refreshDeviceAdminStatus();
   }
 
   Future<void> _refreshOverlayStatus() async {
@@ -68,6 +70,23 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with WidgetsBin
     } catch (_) {
       if (mounted) setState(() => _fullScreenIntentGranted = false);
     }
+  }
+
+  Future<void> _refreshDeviceAdminStatus() async {
+    try {
+      final granted = await _spenChannel.invokeMethod<bool>('checkDeviceAdmin');
+      if (mounted) setState(() => _deviceAdminGranted = granted ?? false);
+    } catch (_) {
+      if (mounted) setState(() => _deviceAdminGranted = false);
+    }
+  }
+
+  Future<void> _requestDeviceAdmin() async {
+    try {
+      await _spenChannel.invokeMethod('requestDeviceAdmin');
+      await Future.delayed(const Duration(milliseconds: 500));
+      _refreshDeviceAdminStatus();
+    } catch (_) {}
   }
 
   Future<void> _requestOverlayPermission() async {
@@ -122,7 +141,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with WidgetsBin
             title: const Text('Varsayılan Arka Plan Rengi'),
             subtitle: const Text('Yeni notlar için tuval arka plan rengi'),
             trailing: DropdownButton<int>(
-              value: settings.backgroundColor.value,
+              value: settings.backgroundColor.toARGB32(),
               onChanged: (int? newValue) {
                 if (newValue != null) {
                   notifier.updateBackgroundColor(Color(newValue));
@@ -143,7 +162,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with WidgetsBin
             onChanged: (bool value) {
               notifier.updateTouchDrawing(value);
             },
-            activeColor: theme.colorScheme.primary,
+            activeThumbColor: theme.colorScheme.primary,
           ),
           const Divider(),
           SwitchListTile(
@@ -160,9 +179,26 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with WidgetsBin
                 });
               }
             },
-            activeColor: theme.colorScheme.primary,
+            activeThumbColor: theme.colorScheme.primary,
           ),
           if (settings.autoLaunchOnSPenRemove) ...[
+            const Divider(),
+            // Device Admin: required for a real screen-off on S Pen dock.
+            ListTile(
+              title: const Text('S Pen ekran kapatma izni'),
+              subtitle: Text(
+                _deviceAdminGranted == null
+                    ? 'Kontrol ediliyor...'
+                    : _deviceAdminGranted!
+                        ? 'Verildi ✓'
+                        : 'Gerekli — S Pen yuvaya takıldığında ekranı gerçekten kapatmak için dokunun.',
+              ),
+              leading: Icon(
+                _deviceAdminGranted == true ? Icons.check_circle : Icons.warning_amber_rounded,
+                color: _deviceAdminGranted == true ? Colors.green : Colors.red,
+              ),
+              onTap: _deviceAdminGranted == true ? null : _requestDeviceAdmin,
+            ),
             const Divider(),
             // Bildirim izni
             ListTile(
