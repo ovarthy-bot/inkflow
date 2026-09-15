@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../data/models/inknote_model.dart';
 import '../data/repositories/note_repository.dart';
@@ -180,52 +181,106 @@ final syncStateProvider = NotifierProvider<SyncStateNotifier, SyncStateData>(() 
   return SyncStateNotifier();
 });
 
-class SyncStateNotifier extends Notifier<SyncStateData> {
-  @override
-  SyncStateData build() => SyncStateData(SyncState.idle);
+class SyncStateNotifier extends Notifier<SyncStateData> with WidgetsBindingObserver {
+  Timer? _pollingTimer;
+  bool _isSyncing = false;
 
+  @override
+  SyncStateData build() {
+    WidgetsBinding.instance.addObserver(this);
+    ref.onDispose(() {
+      WidgetsBinding.instance.removeObserver(this);
+      _pollingTimer?.cancel();
+    });
+    
+    _startPolling();
+    return SyncStateData(SyncState.idle);
+  }
+
+  void _startPolling() {
+    _pollingTimer?.cancel();
+    _pollingTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      sync(silent: true);
+    });
+  }
+
+  void _stopPolling() {
+    _pollingTimer?.cancel();
+    _pollingTimer = null;
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState appState) {
+    super.didChangeAppLifecycleState(appState);
+    if (appState == AppLifecycleState.resumed) {
+      _startPolling();
+      sync(silent: true);
+    } else if (appState == AppLifecycleState.paused || 
+               appState == AppLifecycleState.inactive || 
+               appState == AppLifecycleState.hidden) {
+      _stopPolling();
+    }
+  }
 
   Future<void> sync({bool silent = false}) async {
-    final driveSync = ref.read(driveSyncServiceProvider);
-    
-    if (!driveSync.isSignedIn) {
-      try {
-        if (!silent) state = SyncStateData(SyncState.syncing, 'Giriş yapılıyor...');
-        await driveSync.signIn(silent: silent);
-        if (!driveSync.isSignedIn) return; // Silent login aborted
-      } catch (e) {
-        if (!silent) state = SyncStateData(SyncState.error, 'Giriş başarısız: $e');
-        return;
-      }
-    }
+    if (_isSyncing) return;
+    _isSyncing = true;
 
     try {
-      if (!silent) state = SyncStateData(SyncState.syncing, 'Senkronize ediliyor...');
+      final driveSync = ref.read(driveSyncServiceProvider);
+      
+      if (!driveSync.isSignedIn) {
+        try {
+          state = SyncStateData(SyncState.syncing, silent ? null : 'Giriş yapılıyor...');
+          await driveSync.signIn(silent: silent);
+          if (!driveSync.isSignedIn) {
+            state = SyncStateData(SyncState.idle);
+            return; // Silent login aborted
+          }
+        } catch (e) {
+          if (!silent) {
+            state = SyncStateData(SyncState.error, 'Giriş başarısız: $e');
+            Future.delayed(const Duration(seconds: 5), () {
+              if (state.state == SyncState.error) state = SyncStateData(SyncState.idle);
+            });
+          } else {
+            state = SyncStateData(SyncState.idle);
+          }
+          return;
+        }
+      }
 
-      
-      final repository = ref.read(noteRepositoryProvider);
-      final allNotes = await repository.getAllNotes();
-      
-      await driveSync.syncNotes(allNotes);
-      
-      // Yeniden yükleme yap (UI güncellensin)
-      ref.read(notesProvider.notifier)._loadNotes();
-      
-      state = SyncStateData(SyncState.success, 'Senkronizasyon başarılı');
-      
-      // Reset state after success
-      Future.delayed(const Duration(seconds: 3), () {
-        if (state.state == SyncState.success) {
+      try {
+        state = SyncStateData(SyncState.syncing, silent ? null : 'Senkronize ediliyor...');
+        
+        final repository = ref.read(noteRepositoryProvider);
+        final allNotes = await repository.getAllNotes();
+        
+        await driveSync.syncNotes(allNotes);
+        
+        // Yeniden yükleme yap (UI güncellensin)
+        ref.read(notesProvider.notifier)._loadNotes();
+        
+        if (!silent) {
+          state = SyncStateData(SyncState.success, 'Senkronizasyon başarılı');
+          Future.delayed(const Duration(seconds: 3), () {
+            if (state.state == SyncState.success) state = SyncStateData(SyncState.idle);
+          });
+        } else {
           state = SyncStateData(SyncState.idle);
         }
-      });
-    } catch (e) {
-      state = SyncStateData(SyncState.error, 'Hata: $e');
-      Future.delayed(const Duration(seconds: 5), () {
-        if (state.state == SyncState.error) {
+      } catch (e) {
+        if (!silent) {
+          state = SyncStateData(SyncState.error, 'Hata: $e');
+          Future.delayed(const Duration(seconds: 5), () {
+            if (state.state == SyncState.error) state = SyncStateData(SyncState.idle);
+          });
+        } else {
           state = SyncStateData(SyncState.idle);
         }
-      });
+      }
+    } finally {
+      _isSyncing = false;
     }
   }
 }
