@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
 import '../../providers/note_providers.dart';
-import '../../data/models/note_model.dart';
+import '../../data/models/inknote_model.dart' as model;
 import 'package:intl/intl.dart';
 
 class SidebarWidget extends ConsumerWidget {
@@ -13,9 +13,9 @@ class SidebarWidget extends ConsumerWidget {
     final notes = ref.watch(notesProvider);
     final activeNote = ref.watch(activeNoteProvider);
 
-    // Sort notes by last modified descending
-    final sortedNotes = List<Note>.from(notes)
-      ..sort((a, b) => b.lastModified.compareTo(a.lastModified));
+    // Sort notes by updated at descending
+    final sortedNotes = List<model.InknoteModel>.from(notes)
+      ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
 
     return Container(
       color: Theme.of(context).colorScheme.surfaceContainerHighest,
@@ -38,10 +38,11 @@ class SidebarWidget extends ConsumerWidget {
                 ),
                 FilledButton.icon(
                   onPressed: () {
-                    final newNote = Note(
+                    final newNote = model.InknoteModel(
                       id: const Uuid().v4(),
                       title: 'New Note',
-                      lastModified: DateTime.now(),
+                      createdAt: DateTime.now(),
+                      updatedAt: DateTime.now(),
                     );
                     ref.read(notesProvider.notifier).addNote(newNote);
                     ref.read(activeNoteProvider.notifier).setNote(newNote);
@@ -92,7 +93,7 @@ class SidebarWidget extends ConsumerWidget {
 }
 
 class _NoteCard extends StatelessWidget {
-  final Note note;
+  final model.InknoteModel note;
   final bool isActive;
   final VoidCallback onTap;
   final VoidCallback onDelete;
@@ -164,7 +165,7 @@ class _NoteCard extends StatelessWidget {
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   Text(
-                    dateFormat.format(note.lastModified),
+                    dateFormat.format(note.updatedAt),
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: theme.colorScheme.onSurfaceVariant,
                     ),

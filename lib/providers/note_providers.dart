@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import '../data/models/note_model.dart';
+import '../data/models/inknote_model.dart';
 import '../data/repositories/note_repository.dart';
+import '../services/drive_sync_service.dart';
 import '../utils/ocr_service.dart';
 
 final ocrServiceProvider = Provider<OcrService>((ref) {
@@ -13,26 +15,28 @@ final noteRepositoryProvider = Provider<NoteRepository>((ref) {
   return NoteRepository();
 });
 
-final notesProvider = NotifierProvider<NotesNotifier, List<Note>>(() {
+final notesProvider = NotifierProvider<NotesNotifier, List<InknoteModel>>(() {
   return NotesNotifier();
 });
 
-final activeNoteProvider = NotifierProvider<ActiveNoteNotifier, Note?>(() {
+final activeNoteProvider = NotifierProvider<ActiveNoteNotifier, InknoteModel?>(() {
   return ActiveNoteNotifier();
 });
 
-class ActiveNoteNotifier extends Notifier<Note?> {
+class ActiveNoteNotifier extends Notifier<InknoteModel?> {
   @override
-  Note? build() => null;
+  InknoteModel? build() => null;
   
-  void setNote(Note? note) {
+  void setNote(InknoteModel? note) {
     state = note;
   }
 }
 
-class NotesNotifier extends Notifier<List<Note>> {
+class NotesNotifier extends Notifier<List<InknoteModel>> {
+  Timer? _debounceTimer;
+
   @override
-  List<Note> build() {
+  List<InknoteModel> build() {
     _loadNotes();
     return [];
   }
@@ -44,37 +48,53 @@ class NotesNotifier extends Notifier<List<Note>> {
     state = allNotes.where((n) => !n.isDeleted).toList();
   }
 
-  Future<void> addNote(Note note) async {
+  Future<void> addNote(InknoteModel note) async {
     final repository = ref.read(noteRepositoryProvider);
-    await repository.saveNote(note);
+    // Asynchronously save note without awaiting it to avoid blocking UI during quick additions
+    repository.saveNote(note);
     state = [...state, note];
   }
 
-  Future<void> updateNote(Note note) async {
-    final repository = ref.read(noteRepositoryProvider);
-    await repository.saveNote(note);
+  Future<void> updateNote(InknoteModel note) async {
+    // 1-2 saniyelik debounce (throttle) mekanizması
+    // Her stroke eklendiğinde diske yazmak ve isolate oluşturmak yerine,
+    // kullanıcı çizmeyi bıraktıktan 1.5 saniye sonra dosyaya yazar.
+
+    _debounceTimer?.cancel();
+    _debounceTimer = Timer(const Duration(milliseconds: 1500), () {
+      final repository = ref.read(noteRepositoryProvider);
+      repository.saveNote(note).then((_) {
+        // Otomatik senkronizasyon (fire and forget)
+        ref.read(syncStateProvider.notifier).sync(silent: true);
+      });
+    });
+
+
     final exists = state.any((n) => n.id == note.id);
     state = exists
         ? [
             for (final n in state)
               if (n.id == note.id) note else n,
           ]
-        // Not, ilk kez burada kaydediliyorsa (ör. boşken oluşturulup henüz
-        // listeye eklenmemiş bir hızlı not) listeye ekle.
+        // Not, ilk kez burada kaydediliyorsa listeye ekle.
         : [...state, note];
 
     // Arka planda OCR işlemini başlat (Sadece UI'ı yormamak için async bırakıyoruz)
     _runOcrOnNote(note);
   }
 
-  Future<void> _runOcrOnNote(Note note) async {
+  Future<void> _runOcrOnNote(InknoteModel note) async {
     try {
       final ocrService = ref.read(ocrServiceProvider);
+      // Pass empty list or adapt OCR service since stroke structure changed.
+      // Wait, ocrService.recognizeStrokes might break because we changed Stroke!
+      // But we will update ocrService in the next phase.
+      // For now, let's just pass note.strokes and see if we can adapt it later.
       final extractedText = await ocrService.recognizeStrokes(note.strokes);
       if (extractedText.isNotEmpty && extractedText != note.content) {
         note.content = extractedText;
         final repository = ref.read(noteRepositoryProvider);
-        await repository.saveNote(note);
+        repository.saveNote(note);
         
         // State'i güncelle ki arama sonuçlarına yansısın
         state = [
@@ -90,7 +110,7 @@ class NotesNotifier extends Notifier<List<Note>> {
   /// Notu kalıcı olarak silmek yerine çöp kutusuna taşır (soft delete).
   Future<void> deleteNote(String id) async {
     final repository = ref.read(noteRepositoryProvider);
-    Note? target;
+    InknoteModel? target;
     for (final n in state) {
       if (n.id == id) {
         target = n;
@@ -111,7 +131,7 @@ class NotesNotifier extends Notifier<List<Note>> {
   Future<void> restoreNote(String id) async {
     final repository = ref.read(noteRepositoryProvider);
     final allNotes = await repository.getAllNotes();
-    Note? target;
+    InknoteModel? target;
     for (final n in allNotes) {
       if (n.id == id) {
         target = n;
@@ -137,10 +157,75 @@ class NotesNotifier extends Notifier<List<Note>> {
 /// Çöp kutusundaki (soft-delete edilmiş) notları döndürür.
 /// notesProvider yalnızca silinmemiş notları tutar, bu yüzden çöp kutusu
 /// verisini doğrudan repository'den okuyoruz.
-final trashedNotesProvider = FutureProvider.autoDispose<List<Note>>((ref) async {
+final trashedNotesProvider = FutureProvider.autoDispose<List<InknoteModel>>((ref) async {
   final repository = ref.watch(noteRepositoryProvider);
   final allNotes = await repository.getAllNotes();
   return allNotes.where((n) => n.isDeleted).toList()
-    ..sort((a, b) => (b.deletedAt ?? b.lastModified).compareTo(a.deletedAt ?? a.lastModified));
+    ..sort((a, b) => (b.deletedAt ?? b.updatedAt).compareTo(a.deletedAt ?? a.updatedAt));
 });
 
+final driveSyncServiceProvider = Provider<DriveSyncService>((ref) {
+  return DriveSyncService();
+});
+
+enum SyncState { idle, syncing, success, error }
+
+class SyncStateData {
+  final SyncState state;
+  final String? message;
+  SyncStateData(this.state, [this.message]);
+}
+
+final syncStateProvider = NotifierProvider<SyncStateNotifier, SyncStateData>(() {
+  return SyncStateNotifier();
+});
+
+class SyncStateNotifier extends Notifier<SyncStateData> {
+  @override
+  SyncStateData build() => SyncStateData(SyncState.idle);
+
+
+  Future<void> sync({bool silent = false}) async {
+    final driveSync = ref.read(driveSyncServiceProvider);
+    
+    if (!driveSync.isSignedIn) {
+      try {
+        if (!silent) state = SyncStateData(SyncState.syncing, 'Giriş yapılıyor...');
+        await driveSync.signIn(silent: silent);
+        if (!driveSync.isSignedIn) return; // Silent login aborted
+      } catch (e) {
+        if (!silent) state = SyncStateData(SyncState.error, 'Giriş başarısız: $e');
+        return;
+      }
+    }
+
+    try {
+      if (!silent) state = SyncStateData(SyncState.syncing, 'Senkronize ediliyor...');
+
+      
+      final repository = ref.read(noteRepositoryProvider);
+      final allNotes = await repository.getAllNotes();
+      
+      await driveSync.syncNotes(allNotes);
+      
+      // Yeniden yükleme yap (UI güncellensin)
+      ref.read(notesProvider.notifier)._loadNotes();
+      
+      state = SyncStateData(SyncState.success, 'Senkronizasyon başarılı');
+      
+      // Reset state after success
+      Future.delayed(const Duration(seconds: 3), () {
+        if (state.state == SyncState.success) {
+          state = SyncStateData(SyncState.idle);
+        }
+      });
+    } catch (e) {
+      state = SyncStateData(SyncState.error, 'Hata: $e');
+      Future.delayed(const Duration(seconds: 5), () {
+        if (state.state == SyncState.error) {
+          state = SyncStateData(SyncState.idle);
+        }
+      });
+    }
+  }
+}

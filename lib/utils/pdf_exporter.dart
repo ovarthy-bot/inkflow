@@ -1,15 +1,15 @@
-import 'package:flutter/material.dart' show Color;
+import 'package:flutter/material.dart' show Color, Colors;
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 
 import 'dart:io';
 import 'package:share_plus/share_plus.dart';
 import 'package:path_provider/path_provider.dart';
-import '../../data/models/note_model.dart' as model;
+import '../../data/models/inknote_model.dart' as model;
 import 'package:pdfx/pdfx.dart' as pdfx;
 
-class NoteExporter {
-  static Future<void> exportNoteToPdf(model.Note note) async {
+class InknoteModelPdfExporter {
+  static Future<void> exportNoteToPdf(model.InknoteModel note) async {
     final pdf = pw.Document();
     
     // A4 dimensions at 72 dpi: roughly 595 x 842
@@ -118,10 +118,10 @@ class NoteExporter {
                       ),
                     ),
                   ),
-          ],
-        ),
-      );
-    },
+                ],
+              ),
+            );
+          },
         ),
       );
     }
@@ -131,11 +131,9 @@ class NoteExporter {
     final file = File('${dir.path}/${note.title.replaceAll(' ', '_')}.pdf');
     await file.writeAsBytes(bytes);
     
-    // ignore: deprecated_member_use
-    await Share.shareXFiles(
-      [XFile(file.path)],
-      subject: note.title,
-    );
+    if (Platform.isAndroid || Platform.isIOS || Platform.isWindows) {
+      await Share.shareXFiles([XFile(file.path)], text: 'Check out this note: ${note.title}');
+    }
   }
 
   /// Draws strokes onto the PDF canvas.
@@ -143,16 +141,20 @@ class NoteExporter {
   /// [opaqueOnly] = false → draws only semi-transparent strokes (highlighter)
   static void _drawStrokes({
     required PdfGraphics canvas,
-    required List<model.StrokeData> strokes,
+    required List<model.Stroke> strokes,
     required double pageOffsetY,
     required double scale,
     required bool opaqueOnly,
   }) {
     for (final stroke in strokes) {
       if (stroke.points.isEmpty) continue;
-      if (stroke.isEraser) continue;
+      if (stroke.color == '#00000000') continue;
 
-      final strokeFlutterColor = Color(stroke.colorValue);
+      Color strokeFlutterColor = Colors.black;
+      if (stroke.color.startsWith('#')) {
+        final hex = stroke.color.substring(1);
+        strokeFlutterColor = Color(int.parse(hex, radix: 16));
+      }
       final isTransparent = (strokeFlutterColor.a * 255.0).round() < 255;
 
       // Filter by opacity type
@@ -180,10 +182,10 @@ class NoteExporter {
 
       if (stroke.points.length == 1) {
         final pt = stroke.points.first;
-        final localY = (pt.dy * scale) - pageOffsetY;
-        final radius = stroke.size * scale * 0.5;
+        final localY = (pt.y * scale) - pageOffsetY;
+        final radius = stroke.strokeWidth * scale * 0.5;
         canvas.drawEllipse(
-          pt.dx * scale,
+          pt.x * scale,
           842.0 - localY,
           radius,
           radius,
@@ -192,14 +194,14 @@ class NoteExporter {
       } else {
         // Draw as thick rounded line segments using filled ellipses
         // This mimics perfect_freehand's output better than strokePath
-        canvas.setLineWidth(stroke.size * scale);
+        canvas.setLineWidth(stroke.strokeWidth * scale);
         canvas.setLineCap(PdfLineCap.round);
         canvas.setLineJoin(PdfLineJoin.round);
 
         bool first = true;
         for (final pt in stroke.points) {
-          final px = pt.dx * scale;
-          final py = 842.0 - ((pt.dy * scale) - pageOffsetY);
+          final px = pt.x * scale;
+          final py = 842.0 - ((pt.y * scale) - pageOffsetY);
           if (first) {
             canvas.moveTo(px, py);
             first = false;
@@ -219,7 +221,7 @@ class NoteExporter {
     }
   }
 
-  static Future<void> exportNoteToText(model.Note note) async {
+  static Future<void> exportNoteToText(model.InknoteModel note) async {
     final buffer = StringBuffer();
     buffer.writeln(note.title);
     buffer.writeln('---');

@@ -1,7 +1,7 @@
 // ignore_for_file: avoid_print
 import 'package:flutter/material.dart' hide Ink;
 import 'package:google_mlkit_digital_ink_recognition/google_mlkit_digital_ink_recognition.dart';
-import '../../data/models/note_model.dart' as model;
+import '../../data/models/inknote_model.dart' as model;
 
 const _ocrLanguages = ['tr', 'en-US'];
 
@@ -37,29 +37,35 @@ class OcrService {
   /// Groups strokes by proximity so each group represents a single word/phrase.
   /// Strokes whose bounding-box centres are within [_strokeGroupingDistance]
   /// of each other (in canvas coordinates) are placed in the same group.
-  List<List<model.StrokeData>> _groupStrokes(List<model.StrokeData> strokes) {
-    // Only include non-eraser, opaque strokes
+  List<List<model.Stroke>> _groupStrokes(List<model.Stroke> strokes) {
+    // Only include opaque strokes
     final valid = strokes.where((s) {
-      if (s.isEraser || s.points.isEmpty) return false;
-      final c = Color(s.colorValue);
-      return (c.a * 255.0).round() >= 200; // Skip highlighter (semi-transparent)
+      if (s.points.isEmpty) return false;
+      int alpha = 255;
+      if (s.color.startsWith('#')) {
+        final hex = s.color.substring(1);
+        if (hex.length == 8) {
+          alpha = int.parse(hex.substring(0, 2), radix: 16);
+        }
+      }
+      return alpha >= 200; // Skip highlighter (semi-transparent)
     }).toList();
 
     if (valid.isEmpty) return [];
 
     // Compute centroid for each stroke
-    Offset centroid(model.StrokeData s) {
+    Offset centroid(model.Stroke s) {
       double sx = 0, sy = 0;
       for (final p in s.points) {
-        sx += p.dx;
-        sy += p.dy;
+        sx += p.x;
+        sy += p.y;
       }
       return Offset(sx / s.points.length, sy / s.points.length);
     }
 
     // Simple greedy grouping: assign each stroke to the nearest existing group
     // whose centroid is within the threshold; otherwise start a new group.
-    final List<List<model.StrokeData>> groups = [];
+    final List<List<model.Stroke>> groups = [];
     final List<Offset> groupCentroids = [];
 
     for (final stroke in valid) {
@@ -92,19 +98,19 @@ class OcrService {
     return groups;
   }
 
-  Ink _buildInkFromGroup(List<model.StrokeData> strokes) {
+  Ink _buildInkFromGroup(List<model.Stroke> strokes) {
     final ink = Ink();
     int syntheticTimeMs = DateTime.now().millisecondsSinceEpoch;
     for (final stroke in strokes) {
       final inkStroke = Stroke();
       int? previousTime;
       for (final point in stroke.points) {
-        final int t = point.timeMs ?? syntheticTimeMs;
+        // We don't have timeMs in the new Point model, so we simulate time completely
         final int safeTime =
-            previousTime == null ? t : (t <= previousTime ? previousTime + 1 : t);
-        inkStroke.points.add(StrokePoint(x: point.dx, y: point.dy, t: safeTime));
+            previousTime == null ? syntheticTimeMs : previousTime + 15;
+        inkStroke.points.add(StrokePoint(x: point.x, y: point.y, t: safeTime));
         previousTime = safeTime;
-        syntheticTimeMs = safeTime + 15;
+        syntheticTimeMs = safeTime;
       }
       if (inkStroke.points.length == 1) {
         final p = inkStroke.points.first;
@@ -121,7 +127,7 @@ class OcrService {
   /// Recognizes a single ink group and returns the top [_topCandidatesPerGroup]
   /// candidates across all configured languages.
   Future<List<String>> _recognizeGroup(
-      List<model.StrokeData> group, WritingArea writingArea) async {
+      List<model.Stroke> group, WritingArea writingArea) async {
     final ink = _buildInkFromGroup(group);
     if (ink.strokes.isEmpty) return [];
 
@@ -161,7 +167,7 @@ class OcrService {
   /// - All alternative candidates (for search indexing)
   ///
   /// Example result: "Merhaba TC-LOK\n[alts: Merhaba|Merhaba|TC-L0K|TC-LOK]"
-  Future<String> recognizeStrokes(List<model.StrokeData> strokes) async {
+  Future<String> recognizeStrokes(List<model.Stroke> strokes) async {
     if (strokes.isEmpty) return '';
     try {
       await downloadModelsIfNeeded();
@@ -172,11 +178,11 @@ class OcrService {
       // Sort groups left-to-right, top-to-bottom (reading order)
       // Use the Y of the first stroke's first point as the primary sort key
       groups.sort((a, b) {
-        final ay = a.first.points.first.dy;
-        final by = b.first.points.first.dy;
+        final ay = a.first.points.first.y;
+        final by = b.first.points.first.y;
         if ((ay - by).abs() > 60) return ay.compareTo(by);
         // Same line → sort by X
-        return a.first.points.first.dx.compareTo(b.first.points.first.dx);
+        return a.first.points.first.x.compareTo(b.first.points.first.x);
       });
 
       // Determine the bounding writing area from the actual stroke positions
@@ -185,10 +191,10 @@ class OcrService {
       for (final group in groups) {
         for (final stroke in group) {
           for (final pt in stroke.points) {
-            if (pt.dx < minX) minX = pt.dx;
-            if (pt.dy < minY) minY = pt.dy;
-            if (pt.dx > maxX) maxX = pt.dx;
-            if (pt.dy > maxY) maxY = pt.dy;
+            if (pt.x < minX) minX = pt.x;
+            if (pt.y < minY) minY = pt.y;
+            if (pt.x > maxX) maxX = pt.x;
+            if (pt.y > maxY) maxY = pt.y;
           }
         }
       }

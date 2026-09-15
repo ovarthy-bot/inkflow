@@ -3,11 +3,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../widgets/canvas_widget.dart';
 import '../../providers/note_providers.dart';
 import '../../utils/pdf_exporter.dart';
-import '../../data/models/note_model.dart';
+import '../../data/models/inknote_model.dart' as model;
 import 'package:file_picker/file_picker.dart' as file_picker;
 
 class CanvasScreen extends ConsumerWidget {
-  final Note note;
+  final model.InknoteModel note;
   
   const CanvasScreen({super.key, required this.note});
 
@@ -32,7 +32,7 @@ class CanvasScreen extends ConsumerWidget {
           ),
           onChanged: (value) {
             note.title = value;
-            note.lastModified = DateTime.now();
+            note.updatedAt = DateTime.now();
             ref.read(notesProvider.notifier).updateNote(note);
           },
         ),
@@ -47,7 +47,7 @@ class CanvasScreen extends ConsumerWidget {
               );
               if (file != null && file.path != null) {
                 note.pdfPath = file.path;
-                note.lastModified = DateTime.now();
+                note.updatedAt = DateTime.now();
                 ref.read(notesProvider.notifier).updateNote(note);
               }
             },
@@ -85,9 +85,9 @@ class CanvasScreen extends ConsumerWidget {
             tooltip: 'Paylaş',
             onSelected: (value) async {
               if (value == 'pdf') {
-                await NoteExporter.exportNoteToPdf(note);
+                await InknoteModelPdfExporter.exportNoteToPdf(note);
               } else if (value == 'text') {
-                await NoteExporter.exportNoteToText(note);
+                await InknoteModelPdfExporter.exportNoteToText(note);
               }
             },
             itemBuilder: (BuildContext context) => <PopupMenuEntry<String>>[

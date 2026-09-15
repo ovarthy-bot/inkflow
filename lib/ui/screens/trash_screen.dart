@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 import '../../providers/note_providers.dart';
-import '../../data/models/note_model.dart';
+import '../../data/models/inknote_model.dart' as model;
 
 class TrashScreen extends ConsumerWidget {
   const TrashScreen({super.key});
@@ -42,7 +42,7 @@ class TrashScreen extends ConsumerWidget {
                 note: note,
                 dateLabel: note.deletedAt != null
                     ? 'Silindi: ${dateFormat.format(note.deletedAt!)}'
-                    : dateFormat.format(note.lastModified),
+                    : dateFormat.format(note.updatedAt),
                 onRestore: () {
                   ref.read(notesProvider.notifier).restoreNote(note.id);
                   ref.invalidate(trashedNotesProvider);
@@ -82,7 +82,7 @@ class TrashScreen extends ConsumerWidget {
 }
 
 class _TrashNoteTile extends StatelessWidget {
-  final Note note;
+  final model.InknoteModel note;
   final String dateLabel;
   final VoidCallback onRestore;
   final VoidCallback onDeleteForever;

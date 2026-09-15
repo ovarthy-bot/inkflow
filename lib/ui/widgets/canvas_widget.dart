@@ -5,7 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
 import '../../providers/note_providers.dart';
 import '../../providers/settings_provider.dart';
-import '../../data/models/note_model.dart' as model;
+import '../../data/models/inknote_model.dart' as model;
 import 'package:pdfx/pdfx.dart';
 import 'package:flutter/gestures.dart';
 
@@ -18,7 +18,8 @@ class CanvasWidget extends ConsumerStatefulWidget {
 }
 
 class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
-  model.StrokeData? _currentStroke;
+  model.Stroke? _currentStroke;
+  final GlobalKey _canvasKey = GlobalKey();
   
   bool _isDrawing = false;
   // Two-finger gestures belong exclusively to InteractiveViewer. Tracking touch
@@ -50,7 +51,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
   static const double _highlighterSize = 18.0;
   
   // Undo/Redo State
-  final List<model.StrokeData> _undoHistory = [];
+  final List<model.Stroke> _undoHistory = [];
 
   // Colors available in the toolbar
   final List<Color> _colors = [
@@ -110,7 +111,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     }
   }
 
-  Future<void> _importPdf(model.Note activeNote) async {
+  Future<void> _importPdf(model.InknoteModel activeNote) async {
     final file = await FilePicker.pickFile(
       type: FileType.custom,
       allowedExtensions: ['pdf'],
@@ -118,7 +119,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     if (file != null && file.path != null) {
       setState(() {
         activeNote.pdfPath = file.path;
-        activeNote.lastModified = DateTime.now();
+        activeNote.updatedAt = DateTime.now();
         // Reset old controller
         _pdfPages = [];
         _hasPdf = false;
@@ -141,7 +142,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
           } else {
             currentText.text = _textController.text;
           }
-          activeNote.lastModified = DateTime.now();
+          activeNote.updatedAt = DateTime.now();
           ref.read(notesProvider.notifier).updateNote(activeNote);
         } catch (_) {}
       }
@@ -310,7 +311,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                 }
                                                 setState(() {
                                                   _activeEditingTextId = null;
-                                                  activeNote.lastModified = DateTime.now();
+                                                  activeNote.updatedAt = DateTime.now();
                                                 });
                                                 ref.read(notesProvider.notifier).updateNote(activeNote);
                                               } catch (_) {}
@@ -358,6 +359,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                           },
                                           onPointerSignal: (event) {},  
                                           child: Container(
+                                            key: _canvasKey,
                                             color: Colors.transparent,
                                             width: double.infinity,
                                             height: double.infinity,
@@ -393,7 +395,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     );
   }
 
-  Widget _buildTextOverlays(model.Note activeNote, Color canvasBackgroundColor, double actualCanvasWidth, bool hasPdf) {
+  Widget _buildTextOverlays(model.InknoteModel activeNote, Color canvasBackgroundColor, double actualCanvasWidth, bool hasPdf) {
     return Stack(
       children: activeNote.texts.map((textData) {
         final isEditing = textData.id == _activeEditingTextId;
@@ -406,7 +408,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
               setState(() {
                 textData.x += details.delta.dx;
                 textData.y += details.delta.dy;
-                activeNote.lastModified = DateTime.now();
+                activeNote.updatedAt = DateTime.now();
               });
               ref.read(notesProvider.notifier).updateNote(activeNote);
             },
@@ -451,7 +453,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                         onChanged: (value) {
                           setState(() {
                             textData.text = value;
-                            activeNote.lastModified = DateTime.now();
+                            activeNote.updatedAt = DateTime.now();
                           });
                           ref.read(notesProvider.notifier).updateNote(activeNote);
                         },
@@ -463,7 +465,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                               textData.text = value;
                             }
                             _activeEditingTextId = null;
-                            activeNote.lastModified = DateTime.now();
+                            activeNote.updatedAt = DateTime.now();
                           });
                           ref.read(notesProvider.notifier).updateNote(activeNote);
                         },
@@ -494,7 +496,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     });
   }
 
-  void _createNewText(Offset position, model.Note activeNote) {
+  void _createNewText(Offset position, model.InknoteModel activeNote) {
     final newText = model.TextData(
       id: DateTime.now().millisecondsSinceEpoch.toString(),
       text: "",
@@ -514,7 +516,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
 
 
 
-  Widget _buildToolbar(model.Note activeNote, Color canvasBackgroundColor) {
+  Widget _buildToolbar(model.InknoteModel activeNote, Color canvasBackgroundColor) {
     final theme = Theme.of(context);
     
     return Container(
@@ -656,7 +658,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                         if (_activeEditingTextId != null) {
                           final text = activeNote.texts.firstWhere((t) => t.id == _activeEditingTextId);
                           text.isBold = !text.isBold;
-                          activeNote.lastModified = DateTime.now();
+                          activeNote.updatedAt = DateTime.now();
                           ref.read(notesProvider.notifier).updateNote(activeNote);
                         } else {
                           _isTextBold = !_isTextBold;
@@ -753,21 +755,21 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     );
   }
 
-  void _undo(model.Note activeNote) {
+  void _undo(model.InknoteModel activeNote) {
     if (activeNote.strokes.isNotEmpty) {
       setState(() {
         _undoHistory.add(activeNote.strokes.removeLast());
-        activeNote.lastModified = DateTime.now();
+        activeNote.updatedAt = DateTime.now();
       });
       ref.read(notesProvider.notifier).updateNote(activeNote);
     }
   }
 
-  void _redo(model.Note activeNote) {
+  void _redo(model.InknoteModel activeNote) {
     if (_undoHistory.isNotEmpty) {
       setState(() {
         activeNote.strokes.add(_undoHistory.removeLast());
-        activeNote.lastModified = DateTime.now();
+        activeNote.updatedAt = DateTime.now();
       });
       ref.read(notesProvider.notifier).updateNote(activeNote);
     }
@@ -807,7 +809,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     return isSecondary || isTertiary || hasOtherButtons;
   }
 
-  void _onPointerDown(PointerEvent event, model.Note activeNote) {
+  void _onPointerDown(PointerEvent event, model.InknoteModel activeNote) {
     if (event.kind == PointerDeviceKind.touch && _multiTouchGesture) return;
     if (!_shouldDraw(event)) return;
     
@@ -816,7 +818,9 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     final bool effectiveEraser = _isEraserMode || _isBarrelEraserActive || dartBarrel;
     final bool effectiveHighlighter = _isHighlighterMode || _isSecondBtnHighlighter;
                                  
-    final offset = event.localPosition;
+    final RenderBox? renderBox = _canvasKey.currentContext?.findRenderObject() as RenderBox?;
+    if (renderBox == null) return;
+    final offset = renderBox.globalToLocal(event.position);
     final pressure = _normalizePressure(event);
     
     // Determine color and size based on active mode
@@ -837,31 +841,43 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
       _isDrawing = true;
       _debugPenState = "Down: eraser=$effectiveEraser, hl=$effectiveHighlighter";
       
-      _currentStroke = model.StrokeData(
-        points: [model.OffsetData(offset.dx, offset.dy, pressure, DateTime.now().millisecondsSinceEpoch)],
-        colorValue: strokeColor,
-        size: strokeSize,
-        isEraser: effectiveEraser,
+      String finalStrokeColor = '#000000';
+      if (effectiveEraser) {
+          finalStrokeColor = '#00000000';
+      } else if (effectiveHighlighter) {
+          finalStrokeColor = '#66FFF200';
+      } else {
+          finalStrokeColor = '#' + strokeColor.toRadixString(16).padLeft(8, '0');
+      }
+      
+      _currentStroke = model.Stroke(
+        points: [model.Point(offset.dx, offset.dy)],
+        pressure: [pressure],
+        color: finalStrokeColor,
+        strokeWidth: strokeSize,
       );
       // Clear redo history when new stroke starts
       _undoHistory.clear();
     });
   }
 
-  void _onPointerMove(PointerEvent event, model.Note activeNote) {
+  void _onPointerMove(PointerEvent event, model.InknoteModel activeNote) {
     if (event.kind == PointerDeviceKind.touch && _multiTouchGesture) return;
     if (_currentStroke == null) return;
     
-    final offset = event.localPosition;
+    final RenderBox? renderBox = _canvasKey.currentContext?.findRenderObject() as RenderBox?;
+    if (renderBox == null) return;
+    final offset = renderBox.globalToLocal(event.position);
     final pressure = _normalizePressure(event);
 
     setState(() {
       _debugPenState = "Move: buttons=${event.buttons}, kind=${event.kind.name}";
-      _currentStroke!.points.add(model.OffsetData(offset.dx, offset.dy, pressure, DateTime.now().millisecondsSinceEpoch));
+      _currentStroke!.points.add(model.Point(offset.dx, offset.dy));
+      _currentStroke!.pressure.add(pressure);
     });
   }
 
-  void _onPointerUp(PointerEvent event, model.Note activeNote) {
+  void _onPointerUp(PointerEvent event, model.InknoteModel activeNote) {
     if (_currentStroke == null) {
       if (_isBarrelEraserActive) {
         setState(() {
@@ -876,7 +892,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     
     setState(() {
       activeNote.strokes.add(_currentStroke!);
-      activeNote.lastModified = DateTime.now();
+      activeNote.updatedAt = DateTime.now();
       _currentStroke = null;
       _isBarrelEraserActive = false; // Reset barrel flag
       _isDrawing = false;
@@ -910,9 +926,9 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
 }
 
 class StrokePainter extends CustomPainter {
-  final List<model.StrokeData> strokes;
+  final List<model.Stroke> strokes;
   final List<model.TextData>? texts;
-  final model.StrokeData? currentStroke;
+  final model.Stroke? currentStroke;
   final Color backgroundColor;
   final bool hasPdf;
 
@@ -973,16 +989,23 @@ class StrokePainter extends CustomPainter {
     textPainter.paint(canvas, Offset(textData.x, textData.y));
   }
 
-  void _paintStroke(Canvas canvas, model.StrokeData strokeData) {
+  void _paintStroke(Canvas canvas, model.Stroke strokeData) {
     if (strokeData.points.isEmpty) return;
 
     // Use actual pressure data stored per point
-    final points = strokeData.points.map((p) => Point(p.dx, p.dy, p.pressure)).toList();
+    final points = <PointVector>[];
+    for (int i = 0; i < strokeData.points.length; i++) {
+        points.add(PointVector(
+            strokeData.points[i].x, 
+            strokeData.points[i].y, 
+            i < strokeData.pressure.length ? strokeData.pressure[i] : 1.0
+        ));
+    }
     
     final stroke = getStroke(
       points,
       options: StrokeOptions(
-        size: strokeData.size,
+        size: strokeData.strokeWidth,
         thinning: 0.7,
         smoothing: 0.5,
         streamline: 0.5,
@@ -1000,7 +1023,11 @@ class StrokePainter extends CustomPainter {
       path.quadraticBezierTo(p0.dx, p0.dy, (p0.dx + p1.dx) / 2, (p0.dy + p1.dy) / 2);
     }
 
-    Color finalColor = Color(strokeData.colorValue);
+    Color finalColor = Colors.black;
+    if (strokeData.color.startsWith('#')) {
+      final hex = strokeData.color.substring(1);
+      finalColor = Color(int.parse(hex, radix: 16));
+    }
     
     // Smart Color: if background is AMOLED Black and stroke is Black, render as white
     if (!hasPdf && backgroundColor == Colors.black && finalColor == Colors.black) {
@@ -1011,7 +1038,7 @@ class StrokePainter extends CustomPainter {
       ..color = finalColor
       ..style = PaintingStyle.fill;
       
-    if (strokeData.isEraser) {
+    if (strokeData.color == '#00000000') {
        paint.blendMode = BlendMode.clear;
     }
 

@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../providers/note_providers.dart';
-import '../../data/models/note_model.dart';
+import '../../data/models/inknote_model.dart' as model;
 import '../widgets/canvas_widget.dart';
 import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -55,10 +55,11 @@ class _QuickMemoScreenState extends ConsumerState<QuickMemoScreen>
       final now = DateTime.now();
       final title = 'Quick Memo - ${DateFormat('MMM dd, HH:mm').format(now)}';
 
-      final memo = Note(
+      final memo = model.InknoteModel(
         id: DateTime.now().millisecondsSinceEpoch.toString(),
         title: title,
-        lastModified: now,
+        createdAt: now,
+        updatedAt: now,
         strokes: [],
       );
 

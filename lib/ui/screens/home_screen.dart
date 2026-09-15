@@ -2,7 +2,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../providers/note_providers.dart';
-import '../../data/models/note_model.dart';
+import '../../data/models/inknote_model.dart' as model;
 import '../widgets/canvas_widget.dart';
 import 'canvas_screen.dart';
 import 'settings_screen.dart';
@@ -28,6 +28,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   void initState() {
     super.initState();
     _checkPermissions();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      ref.read(syncStateProvider.notifier).sync(silent: true);
+    });
   }
 
   Future<void> _checkPermissions() async {
@@ -47,9 +50,32 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // Sync UI dinleyicisi
+    ref.listen(syncStateProvider, (previous, next) {
+      if (next.state == SyncState.success) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(next.message ?? 'Başarılı')));
+      } else if (next.state == SyncState.error) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(next.message ?? 'Hata'), backgroundColor: Colors.red));
+      }
+    });
+
+    final syncState = ref.watch(syncStateProvider);
+    final driveSync = ref.read(driveSyncServiceProvider);
+
+    Widget syncIcon;
+    if (syncState.state == SyncState.syncing) {
+      syncIcon = Container(
+        width: 24, height: 24,
+        padding: const EdgeInsets.all(4.0),
+        child: const CircularProgressIndicator(strokeWidth: 2.0, color: Colors.white),
+      );
+    } else {
+      syncIcon = Icon(driveSync.isSignedIn ? Icons.cloud_done : Icons.cloud_off);
+    }
+
     // Tüm notları al ve tarihe göre yeniden eskiye sırala
     final allNotes = ref.watch(notesProvider).toList()
-      ..sort((a, b) => b.lastModified.compareTo(a.lastModified));
+      ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
 
     // Arama filtresi: Başlıkta veya içerikte (metinler veya OCR content) arama yap
     final filteredNotes = allNotes.where((note) {
@@ -78,7 +104,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   onPressed: () async {
                     for (final id in _selectedNotes) {
                        final note = allNotes.firstWhere((n) => n.id == id);
-                       await NoteExporter.exportNoteToPdf(note);
+                       await InknoteModelPdfExporter.exportNoteToPdf(note);
                     }
                     setState(() => _selectedNotes.clear());
                   },
@@ -89,7 +115,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   onPressed: () async {
                     for (final id in _selectedNotes) {
                        final note = allNotes.firstWhere((n) => n.id == id);
-                       await NoteExporter.exportNoteToText(note);
+                       await InknoteModelPdfExporter.exportNoteToText(note);
                     }
                     setState(() => _selectedNotes.clear());
                   },
@@ -110,6 +136,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               title: _buildSearchBar(),
               actions: [
                 IconButton(
+                  icon: syncIcon,
+                  tooltip: 'Cloud Sync',
+                  onPressed: syncState.state == SyncState.syncing 
+                      ? null 
+                      : () => ref.read(syncStateProvider.notifier).sync(),
+                ),
+                IconButton(
                   icon: const Icon(Icons.picture_as_pdf),
                   tooltip: 'PDF İçe Aktar',
                   onPressed: () async {
@@ -119,11 +152,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                     );
                     
                     if (file != null && file.path != null) {
-                      final newNote = Note(
+                      final newNote = model.InknoteModel(
                         id: DateTime.now().millisecondsSinceEpoch.toString(),
                         title: file.name,
                         strokes: [],
-                        lastModified: DateTime.now(),
+                        createdAt: DateTime.now(), updatedAt: DateTime.now(),
                         pdfPath: file.path,
                       );
                       ref.read(activeNoteProvider.notifier).setNote(newNote);
@@ -209,11 +242,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             ),
       floatingActionButton: FloatingActionButton(
         onPressed: () {
-          final newNote = Note(
+          final newNote = model.InknoteModel(
             id: DateTime.now().millisecondsSinceEpoch.toString(),
             title: 'Yeni Not',
             strokes: [],
-            lastModified: DateTime.now(),
+            createdAt: DateTime.now(), updatedAt: DateTime.now(),
           );
           // activeNoteProvider'ı burada, senkron olarak set ediyoruz.
           // CanvasScreen'in postFrameCallback'ine kadar beklenirse, ekran
@@ -272,7 +305,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 }
 
 class _NoteCard extends StatefulWidget {
-  final Note note;
+  final model.InknoteModel note;
   final bool isSelected;
   final VoidCallback onTap;
   final VoidCallback onLongPress;
@@ -462,7 +495,7 @@ class _NoteCardState extends State<_NoteCard> {
                   ),
                   const SizedBox(height: 4),
                   Text(
-                    '${note.lastModified.day}/${note.lastModified.month}/${note.lastModified.year}',
+                    '${note.updatedAt.day}/${note.updatedAt.month}/${note.updatedAt.year}',
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: theme.colorScheme.onSurfaceVariant,
                     ),
