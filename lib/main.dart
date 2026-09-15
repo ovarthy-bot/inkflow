@@ -6,9 +6,11 @@ import 'ui/screens/home_screen.dart';
 import 'ui/screens/quick_memo_screen.dart';
 import 'package:quick_actions/quick_actions.dart';
 import 'providers/settings_provider.dart';
+import 'package:flutter_dotenv/flutter_dotenv.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await dotenv.load(fileName: ".env");
   
   runApp(
     const ProviderScope(

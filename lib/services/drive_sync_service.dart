@@ -55,6 +55,7 @@ class DriveSyncService {
       final windowsClientId = dotenv.env['WINDOWS_CLIENT_ID'] ?? '';
       final windowsClientSecret = dotenv.env['WINDOWS_CLIENT_SECRET'] ?? ''; 
       if (windowsClientId.isEmpty) throw Exception('WINDOWS_CLIENT_ID is missing in .env file');
+      if (windowsClientSecret.isEmpty) throw Exception('WINDOWS_CLIENT_SECRET is missing in .env file');
       _httpClient = await _doLocalServerAuthFlow(windowsClientId, windowsClientSecret);
     } else {
       // Android Flow using google_sign_in
@@ -99,7 +100,8 @@ class DriveSyncService {
           tokenData['refresh_token'],
           [drive.DriveApi.driveAppdataScope, drive.DriveApi.driveFileScope],
         );
-        return authenticatedClient(http.Client(), credentials);
+        final authClientId = ClientId(clientId, clientSecret);
+        return autoRefreshingClient(authClientId, credentials, http.Client());
       } catch (e) {
         // Token corrupted or invalid, proceed to login
       }
@@ -174,7 +176,8 @@ class DriveSyncService {
       // Ignore save error
     }
 
-    return authenticatedClient(http.Client(), credentials);
+    final authClientId = ClientId(clientId, clientSecret);
+    return autoRefreshingClient(authClientId, credentials, http.Client());
   }
 
   Future<void> signOut() async {
