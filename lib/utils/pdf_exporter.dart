@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart' show Color, Colors;
+import 'package:flutter/material.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 
@@ -9,7 +9,49 @@ import '../../data/models/inknote_model.dart' as model;
 import 'package:pdfx/pdfx.dart' as pdfx;
 
 class InknoteModelPdfExporter {
-  static Future<void> exportNoteToPdf(model.InknoteModel note) async {
+  static Future<void> showExportDialog(BuildContext context, model.InknoteModel note) async {
+    bool showPageNumbers = true;
+    
+    final bool? shouldExport = await showDialog<bool>(
+      context: context,
+      builder: (context) {
+        return StatefulBuilder(
+          builder: (context, setState) {
+            return AlertDialog(
+              title: const Text('PDF Olarak Dışa Aktar'),
+              content: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text('Sayfa numaraları PDF\'te görünsün mü?'),
+                  const Spacer(),
+                  Switch(
+                    value: showPageNumbers,
+                    onChanged: (val) => setState(() => showPageNumbers = val),
+                  ),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context, false),
+                  child: const Text('İptal'),
+                ),
+                TextButton(
+                  onPressed: () => Navigator.pop(context, true),
+                  child: const Text('Oluştur', style: TextStyle(fontWeight: FontWeight.bold)),
+                ),
+              ],
+            );
+          }
+        );
+      },
+    );
+
+    if (shouldExport == true) {
+      await exportNoteToPdf(note, showPageNumbers: showPageNumbers);
+    }
+  }
+
+  static Future<void> exportNoteToPdf(model.InknoteModel note, {bool showPageNumbers = true}) async {
     final pdf = pw.Document();
     
     // A4 dimensions at 72 dpi: roughly 595 x 842
@@ -114,6 +156,21 @@ class InknoteModelPdfExporter {
                               ),
                             );
                           }),
+                          
+                          // Watermarks
+                          if (showPageNumbers && !note.pdfPath.toString().isNotEmpty)
+                            pw.Positioned(
+                              bottom: 20,
+                              right: 30,
+                              child: pw.Text(
+                                'Sayfa ${i + 1}',
+                                style: pw.TextStyle(
+                                  fontSize: 48 * scale,
+                                  fontWeight: pw.FontWeight.bold,
+                                  color: const PdfColor(0.5, 0.5, 0.5, 0.2), // 20% transparent gray
+                                ),
+                              ),
+                            ),
                         ],
                       ),
                     ),

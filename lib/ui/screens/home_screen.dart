@@ -104,7 +104,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   onPressed: () async {
                     for (final id in _selectedNotes) {
                        final note = allNotes.firstWhere((n) => n.id == id);
-                       await InknoteModelPdfExporter.exportNoteToPdf(note);
+                       await InknoteModelPdfExporter.showExportDialog(context, note);
                     }
                     setState(() => _selectedNotes.clear());
                   },

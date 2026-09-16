@@ -10,6 +10,7 @@ class InknoteModel {
   bool isDeleted;
   DateTime? deletedAt;
   String? pdfPath;
+  int pageCount;
 
   InknoteModel({
     required this.id,
@@ -23,6 +24,7 @@ class InknoteModel {
     this.isDeleted = false,
     this.deletedAt,
     this.pdfPath,
+    this.pageCount = 1,
   });
 
     bool get isEmptyContent => strokes.isEmpty && content.isEmpty;
@@ -39,6 +41,7 @@ class InknoteModel {
         'isDeleted': isDeleted,
         'deletedAt': deletedAt?.toIso8601String(),
         'pdfPath': pdfPath,
+        'pageCount': pageCount,
       };
 
   factory InknoteModel.fromJson(Map<String, dynamic> json) => InknoteModel(
@@ -59,6 +62,7 @@ class InknoteModel {
         isDeleted: json['isDeleted'] ?? false,
         deletedAt: json['deletedAt'] != null ? DateTime.parse(json['deletedAt']) : null,
         pdfPath: json['pdfPath'],
+        pageCount: json['pageCount'] ?? 1,
       );
 }
 

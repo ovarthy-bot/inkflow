@@ -162,23 +162,28 @@ class MainActivity : FlutterActivity() {
             // Tell Flutter to handle dock event
             methodChannel?.invokeMethod("onSPenDocked", null)
             
-            // Remove every flag that could keep the display awake. Then use
-            // the supported device-admin lock API so the display actually
-            // goes to sleep instead of merely showing the keyguard.
-            window.clearFlags(
-                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
-                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
-                        WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                        WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
-            )
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                setTurnScreenOn(false)
-                setShowWhenLocked(false)
+            val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+            val isMemoActive = prefs.getBoolean("flutter_isMemoScreenActive", false)
+            
+            if (isMemoActive) {
+                // Remove every flag that could keep the display awake. Then use
+                // the supported device-admin lock API so the display actually
+                // goes to sleep instead of merely showing the keyguard.
+                window.clearFlags(
+                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                            WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
+                            WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                            WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    setTurnScreenOn(false)
+                    setShowWhenLocked(false)
+                }
+                if (!lockDevice(this)) {
+                    Log.w(TAG, "Device-admin lock unavailable; finishing Activity only")
+                }
+                finishAndRemoveTask()
             }
-            if (!lockDevice(this)) {
-                Log.w(TAG, "Device-admin lock unavailable; finishing Activity only")
-            }
-            finishAndRemoveTask()
             return
         }
 

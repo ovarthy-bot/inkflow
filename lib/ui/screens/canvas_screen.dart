@@ -85,7 +85,7 @@ class CanvasScreen extends ConsumerWidget {
             tooltip: 'Paylaş',
             onSelected: (value) async {
               if (value == 'pdf') {
-                await InknoteModelPdfExporter.exportNoteToPdf(note);
+                await InknoteModelPdfExporter.showExportDialog(context, note);
               } else if (value == 'text') {
                 await InknoteModelPdfExporter.exportNoteToText(note);
               }

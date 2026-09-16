@@ -22,12 +22,12 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
   final GlobalKey _canvasKey = GlobalKey();
   
   bool _isDrawing = false;
-  // Two-finger gestures belong exclusively to InteractiveViewer. Tracking touch
-  // pointers here prevents touch-to-draw from stealing the pinch gesture.
   final Set<int> _activeTouchPointers = <int>{};
   bool _multiTouchGesture = false;
-  // Pan is disabled while stylus/pen is drawing to prevent simultaneous scroll.
   bool _panEnabled = true;
+  
+  String _pullStatus = "none";
+  double _viewportHeight = 1000.0;
   
   // Toolbar State
   bool _isTextMode = false;
@@ -68,6 +68,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
   int _pdfPageCount = 1;
   
   final TransformationController _transformationController = TransformationController();
+  bool _isZoomInitialized = false;
 
   @override
   void initState() {
@@ -221,63 +222,139 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
             child: Focus(
               autofocus: true,
               child: Container(
-                color: Theme.of(context).colorScheme.surfaceVariant,
-                child: Center(
-                  child: Container(
-                    width: 800,
-                    height: 1131.0 * (_hasPdf ? _pdfPageCount : 1), // Dynamically scale height based on PDF pages
-                    color: canvasBackgroundColor,
-                    child: ClipRect(
-                      child: LayoutBuilder(
-                        builder: (context, constraints) {
-                          final actualCanvasWidth = constraints.maxWidth;
-                          return InteractiveViewer(
-                              clipBehavior: Clip.none,
-                              transformationController: _transformationController,
+                color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                child: ClipRect(
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      _viewportHeight = constraints.maxHeight;
+                      final actualCanvasWidth = constraints.maxWidth;
+                      final double canvasHeight = 1131.0 * (_hasPdf ? _pdfPageCount : activeNote.pageCount);
+                      if (!_hasPdf && !_isZoomInitialized) {
+                        _isZoomInitialized = true;
+                        WidgetsBinding.instance.addPostFrameCallback((_) {
+                          if (mounted) {
+                            if (actualCanvasWidth < 800) {
+                              final offsetX = (actualCanvasWidth - 800) / 2.0;
+                              _transformationController.value = Matrix4.identity()..translate(offsetX, 0.0);
+                            } else {
+                              _transformationController.value = Matrix4.identity();
+                            }
+                          }
+                        });
+                      }
+                      
+                      return Stack(
+                        children: [
+                          Positioned.fill(
+                            child: InteractiveViewer(
+                                alignment: Alignment.topCenter,
+                                clipBehavior: Clip.none,
+                                transformationController: _transformationController,
                               minScale: 0.1,
                               maxScale: 20.0,
                               boundaryMargin: _hasPdf
                                   ? const EdgeInsets.all(0)
-                                  : const EdgeInsets.all(double.infinity),
-                              // Disable pan while drawing to prevent simultaneous scroll.
+                                  : const EdgeInsets.only(bottom: 250.0),
+                              onInteractionUpdate: (details) {
+                                if (_hasPdf) return;
+                                final scale = _transformationController.value.row1[1];
+                                final ty = _transformationController.value.row1[3];
+                                final scaledHeight = canvasHeight * scale;
+                                
+                                double normalMinTy = _viewportHeight - scaledHeight;
+                                if (normalMinTy > 0) normalMinTy = 0;
+                                double overscroll = normalMinTy - ty;
+                                
+                                if (overscroll > 0) {
+                                  if (overscroll >= 120.0) {
+                                    if (_pullStatus != "release") setState(() => _pullStatus = "release");
+                                  } else {
+                                    if (_pullStatus != "pull") setState(() => _pullStatus = "pull");
+                                  }
+                                } else {
+                                  if (_pullStatus != "none") setState(() => _pullStatus = "none");
+                                }
+                              },
+                              onInteractionEnd: (details) {
+                                if (_pullStatus == "release") {
+                                  setState(() {
+                                    activeNote.pageCount += 1;
+                                    _pullStatus = "none";
+                                  });
+                                  ref.read(notesProvider.notifier).updateNote(activeNote);
+                                } else {
+                                  if (_pullStatus != "none") setState(() => _pullStatus = "none");
+                                }
+                              },
                               panEnabled: _panEnabled,
                               scaleEnabled: _panEnabled,
                               constrained: false,
-                              child: SizedBox(
-                                width: 800,
-                                height: 1131.0 * (_hasPdf ? _pdfPageCount : 1),
+                              child: Container(
+                                width: _hasPdf ? 800 : (actualCanvasWidth > 800 ? actualCanvasWidth : 800),
+                                height: canvasHeight,
+                                color: Theme.of(context).colorScheme.surfaceContainerHighest,
                                 child: Stack(
+                                  alignment: Alignment.topCenter,
                                   children: [
-                                    // 0. PDF Background Layer
-                                    if (_hasPdf && _pdfPages.isNotEmpty)
+                                    Container(
+                                      width: 800,
+                                      height: canvasHeight,
+                                      color: canvasBackgroundColor,
+                                      child: Stack(
+                                        children: [
+                                          // 0. PDF Background Layer
+                                      if (_hasPdf && _pdfPages.isNotEmpty)
+                                        Positioned.fill(
+                                          child: IgnorePointer(
+                                            child: Column(
+                                              children: _pdfPages.map((bytes) => Expanded(
+                                                child: SizedBox(
+                                                  width: double.infinity,
+                                                  child: bytes != null ? Image.memory(bytes, fit: BoxFit.fill) : const SizedBox(),
+                                                ),
+                                              )).toList(),
+                                            ),
+                                          ),
+                                        ),
+                                      // 0.5. Watermark Layer
+                                      if (!_hasPdf)
+                                        Positioned.fill(
+                                          child: IgnorePointer(
+                                            child: Stack(
+                                              children: List.generate(activeNote.pageCount, (index) {
+                                                return Positioned(
+                                                  bottom: canvasHeight - (1131.0 * (index + 1)) + 20,
+                                                  right: 30,
+                                                  child: Text(
+                                                    'Sayfa ${index + 1}',
+                                                    style: TextStyle(
+                                                      fontSize: 48,
+                                                      fontWeight: FontWeight.bold,
+                                                      color: (canvasBackgroundColor == Colors.black ? Colors.white : Colors.black).withValues(alpha: 0.1),
+                                                    ),
+                                                  ),
+                                                );
+                                              }),
+                                            ),
+                                          ),
+                                        ),
+                                      // 1. Background Grid Layer
                                       Positioned.fill(
-                                        child: IgnorePointer(
-                                          child: Column(
-                                            children: _pdfPages.map((bytes) => Expanded(
-                                              child: SizedBox(
-                                                width: double.infinity,
-                                                child: bytes != null ? Image.memory(bytes, fit: BoxFit.fill) : const SizedBox(),
-                                              ),
-                                            )).toList(),
+                                        child: RepaintBoundary(
+                                          child: CustomPaint(
+                                            painter: GridPainter(
+                                              gridColor: canvasBackgroundColor == Colors.black 
+                                                  ? Colors.white12 
+                                                  : Colors.black12,
+                                            ),
                                           ),
                                         ),
                                       ),
-                                    // 1. Background Grid Layer
-                                    Positioned.fill(
-                                      child: RepaintBoundary(
-                                        child: CustomPaint(
-                                          painter: GridPainter(
-                                            gridColor: canvasBackgroundColor == Colors.black 
-                                                ? Colors.white12 
-                                                : Colors.black12,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
                                     // 2. Drawing Layer
                                     Positioned.fill(
                                       child: RepaintBoundary(
                                         child: Listener(
+                                          behavior: HitTestBehavior.translucent,
                                           onPointerDown: (event) {
                                             // Track touch pointers for multi-touch detection
                                             if (event.kind == PointerDeviceKind.touch) {
@@ -301,20 +378,8 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                             }
 
                                             if (_activeEditingTextId != null) {
-                                              // Save current text
-                                              try {
-                                                final currentText = activeNote.texts.firstWhere((t) => t.id == _activeEditingTextId);
-                                                if (_textController.text.trim().isEmpty) {
-                                                  activeNote.texts.remove(currentText);
-                                                } else {
-                                                  currentText.text = _textController.text;
-                                                }
-                                                setState(() {
-                                                  _activeEditingTextId = null;
-                                                  activeNote.updatedAt = DateTime.now();
-                                                });
-                                                ref.read(notesProvider.notifier).updateNote(activeNote);
-                                              } catch (_) {}
+                                              // Let TapRegion handle closing the text field.
+                                              return;
                                             } else if (_isTextMode) {
                                               _createNewText(event.localPosition, activeNote);
                                               return;
@@ -376,15 +441,55 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                       ),
                                     ),
                                     
-                                    // 3. Text Layer
-                                    _buildTextOverlays(activeNote, canvasBackgroundColor, actualCanvasWidth, _hasPdf),
+                                          // 3. Text Layer
+                                          _buildTextOverlays(activeNote, canvasBackgroundColor, 800.0, _hasPdf),
+                                        ],
+                                      ),
+                                    ),
                                   ],
                                 ),
                               ),
-                          );
-                        }
-                      ),
-                    ),
+                            ),
+                          ),
+                          
+                          // Pull-to-add Indicator
+                          if (_pullStatus != "none")
+                            Positioned(
+                              bottom: 40,
+                              left: 0,
+                              right: 0,
+                              child: Center(
+                                child: AnimatedContainer(
+                                  duration: const Duration(milliseconds: 200),
+                                  padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
+                                  decoration: BoxDecoration(
+                                    color: _pullStatus == "release" ? Colors.blueAccent : Colors.black54,
+                                    borderRadius: BorderRadius.circular(30),
+                                    boxShadow: const [
+                                      BoxShadow(color: Colors.black26, blurRadius: 10, offset: Offset(0, 4))
+                                    ],
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        _pullStatus == "release" ? Icons.check_circle_outline : Icons.arrow_downward,
+                                        color: Colors.white,
+                                        size: 24,
+                                      ),
+                                      const SizedBox(width: 12),
+                                      Text(
+                                        _pullStatus == "release" ? "Sayfa eklemek için bırakın" : "Yeni sayfa için kaydırın...",
+                                        style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      );
+                    }
                   ),
                 ),
               ),
@@ -404,6 +509,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
           left: textData.x,
           top: textData.y,
           child: GestureDetector(
+            behavior: HitTestBehavior.translucent,
             onPanUpdate: isEditing ? null : (details) {
               setState(() {
                 textData.x += details.delta.dx;
@@ -412,14 +518,12 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
               });
               ref.read(notesProvider.notifier).updateNote(activeNote);
             },
-            onTap: () {
-              if (!isEditing) {
-                setState(() {
-                  _activeEditingTextId = textData.id;
-                  _textController.text = textData.text;
-                });
-                _focusTextNode();
-              }
+            onTap: isEditing ? null : () {
+              setState(() {
+                _activeEditingTextId = textData.id;
+                _textController.text = textData.text;
+              });
+              _focusTextNode();
             },
             child: ConstrainedBox(
               constraints: BoxConstraints(maxWidth: actualCanvasWidth - textData.x - 16 > 0 ? actualCanvasWidth - textData.x - 16 : actualCanvasWidth),
@@ -431,7 +535,23 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                     : Border.all(color: Colors.transparent),
               ),
               child: isEditing
-                  ? TextField(
+                  ? TapRegion(
+                      onTapOutside: (_) {
+                        try {
+                          final currentText = activeNote.texts.firstWhere((t) => t.id == _activeEditingTextId);
+                          if (_textController.text.trim().isEmpty) {
+                            activeNote.texts.remove(currentText);
+                          } else {
+                            currentText.text = _textController.text;
+                          }
+                          setState(() {
+                            _activeEditingTextId = null;
+                            activeNote.updatedAt = DateTime.now();
+                          });
+                          ref.read(notesProvider.notifier).updateNote(activeNote);
+                        } catch (_) {}
+                      },
+                      child: TextField(
                         controller: _textController,
                         focusNode: _textFocusNode,
                         autofocus: true,
@@ -441,7 +561,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                           fontFamily: 'Calibri',
                           fontWeight: textData.isBold ? FontWeight.bold : FontWeight.normal,
                           fontSize: textData.fontSize,
-                          color: (!hasPdf && canvasBackgroundColor == Colors.black && textData.colorValue == Colors.black.value)
+                          color: (!hasPdf && canvasBackgroundColor == Colors.black && textData.colorValue == Colors.black.toARGB32())
                               ? Colors.white
                               : Color(textData.colorValue),
                         ),
@@ -469,14 +589,15 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                           });
                           ref.read(notesProvider.notifier).updateNote(activeNote);
                         },
-                      )
+                      ),
+                    )
                   : Text(
                       textData.text,
                       style: TextStyle(
                         fontFamily: 'Calibri',
                         fontWeight: textData.isBold ? FontWeight.bold : FontWeight.normal,
                         fontSize: textData.fontSize,
-                        color: (!hasPdf && canvasBackgroundColor == Colors.black && textData.colorValue == Colors.black.value)
+                        color: (!hasPdf && canvasBackgroundColor == Colors.black && textData.colorValue == Colors.black.toARGB32())
                             ? Colors.white
                             : Color(textData.colorValue),
                       ),
@@ -502,7 +623,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
       text: "",
       x: position.dx,
       y: position.dy,
-      colorValue: _selectedColor.value,
+      colorValue: _selectedColor.toARGB32(),
       fontSize: 24.0,
       isBold: _isTextBold,
     );
@@ -605,7 +726,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                   icon: const Icon(Icons.border_color_rounded),
                   color: (_isHighlighterMode || _isSecondBtnHighlighter)
                       ? Colors.yellowAccent
-                      : Colors.yellow.withOpacity(0.5),
+                      : Colors.yellow.withValues(alpha: 0.5),
                   tooltip: 'Highlighter',
                   onPressed: () => setState(() {
                     _isHighlighterMode = !_isHighlighterMode;
@@ -827,13 +948,13 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     final int strokeColor;
     final double strokeSize;
     if (effectiveEraser) {
-      strokeColor = _selectedColor.value;
+      strokeColor = _selectedColor.toARGB32();
       strokeSize = _eraserSize;
     } else if (effectiveHighlighter) {
-      strokeColor = _highlighterColor.value;
+      strokeColor = _highlighterColor.toARGB32();
       strokeSize = _highlighterSize;
     } else {
-      strokeColor = _selectedColor.value;
+      strokeColor = _selectedColor.toARGB32();
       strokeSize = _strokeSize;
     }
     
@@ -847,7 +968,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
       } else if (effectiveHighlighter) {
           finalStrokeColor = '#66FFF200';
       } else {
-          finalStrokeColor = '#' + strokeColor.toRadixString(16).padLeft(8, '0');
+          finalStrokeColor = '#${strokeColor.toRadixString(16).padLeft(8, '0')}';
       }
       
       _currentStroke = model.Stroke(
