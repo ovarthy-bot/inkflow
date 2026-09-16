@@ -289,26 +289,46 @@ class DriveSyncService {
     }
   }
 
-  Future<void> _uploadFile(File file, String? existingFileId) async {
-    final fileName = p.basename(file.path);
-    final media = drive.Media(file.openRead(), file.lengthSync());
-
-    if (existingFileId != null) {
-      await _driveApi!.files.update(drive.File(), existingFileId, uploadMedia: media);
-    } else {
-      final driveFile = drive.File()
-        ..name = fileName
-        ..parents = [_appFolderId!];
-      await _driveApi!.files.create(driveFile, uploadMedia: media);
+  Future<T> _withRetry<T>(Future<T> Function() action, {int maxRetries = 3}) async {
+    int attempts = 0;
+    while (attempts < maxRetries) {
+      try {
+        return await action();
+      } catch (e) {
+        attempts++;
+        if (attempts >= maxRetries) {
+          rethrow;
+        }
+        await Future.delayed(Duration(seconds: 1 << attempts));
+      }
     }
+    throw Exception('Max retries reached');
+  }
+
+  Future<void> _uploadFile(File file, String? existingFileId) async {
+    await _withRetry(() async {
+      final fileName = p.basename(file.path);
+      final media = drive.Media(file.openRead(), file.lengthSync());
+
+      if (existingFileId != null) {
+        await _driveApi!.files.update(drive.File(), existingFileId, uploadMedia: media);
+      } else {
+        final driveFile = drive.File()
+          ..name = fileName
+          ..parents = [_appFolderId!];
+        await _driveApi!.files.create(driveFile, uploadMedia: media);
+      }
+    });
   }
 
   Future<void> _downloadFile(String fileId, String fileName, String downloadDir) async {
-    final drive.Media media = await _driveApi!.files.get(fileId, downloadOptions: drive.DownloadOptions.fullMedia) as drive.Media;
-    
-    final saveFile = File(p.join(downloadDir, fileName));
-    final sink = saveFile.openWrite();
-    await media.stream.pipe(sink);
-    await sink.close();
+    await _withRetry(() async {
+      final drive.Media media = await _driveApi!.files.get(fileId, downloadOptions: drive.DownloadOptions.fullMedia) as drive.Media;
+      
+      final saveFile = File(p.join(downloadDir, fileName));
+      final sink = saveFile.openWrite();
+      await media.stream.pipe(sink);
+      await sink.close();
+    });
   }
 }

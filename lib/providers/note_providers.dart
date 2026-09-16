@@ -153,6 +153,17 @@ class NotesNotifier extends Notifier<List<InknoteModel>> {
     await repository.deleteNote(id);
     state = state.where((n) => n.id != id).toList();
   }
+
+  /// Çöp kutusundaki tüm notları kalıcı olarak siler.
+  Future<void> emptyTrash() async {
+    final repository = ref.read(noteRepositoryProvider);
+    final allNotes = await repository.getAllNotes();
+    for (final n in allNotes) {
+      if (n.isDeleted) {
+        await repository.deleteNote(n.id);
+      }
+    }
+  }
 }
 
 /// Çöp kutusundaki (soft-delete edilmiş) notları döndürür.

@@ -190,11 +190,20 @@ class MainActivity : FlutterActivity() {
         if (intent.getBooleanExtra("isSPenLaunch", false)) {
             Log.d(TAG, "onNewIntent: SPen launch received")
 
-            if (isAppForeground) {
-                Log.d(TAG, "App is already active, ignoring S-Pen remove")
+            val powerManager = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+            val isScreenOn = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT_WATCH) {
+                powerManager.isInteractive
+            } else {
+                @Suppress("DEPRECATION")
+                powerManager.isScreenOn
+            }
+
+            if (isAppForeground && isScreenOn) {
+                Log.d(TAG, "App is already active and screen is on, ignoring S-Pen remove")
                 intent.removeExtra("isSPenLaunch")
                 return
             }
+
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                 setShowWhenLocked(true)

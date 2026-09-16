@@ -143,7 +143,10 @@ class _QuickMemoScreenState extends ConsumerState<QuickMemoScreen>
         children: [
           // Ana içerik
           SafeArea(
-            child: const CanvasWidget(isMinimal: true),
+            child: const CanvasWidget(
+              isMinimal: true,
+              overrideBackgroundColor: Colors.black,
+            ),
           ),
 
           // "Not Kaydedildi" Overlay Animasyonu

@@ -11,7 +11,8 @@ import 'package:flutter/gestures.dart';
 
 class CanvasWidget extends ConsumerStatefulWidget {
   final bool isMinimal;
-  const CanvasWidget({super.key, this.isMinimal = false});
+  final Color? overrideBackgroundColor;
+  const CanvasWidget({super.key, this.isMinimal = false, this.overrideBackgroundColor});
 
   @override
   ConsumerState<CanvasWidget> createState() => _CanvasWidgetState();
@@ -24,7 +25,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
   bool _isDrawing = false;
   final Set<int> _activeTouchPointers = <int>{};
   bool _multiTouchGesture = false;
-  bool _panEnabled = true;
+  bool _isStylusActive = false;
   
   String _pullStatus = "none";
   double _viewportHeight = 1000.0;
@@ -198,7 +199,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
 
     final settings = ref.watch(settingsProvider);
     final isTouchDrawingEnabled = settings.isTouchDrawingEnabled;
-    final canvasBackgroundColor = settings.backgroundColor;
+    final canvasBackgroundColor = widget.overrideBackgroundColor ?? settings.backgroundColor;
 
     return Column(
       children: [
@@ -229,16 +230,28 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                       _viewportHeight = constraints.maxHeight;
                       final actualCanvasWidth = constraints.maxWidth;
                       final double canvasHeight = 1131.0 * (_hasPdf ? _pdfPageCount : activeNote.pageCount);
+                      
+                      double outerWidth;
+                      double innerPaperWidth;
+                      double initialScale;
+                      
+                      if (actualCanvasWidth >= 800) {
+                        outerWidth = actualCanvasWidth;
+                        innerPaperWidth = _hasPdf ? 800.0 : actualCanvasWidth;
+                        initialScale = 1.0;
+                      } else {
+                        // Mobile: 20px padding on each side (40px total)
+                        initialScale = (actualCanvasWidth - 40) / 800.0;
+                        if (initialScale < 0.1) initialScale = 0.1;
+                        outerWidth = actualCanvasWidth / initialScale;
+                        innerPaperWidth = 800.0;
+                      }
+
                       if (!_hasPdf && !_isZoomInitialized) {
                         _isZoomInitialized = true;
                         WidgetsBinding.instance.addPostFrameCallback((_) {
                           if (mounted) {
-                            if (actualCanvasWidth < 800) {
-                              final offsetX = (actualCanvasWidth - 800) / 2.0;
-                              _transformationController.value = Matrix4.identity()..translate(offsetX, 0.0);
-                            } else {
-                              _transformationController.value = Matrix4.identity();
-                            }
+                             _transformationController.value = Matrix4.identity()..scale(initialScale);
                           }
                         });
                       }
@@ -286,18 +299,18 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                   if (_pullStatus != "none") setState(() => _pullStatus = "none");
                                 }
                               },
-                              panEnabled: _panEnabled,
-                              scaleEnabled: _panEnabled,
+                              panEnabled: !isTouchDrawingEnabled && !_isStylusActive,
+                              scaleEnabled: true,
                               constrained: false,
                               child: Container(
-                                width: _hasPdf ? 800 : (actualCanvasWidth > 800 ? actualCanvasWidth : 800),
+                                width: outerWidth,
                                 height: canvasHeight,
                                 color: Theme.of(context).colorScheme.surfaceContainerHighest,
                                 child: Stack(
                                   alignment: Alignment.topCenter,
                                   children: [
                                     Container(
-                                      width: 800,
+                                      width: innerPaperWidth,
                                       height: canvasHeight,
                                       color: canvasBackgroundColor,
                                       child: Stack(
@@ -355,30 +368,21 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                       child: RepaintBoundary(
                                         child: Listener(
                                           behavior: HitTestBehavior.translucent,
-                                          onPointerDown: (event) {
-                                            // Track touch pointers for multi-touch detection
+                                                                                    onPointerDown: (event) {
                                             if (event.kind == PointerDeviceKind.touch) {
                                               _activeTouchPointers.add(event.pointer);
                                               if (_activeTouchPointers.length >= 2) {
-                                                // Two or more fingers: switch to pan/zoom mode
-                                                setState(() {
-                                                  _multiTouchGesture = true;
-                                                  _panEnabled = true;
-                                                  // Cancel any in-progress stroke
-                                                  _currentStroke = null;
-                                                });
+                                                _multiTouchGesture = true;
+                                                _currentStroke = null;
                                                 return;
                                               }
                                             }
 
-                                            // Stylus/pen: always lock pan so drawing doesn't scroll
-                                            if (event.kind == PointerDeviceKind.stylus ||
-                                                event.kind == PointerDeviceKind.invertedStylus) {
-                                              if (_panEnabled) setState(() => _panEnabled = false);
+                                            if (event.kind == PointerDeviceKind.stylus || event.kind == PointerDeviceKind.invertedStylus) {
+                                              if (!_isStylusActive) setState(() => _isStylusActive = true);
                                             }
 
                                             if (_activeEditingTextId != null) {
-                                              // Let TapRegion handle closing the text field.
                                               return;
                                             } else if (_isTextMode) {
                                               _createNewText(event.localPosition, activeNote);
@@ -389,37 +393,32 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                             _onPointerDown(event, activeNote);
                                           },
                                           onPointerMove: (event) {
+                                            if (_multiTouchGesture) return;
+                                            if (!_shouldDraw(event)) return;
                                             _onPointerMove(event, activeNote);
                                           },
                                           onPointerUp: (event) {
                                             if (event.kind == PointerDeviceKind.touch) {
                                               _activeTouchPointers.remove(event.pointer);
                                               if (_activeTouchPointers.isEmpty) {
-                                                setState(() {
-                                                  _multiTouchGesture = false;
-                                                  // Re-enable pan once all fingers lifted
-                                                  _panEnabled = true;
-                                                });
+                                                _multiTouchGesture = false;
                                               }
-                                            } else if (event.kind == PointerDeviceKind.stylus ||
-                                                       event.kind == PointerDeviceKind.invertedStylus) {
-                                              // Re-enable pan after pen lifted
-                                              if (!_panEnabled) setState(() => _panEnabled = true);
+                                            } else if (event.kind == PointerDeviceKind.stylus || event.kind == PointerDeviceKind.invertedStylus) {
+                                              if (_isStylusActive) setState(() => _isStylusActive = false);
                                             }
+                                            if (_multiTouchGesture) return;
                                             _onPointerUp(event, activeNote);
                                           },
                                           onPointerCancel: (event) {
                                             if (event.kind == PointerDeviceKind.touch) {
                                               _activeTouchPointers.remove(event.pointer);
                                               if (_activeTouchPointers.isEmpty) {
-                                                setState(() {
-                                                  _multiTouchGesture = false;
-                                                  _panEnabled = true;
-                                                });
+                                                _multiTouchGesture = false;
                                               }
-                                            } else {
-                                              if (!_panEnabled) setState(() => _panEnabled = true);
+                                            } else if (event.kind == PointerDeviceKind.stylus || event.kind == PointerDeviceKind.invertedStylus) {
+                                              if (_isStylusActive) setState(() => _isStylusActive = false);
                                             }
+                                            if (_multiTouchGesture) return;
                                             _onPointerUp(event, activeNote);
                                           },
                                           onPointerSignal: (event) {},  
@@ -646,10 +645,11 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
       child: Column(
         children: [
           // Tools row
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
+          Wrap(
+            spacing: 8.0,
+            runSpacing: 8.0,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
                 
                 // Color Picker
                 ..._colors.map((color) => GestureDetector(
@@ -870,7 +870,6 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                 const SizedBox(width: 24),
               ],
             ),
-          ),
         ],
       ),
     );
@@ -931,7 +930,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
   }
 
   void _onPointerDown(PointerEvent event, model.InknoteModel activeNote) {
-    if (event.kind == PointerDeviceKind.touch && _multiTouchGesture) return;
+    if (_multiTouchGesture) return;
     if (!_shouldDraw(event)) return;
     
     // Barrel button detection: combine native Windows channel + Dart-side fallback
@@ -983,7 +982,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
   }
 
   void _onPointerMove(PointerEvent event, model.InknoteModel activeNote) {
-    if (event.kind == PointerDeviceKind.touch && _multiTouchGesture) return;
+    if (_multiTouchGesture) return;
     if (_currentStroke == null) return;
     
     final RenderBox? renderBox = _canvasKey.currentContext?.findRenderObject() as RenderBox?;

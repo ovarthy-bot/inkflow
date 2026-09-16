@@ -10,7 +10,6 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../data/models/inknote_model.dart';
-import 'inknote_manager.dart';
 
 class GoogleAuthClient extends http.BaseClient {
   final Map<String, String> _headers;
