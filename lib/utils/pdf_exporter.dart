@@ -9,9 +9,12 @@ import '../../data/models/inknote_model.dart' as model;
 import 'package:pdfx/pdfx.dart' as pdfx;
 
 class InknoteModelPdfExporter {
-  static Future<void> showExportDialog(BuildContext context, model.InknoteModel note) async {
+  static Future<void> showExportDialog(
+    BuildContext context,
+    model.InknoteModel note,
+  ) async {
     bool showPageNumbers = true;
-    
+
     final bool? shouldExport = await showDialog<bool>(
       context: context,
       builder: (context) {
@@ -37,11 +40,14 @@ class InknoteModelPdfExporter {
                 ),
                 TextButton(
                   onPressed: () => Navigator.pop(context, true),
-                  child: const Text('Oluştur', style: TextStyle(fontWeight: FontWeight.bold)),
+                  child: const Text(
+                    'Oluştur',
+                    style: TextStyle(fontWeight: FontWeight.bold),
+                  ),
                 ),
               ],
             );
-          }
+          },
         );
       },
     );
@@ -51,26 +57,29 @@ class InknoteModelPdfExporter {
     }
   }
 
-  static Future<void> exportNoteToPdf(model.InknoteModel note, {bool showPageNumbers = true}) async {
+  static Future<void> exportNoteToPdf(
+    model.InknoteModel note, {
+    bool showPageNumbers = true,
+  }) async {
     final pdf = pw.Document();
-    
+
     // A4 dimensions at 72 dpi: roughly 595 x 842
     // We used 800 x 1131 in Flutter. Scale factor:
     final scale = 595.0 / 800.0;
 
-    int pageCount = 1;
+    int pageCount = note.pageCount;
     List<pw.Image> bgImages = [];
 
     if (note.pdfPath != null) {
       try {
         final pdfDoc = await pdfx.PdfDocument.openFile(note.pdfPath!);
         pageCount = pdfDoc.pagesCount;
-        
+
         for (int i = 1; i <= pageCount; i++) {
           final page = await pdfDoc.getPage(i);
           // Render to 2x resolution for better quality
           final pageImage = await page.render(
-            width: page.width * 2, 
+            width: page.width * 2,
             height: page.height * 2,
             format: pdfx.PdfPageImageFormat.jpeg,
           );
@@ -81,6 +90,15 @@ class InknoteModelPdfExporter {
         }
       } catch (e) {
         print("Error rendering PDF background: $e");
+      }
+    } else if (note.imagePath != null && File(note.imagePath!).existsSync()) {
+      try {
+        final imageBytes = await File(note.imagePath!).readAsBytes();
+        bgImages.add(
+          pw.Image(pw.MemoryImage(imageBytes), fit: pw.BoxFit.fitWidth),
+        );
+      } catch (e) {
+        print("Error rendering image background: $e");
       }
     }
 
@@ -98,10 +116,8 @@ class InknoteModelPdfExporter {
                 children: [
                   // Draw Background PDF Page
                   if (bgImages.isNotEmpty && i < bgImages.length)
-                    pw.Positioned.fill(
-                      child: bgImages[i],
-                    ),
-                  
+                    pw.Positioned.fill(child: bgImages[i]),
+
                   // Draw Strokes and Texts on top
                   pw.Positioned.fill(
                     child: pw.ClipRect(
@@ -136,7 +152,7 @@ class InknoteModelPdfExporter {
                               );
                             },
                           ),
-                          
+
                           // Texts
                           ...note.texts.map((textData) {
                             final localY = (textData.y * scale) - pageOffsetY;
@@ -144,21 +160,30 @@ class InknoteModelPdfExporter {
                               left: textData.x * scale,
                               top: localY,
                               child: pw.Container(
-                                width: (800 - textData.x - 16 > 0 ? 800 - textData.x - 16 : 800) * scale,
+                                width:
+                                    (800 - textData.x - 16 > 0
+                                        ? 800 - textData.x - 16
+                                        : 800) *
+                                    scale,
                                 child: pw.Text(
                                   textData.text,
                                   style: pw.TextStyle(
                                     fontSize: textData.fontSize * scale,
-                                    fontWeight: textData.isBold ? pw.FontWeight.bold : pw.FontWeight.normal,
-                                    color: PdfColor.fromInt(textData.colorValue),
+                                    fontWeight: textData.isBold
+                                        ? pw.FontWeight.bold
+                                        : pw.FontWeight.normal,
+                                    color: PdfColor.fromInt(
+                                      textData.colorValue,
+                                    ),
                                   ),
                                 ),
                               ),
                             );
                           }),
-                          
+
                           // Watermarks
-                          if (showPageNumbers && !note.pdfPath.toString().isNotEmpty)
+                          if (showPageNumbers &&
+                              !note.pdfPath.toString().isNotEmpty)
                             pw.Positioned(
                               bottom: 20,
                               right: 30,
@@ -167,7 +192,12 @@ class InknoteModelPdfExporter {
                                 style: pw.TextStyle(
                                   fontSize: 48 * scale,
                                   fontWeight: pw.FontWeight.bold,
-                                  color: const PdfColor(0.5, 0.5, 0.5, 0.2), // 20% transparent gray
+                                  color: const PdfColor(
+                                    0.5,
+                                    0.5,
+                                    0.5,
+                                    0.2,
+                                  ), // 20% transparent gray
                                 ),
                               ),
                             ),
@@ -187,9 +217,11 @@ class InknoteModelPdfExporter {
     final dir = await getTemporaryDirectory();
     final file = File('${dir.path}/${note.title.replaceAll(' ', '_')}.pdf');
     await file.writeAsBytes(bytes);
-    
+
     if (Platform.isAndroid || Platform.isIOS || Platform.isWindows) {
-      await Share.shareXFiles([XFile(file.path)], text: 'Check out this note: ${note.title}');
+      await Share.shareXFiles([
+        XFile(file.path),
+      ], text: 'Check out this note: ${note.title}');
     }
   }
 
@@ -241,12 +273,7 @@ class InknoteModelPdfExporter {
         final pt = stroke.points.first;
         final localY = (pt.y * scale) - pageOffsetY;
         final radius = stroke.strokeWidth * scale * 0.5;
-        canvas.drawEllipse(
-          pt.x * scale,
-          842.0 - localY,
-          radius,
-          radius,
-        );
+        canvas.drawEllipse(pt.x * scale, 842.0 - localY, radius, radius);
         canvas.fillPath();
       } else {
         // Draw as thick rounded line segments using filled ellipses
@@ -282,7 +309,7 @@ class InknoteModelPdfExporter {
     final buffer = StringBuffer();
     buffer.writeln(note.title);
     buffer.writeln('---');
-    
+
     // Sort texts by Y to read top to bottom
     final sortedTexts = List<model.TextData>.from(note.texts)
       ..sort((a, b) {
@@ -291,16 +318,13 @@ class InknoteModelPdfExporter {
         }
         return a.x.compareTo(b.x);
       });
-      
+
     for (final textData in sortedTexts) {
       if (textData.text.trim().isNotEmpty) {
         buffer.writeln(textData.text);
       }
     }
-    
-    await Share.share(
-      buffer.toString(),
-      subject: note.title,
-    );
+
+    await Share.share(buffer.toString(), subject: note.title);
   }
 }

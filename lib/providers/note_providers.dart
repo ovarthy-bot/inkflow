@@ -20,14 +20,16 @@ final notesProvider = NotifierProvider<NotesNotifier, List<InknoteModel>>(() {
   return NotesNotifier();
 });
 
-final activeNoteProvider = NotifierProvider<ActiveNoteNotifier, InknoteModel?>(() {
-  return ActiveNoteNotifier();
-});
+final activeNoteProvider = NotifierProvider<ActiveNoteNotifier, InknoteModel?>(
+  () {
+    return ActiveNoteNotifier();
+  },
+);
 
 class ActiveNoteNotifier extends Notifier<InknoteModel?> {
   @override
   InknoteModel? build() => null;
-  
+
   void setNote(InknoteModel? note) {
     state = note;
   }
@@ -70,7 +72,6 @@ class NotesNotifier extends Notifier<List<InknoteModel>> {
       });
     });
 
-
     final exists = state.any((n) => n.id == note.id);
     state = exists
         ? [
@@ -96,7 +97,7 @@ class NotesNotifier extends Notifier<List<InknoteModel>> {
         note.content = extractedText;
         final repository = ref.read(noteRepositoryProvider);
         repository.saveNote(note);
-        
+
         // State'i güncelle ki arama sonuçlarına yansısın
         state = [
           for (final n in state)
@@ -126,6 +127,9 @@ class NotesNotifier extends Notifier<List<InknoteModel>> {
 
     // Çöp kutusuna taşınan not artık ana listede görünmemeli.
     state = state.where((n) => n.id != id).toList();
+
+    // Google Drive'a değişikliği yansıt (silent sync)
+    ref.read(syncStateProvider.notifier).sync(silent: true);
   }
 
   /// Çöp kutusundaki bir notu geri yükler.
@@ -145,22 +149,31 @@ class NotesNotifier extends Notifier<List<InknoteModel>> {
     target.deletedAt = null;
     await repository.saveNote(target);
     state = [...state, target];
+
+    // Google Drive'a değişikliği yansıt (silent sync)
+    ref.read(syncStateProvider.notifier).sync(silent: true);
   }
 
-  /// Notu çöp kutusundan kalıcı olarak siler.
+  /// Notu çöp kutusundan kalıcı olarak siler (yerelden ve Google Drive'dan).
   Future<void> permanentlyDeleteNote(String id) async {
     final repository = ref.read(noteRepositoryProvider);
     await repository.deleteNote(id);
     state = state.where((n) => n.id != id).toList();
+
+    // Google Drive'dan da kalıcı olarak sil
+    final driveSync = ref.read(driveSyncServiceProvider);
+    await driveSync.deleteNote(id);
   }
 
-  /// Çöp kutusundaki tüm notları kalıcı olarak siler.
+  /// Çöp kutusundaki tüm notları kalıcı olarak siler (yerelden ve Google Drive'dan).
   Future<void> emptyTrash() async {
     final repository = ref.read(noteRepositoryProvider);
     final allNotes = await repository.getAllNotes();
+    final driveSync = ref.read(driveSyncServiceProvider);
     for (final n in allNotes) {
       if (n.isDeleted) {
         await repository.deleteNote(n.id);
+        await driveSync.deleteNote(n.id);
       }
     }
   }
@@ -169,11 +182,15 @@ class NotesNotifier extends Notifier<List<InknoteModel>> {
 /// Çöp kutusundaki (soft-delete edilmiş) notları döndürür.
 /// notesProvider yalnızca silinmemiş notları tutar, bu yüzden çöp kutusu
 /// verisini doğrudan repository'den okuyoruz.
-final trashedNotesProvider = FutureProvider.autoDispose<List<InknoteModel>>((ref) async {
+final trashedNotesProvider = FutureProvider.autoDispose<List<InknoteModel>>((
+  ref,
+) async {
   final repository = ref.watch(noteRepositoryProvider);
   final allNotes = await repository.getAllNotes();
-  return allNotes.where((n) => n.isDeleted).toList()
-    ..sort((a, b) => (b.deletedAt ?? b.updatedAt).compareTo(a.deletedAt ?? a.updatedAt));
+  return allNotes.where((n) => n.isDeleted).toList()..sort(
+    (a, b) =>
+        (b.deletedAt ?? b.updatedAt).compareTo(a.deletedAt ?? a.updatedAt),
+  );
 });
 
 final driveSyncServiceProvider = Provider<DriveSyncService>((ref) {
@@ -188,11 +205,14 @@ class SyncStateData {
   SyncStateData(this.state, [this.message]);
 }
 
-final syncStateProvider = NotifierProvider<SyncStateNotifier, SyncStateData>(() {
-  return SyncStateNotifier();
-});
+final syncStateProvider = NotifierProvider<SyncStateNotifier, SyncStateData>(
+  () {
+    return SyncStateNotifier();
+  },
+);
 
-class SyncStateNotifier extends Notifier<SyncStateData> with WidgetsBindingObserver {
+class SyncStateNotifier extends Notifier<SyncStateData>
+    with WidgetsBindingObserver {
   Timer? _pollingTimer;
   bool _isSyncing = false;
 
@@ -203,7 +223,7 @@ class SyncStateNotifier extends Notifier<SyncStateData> with WidgetsBindingObser
       WidgetsBinding.instance.removeObserver(this);
       _pollingTimer?.cancel();
     });
-    
+
     _startPolling();
     return SyncStateData(SyncState.idle);
   }
@@ -226,9 +246,9 @@ class SyncStateNotifier extends Notifier<SyncStateData> with WidgetsBindingObser
     if (appState == AppLifecycleState.resumed) {
       _startPolling();
       sync(silent: true);
-    } else if (appState == AppLifecycleState.paused || 
-               appState == AppLifecycleState.inactive || 
-               appState == AppLifecycleState.hidden) {
+    } else if (appState == AppLifecycleState.paused ||
+        appState == AppLifecycleState.inactive ||
+        appState == AppLifecycleState.hidden) {
       _stopPolling();
     }
   }
@@ -239,10 +259,13 @@ class SyncStateNotifier extends Notifier<SyncStateData> with WidgetsBindingObser
 
     try {
       final driveSync = ref.read(driveSyncServiceProvider);
-      
+
       if (!driveSync.isSignedIn) {
         try {
-          state = SyncStateData(SyncState.syncing, silent ? null : 'Giriş yapılıyor...');
+          state = SyncStateData(
+            SyncState.syncing,
+            silent ? null : 'Giriş yapılıyor...',
+          );
           await driveSync.signIn(silent: silent);
           if (!driveSync.isSignedIn) {
             state = SyncStateData(SyncState.idle);
@@ -252,7 +275,8 @@ class SyncStateNotifier extends Notifier<SyncStateData> with WidgetsBindingObser
           if (!silent) {
             state = SyncStateData(SyncState.error, 'Giriş başarısız: $e');
             Future.delayed(const Duration(seconds: 5), () {
-              if (state.state == SyncState.error) state = SyncStateData(SyncState.idle);
+              if (state.state == SyncState.error)
+                state = SyncStateData(SyncState.idle);
             });
           } else {
             state = SyncStateData(SyncState.idle);
@@ -262,20 +286,25 @@ class SyncStateNotifier extends Notifier<SyncStateData> with WidgetsBindingObser
       }
 
       try {
-        state = SyncStateData(SyncState.syncing, silent ? null : 'Senkronize ediliyor...');
-        
+        state = SyncStateData(
+          SyncState.syncing,
+          silent ? null : 'Senkronize ediliyor...',
+        );
+
         final repository = ref.read(noteRepositoryProvider);
         final allNotes = await repository.getAllNotes();
-        
+
         await driveSync.syncNotes(allNotes);
-        
+
         // Yeniden yükleme yap (UI güncellensin)
         ref.read(notesProvider.notifier)._loadNotes();
-        
+        ref.invalidate(trashedNotesProvider);
+
         if (!silent) {
           state = SyncStateData(SyncState.success, 'Senkronizasyon başarılı');
           Future.delayed(const Duration(seconds: 3), () {
-            if (state.state == SyncState.success) state = SyncStateData(SyncState.idle);
+            if (state.state == SyncState.success)
+              state = SyncStateData(SyncState.idle);
           });
         } else {
           state = SyncStateData(SyncState.idle);
@@ -284,7 +313,8 @@ class SyncStateNotifier extends Notifier<SyncStateData> with WidgetsBindingObser
         if (!silent) {
           state = SyncStateData(SyncState.error, 'Hata: $e');
           Future.delayed(const Duration(seconds: 5), () {
-            if (state.state == SyncState.error) state = SyncStateData(SyncState.idle);
+            if (state.state == SyncState.error)
+              state = SyncStateData(SyncState.idle);
           });
         } else {
           state = SyncStateData(SyncState.idle);

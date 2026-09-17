@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -8,6 +9,7 @@ import 'canvas_screen.dart';
 import 'settings_screen.dart';
 import 'trash_screen.dart';
 import '../../utils/pdf_exporter.dart';
+import '../../utils/file_storage_helper.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:pdfx/pdfx.dart' as pdfx;
@@ -53,9 +55,16 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     // Sync UI dinleyicisi
     ref.listen(syncStateProvider, (previous, next) {
       if (next.state == SyncState.success) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(next.message ?? 'Başarılı')));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(next.message ?? 'Başarılı')));
       } else if (next.state == SyncState.error) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(next.message ?? 'Hata'), backgroundColor: Colors.red));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(next.message ?? 'Hata'),
+            backgroundColor: Colors.red,
+          ),
+        );
       }
     });
 
@@ -65,12 +74,18 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     Widget syncIcon;
     if (syncState.state == SyncState.syncing) {
       syncIcon = Container(
-        width: 24, height: 24,
+        width: 24,
+        height: 24,
         padding: const EdgeInsets.all(4.0),
-        child: const CircularProgressIndicator(strokeWidth: 2.0, color: Colors.white),
+        child: const CircularProgressIndicator(
+          strokeWidth: 2.0,
+          color: Colors.white,
+        ),
       );
     } else {
-      syncIcon = Icon(driveSync.isSignedIn ? Icons.cloud_done : Icons.cloud_off);
+      syncIcon = Icon(
+        driveSync.isSignedIn ? Icons.cloud_done : Icons.cloud_off,
+      );
     }
 
     // Tüm notları al ve tarihe göre yeniden eskiye sırala
@@ -80,12 +95,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     // Arama filtresi: Başlıkta veya içerikte (metinler veya OCR content) arama yap
     final filteredNotes = allNotes.where((note) {
       if (_searchQuery.isEmpty) return true;
-      
+
       final query = _searchQuery.toLowerCase();
       final titleMatch = note.title.toLowerCase().contains(query);
-      final textMatch = note.texts.any((t) => t.text.toLowerCase().contains(query));
+      final textMatch = note.texts.any(
+        (t) => t.text.toLowerCase().contains(query),
+      );
       final contentMatch = note.content.toLowerCase().contains(query);
-      
+
       return titleMatch || textMatch || contentMatch;
     }).toList();
 
@@ -103,8 +120,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   tooltip: 'Toplu PDF Paylaş',
                   onPressed: () async {
                     for (final id in _selectedNotes) {
-                       final note = allNotes.firstWhere((n) => n.id == id);
-                       await InknoteModelPdfExporter.showExportDialog(context, note);
+                      final note = allNotes.firstWhere((n) => n.id == id);
+                      await InknoteModelPdfExporter.showExportDialog(
+                        context,
+                        note,
+                      );
                     }
                     setState(() => _selectedNotes.clear());
                   },
@@ -114,8 +134,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   tooltip: 'Toplu Metin Paylaş',
                   onPressed: () async {
                     for (final id in _selectedNotes) {
-                       final note = allNotes.firstWhere((n) => n.id == id);
-                       await InknoteModelPdfExporter.exportNoteToText(note);
+                      final note = allNotes.firstWhere((n) => n.id == id);
+                      await InknoteModelPdfExporter.exportNoteToText(note);
                     }
                     setState(() => _selectedNotes.clear());
                   },
@@ -138,39 +158,107 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 IconButton(
                   icon: syncIcon,
                   tooltip: 'Cloud Sync',
-                  onPressed: syncState.state == SyncState.syncing 
-                      ? null 
+                  onPressed: syncState.state == SyncState.syncing
+                      ? null
                       : () => ref.read(syncStateProvider.notifier).sync(),
                 ),
-                IconButton(
-                  icon: const Icon(Icons.picture_as_pdf),
-                  tooltip: 'PDF İçe Aktar',
-                  onPressed: () async {
-                    final file = await FilePicker.pickFile(
-                      type: FileType.custom,
-                      allowedExtensions: ['pdf'],
-                    );
-                    
-                    if (file != null && file.path != null) {
-                      final newNote = model.InknoteModel(
-                        id: DateTime.now().millisecondsSinceEpoch.toString(),
-                        title: file.name,
-                        strokes: [],
-                        createdAt: DateTime.now(), updatedAt: DateTime.now(),
-                        pdfPath: file.path,
+                PopupMenuButton<String>(
+                  icon: const Icon(Icons.add),
+                  tooltip: 'İçe Aktar',
+                  onSelected: (value) async {
+                    if (value == 'pdf') {
+                      final file = await FilePicker.pickFile(
+                        type: FileType.custom,
+                        allowedExtensions: ['pdf'],
                       );
-                      ref.read(activeNoteProvider.notifier).setNote(newNote);
-                      ref.read(notesProvider.notifier).addNote(newNote);
-                      if (mounted) {
-                        Navigator.push(
-                          context,
-                          MaterialPageRoute(
-                            builder: (context) => CanvasScreen(note: newNote),
-                          ),
+
+                      if (file != null && file.path != null) {
+                        final noteId = DateTime.now().millisecondsSinceEpoch
+                            .toString();
+                        final savedPath = await copyFileToAppStorage(
+                          file.path!,
+                          noteId,
                         );
+                        final newNote = model.InknoteModel(
+                          id: noteId,
+                          title: file.name,
+                          strokes: [],
+                          createdAt: DateTime.now(),
+                          updatedAt: DateTime.now(),
+                          pdfPath: savedPath,
+                        );
+                        ref.read(activeNoteProvider.notifier).setNote(newNote);
+                        ref.read(notesProvider.notifier).addNote(newNote);
+                        if (mounted) {
+                          Navigator.push(
+                            context,
+                            MaterialPageRoute(
+                              builder: (context) => CanvasScreen(note: newNote),
+                            ),
+                          );
+                        }
+                      }
+                    } else if (value == 'image') {
+                      final file = await FilePicker.pickFile(
+                        type: FileType.image,
+                      );
+
+                      if (file != null && file.path != null) {
+                        final noteId = DateTime.now().millisecondsSinceEpoch
+                            .toString();
+                        final savedPath = await copyFileToAppStorage(
+                          file.path!,
+                          noteId,
+                        );
+                        final newNote = model.InknoteModel(
+                          id: noteId,
+                          title: file.name,
+                          strokes: [],
+                          createdAt: DateTime.now(),
+                          updatedAt: DateTime.now(),
+                          imagePath: savedPath,
+                        );
+                        ref.read(activeNoteProvider.notifier).setNote(newNote);
+                        ref.read(notesProvider.notifier).addNote(newNote);
+                        if (mounted) {
+                          Navigator.push(
+                            context,
+                            MaterialPageRoute(
+                              builder: (context) => CanvasScreen(note: newNote),
+                            ),
+                          );
+                        }
                       }
                     }
                   },
+                  itemBuilder: (context) => [
+                    const PopupMenuItem<String>(
+                      value: 'pdf',
+                      child: Row(
+                        children: [
+                          Icon(Icons.picture_as_pdf, color: Colors.redAccent),
+                          SizedBox(width: 12),
+                          Text(
+                            'PDF',
+                            style: TextStyle(fontWeight: FontWeight.w600),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const PopupMenuItem<String>(
+                      value: 'image',
+                      child: Row(
+                        children: [
+                          Icon(Icons.image, color: Colors.blueAccent),
+                          SizedBox(width: 12),
+                          Text(
+                            'GÖRÜNTÜ',
+                            style: TextStyle(fontWeight: FontWeight.w600),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
                 IconButton(
                   icon: const Icon(Icons.delete_outline),
@@ -178,7 +266,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   onPressed: () {
                     Navigator.push(
                       context,
-                      MaterialPageRoute(builder: (context) => const TrashScreen()),
+                      MaterialPageRoute(
+                        builder: (context) => const TrashScreen(),
+                      ),
                     );
                   },
                 ),
@@ -188,7 +278,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   onPressed: () {
                     Navigator.push(
                       context,
-                      MaterialPageRoute(builder: (context) => const SettingsScreen()),
+                      MaterialPageRoute(
+                        builder: (context) => const SettingsScreen(),
+                      ),
                     );
                   },
                 ),
@@ -246,7 +338,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             id: DateTime.now().millisecondsSinceEpoch.toString(),
             title: 'Yeni Not',
             strokes: [],
-            createdAt: DateTime.now(), updatedAt: DateTime.now(),
+            createdAt: DateTime.now(),
+            updatedAt: DateTime.now(),
           );
           // activeNoteProvider'ı burada, senkron olarak set ediyoruz.
           // CanvasScreen'in postFrameCallback'ine kadar beklenirse, ekran
@@ -309,7 +402,7 @@ class _NoteCard extends StatefulWidget {
   final bool isSelected;
   final VoidCallback onTap;
   final VoidCallback onLongPress;
-  
+
   const _NoteCard({
     required this.note,
     required this.isSelected,
@@ -367,14 +460,14 @@ class _NoteCardState extends State<_NoteCard> {
     final theme = Theme.of(context);
     final note = widget.note;
     final isSelected = widget.isSelected;
-    
+
     return Card(
       elevation: 2,
       clipBehavior: Clip.antiAlias,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(12),
-        side: isSelected 
-            ? BorderSide(color: theme.colorScheme.primary, width: 3) 
+        side: isSelected
+            ? BorderSide(color: theme.colorScheme.primary, width: 3)
             : BorderSide.none,
       ),
       child: InkWell(
@@ -386,123 +479,171 @@ class _NoteCardState extends State<_NoteCard> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Expanded(
-              child: Container(
-                color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.3),
-                child: Padding(
-                  padding: const EdgeInsets.all(4.0),
-                  child: IgnorePointer(
-                    child: LayoutBuilder(
-                      builder: (context, constraints) {
-                        final canvasWidth = MediaQuery.of(context).size.width > 800 
-                            ? 800.0 
-                            : MediaQuery.of(context).size.width;
-                        
-                        // PDF thumbnail preview
-                        if (note.pdfPath != null && _pdfThumbnail != null) {
-                          return FittedBox(
-                            fit: BoxFit.cover,
-                            alignment: Alignment.topCenter,
-                            child: SizedBox(
-                              width: canvasWidth,
-                              height: canvasWidth,
-                              child: Stack(
-                                children: [
-                                  // PDF background
-                                  Positioned.fill(
-                                    child: Image.memory(
-                                      _pdfThumbnail!,
-                                      fit: BoxFit.fill,
-                                    ),
-                                  ),
-                                  // Strokes overlay
-                                  if (note.strokes.isNotEmpty || note.texts.isNotEmpty)
-                                    Positioned.fill(
-                                      child: CustomPaint(
-                                        painter: StrokePainter(
-                                          strokes: note.strokes,
-                                          texts: note.texts,
-                                          currentStroke: null,
-                                          backgroundColor: Colors.white,
-                                          hasPdf: true,
+                  child: Container(
+                    color: theme.colorScheme.surfaceContainerHighest.withValues(
+                      alpha: 0.3,
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.all(4.0),
+                      child: IgnorePointer(
+                        child: LayoutBuilder(
+                          builder: (context, constraints) {
+                            final canvasWidth =
+                                MediaQuery.of(context).size.width > 800
+                                ? 800.0
+                                : MediaQuery.of(context).size.width;
+
+                            // PDF thumbnail preview
+                            if (note.pdfPath != null && _pdfThumbnail != null) {
+                              return FittedBox(
+                                fit: BoxFit.cover,
+                                alignment: Alignment.topCenter,
+                                child: SizedBox(
+                                  width: canvasWidth,
+                                  height: canvasWidth,
+                                  child: Stack(
+                                    children: [
+                                      // PDF background
+                                      Positioned.fill(
+                                        child: Image.memory(
+                                          _pdfThumbnail!,
+                                          fit: BoxFit.fill,
                                         ),
                                       ),
-                                    ),
-                                ],
-                              ),
-                            ),
-                          );
-                        }
-
-                        // PDF loading placeholder
-                        if (note.pdfPath != null && _pdfThumbnail == null) {
-                          return Center(
-                            child: Column(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Icon(
-                                  Icons.picture_as_pdf,
-                                  size: 40,
-                                  color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.5),
-                                ),
-                                const SizedBox(height: 8),
-                                Text(
-                                  'PDF',
-                                  style: TextStyle(
-                                    color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.5),
-                                    fontSize: 12,
+                                      // Strokes overlay
+                                      if (note.strokes.isNotEmpty ||
+                                          note.texts.isNotEmpty)
+                                        Positioned.fill(
+                                          child: CustomPaint(
+                                            painter: StrokePainter(
+                                              strokes: note.strokes,
+                                              texts: note.texts,
+                                              currentStroke: null,
+                                              backgroundColor: Colors.white,
+                                              hasPdf: true,
+                                            ),
+                                          ),
+                                        ),
+                                    ],
                                   ),
                                 ),
-                              ],
-                            ),
-                          );
-                        }
-                        
-                        // Regular note preview (strokes + texts)
-                        return FittedBox(
-                          fit: BoxFit.cover,
-                          alignment: Alignment.topCenter,
-                          child: SizedBox(
-                            width: canvasWidth,
-                            height: canvasWidth, // Square aspect ratio for the top portion
-                            child: CustomPaint(
-                              painter: StrokePainter(
-                                strokes: note.strokes,
-                                texts: note.texts,
-                                currentStroke: null,
-                                backgroundColor: theme.brightness == Brightness.dark 
-                                    ? Colors.black 
-                                    : Colors.white,
+                              );
+                            }
+
+                            // PDF loading placeholder
+                            if (note.pdfPath != null && _pdfThumbnail == null) {
+                              return Center(
+                                child: Column(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    Icon(
+                                      Icons.picture_as_pdf,
+                                      size: 40,
+                                      color: theme.colorScheme.onSurfaceVariant
+                                          .withValues(alpha: 0.5),
+                                    ),
+                                    const SizedBox(height: 8),
+                                    Text(
+                                      'PDF',
+                                      style: TextStyle(
+                                        color: theme
+                                            .colorScheme
+                                            .onSurfaceVariant
+                                            .withValues(alpha: 0.5),
+                                        fontSize: 12,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            }
+
+                            // Image thumbnail preview
+                            if (note.imagePath != null &&
+                                File(note.imagePath!).existsSync()) {
+                              return FittedBox(
+                                fit: BoxFit.cover,
+                                alignment: Alignment.topCenter,
+                                child: SizedBox(
+                                  width: canvasWidth,
+                                  height: canvasWidth,
+                                  child: Stack(
+                                    children: [
+                                      Positioned.fill(
+                                        child: Image.file(
+                                          File(note.imagePath!),
+                                          fit: BoxFit.cover,
+                                          alignment: Alignment.topCenter,
+                                        ),
+                                      ),
+                                      if (note.strokes.isNotEmpty ||
+                                          note.texts.isNotEmpty)
+                                        Positioned.fill(
+                                          child: CustomPaint(
+                                            painter: StrokePainter(
+                                              strokes: note.strokes,
+                                              texts: note.texts,
+                                              currentStroke: null,
+                                              backgroundColor:
+                                                  Colors.transparent,
+                                              hasPdf: true,
+                                            ),
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                              );
+                            }
+
+                            // Regular note preview (strokes + texts)
+                            return FittedBox(
+                              fit: BoxFit.cover,
+                              alignment: Alignment.topCenter,
+                              child: SizedBox(
+                                width: canvasWidth,
+                                height:
+                                    canvasWidth, // Square aspect ratio for the top portion
+                                child: CustomPaint(
+                                  painter: StrokePainter(
+                                    strokes: note.strokes,
+                                    texts: note.texts,
+                                    currentStroke: null,
+                                    backgroundColor:
+                                        theme.brightness == Brightness.dark
+                                        ? Colors.black
+                                        : Colors.white,
+                                  ),
+                                ),
                               ),
-                            ),
-                          ),
-                        );
-                      }
+                            );
+                          },
+                        ),
+                      ),
                     ),
                   ),
                 ),
-              ),
-            ),
-            Padding(
-               padding: const EdgeInsets.all(12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    note.title,
-                    style: theme.textTheme.titleMedium,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+                Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        note.title,
+                        style: theme.textTheme.titleMedium,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        '${note.updatedAt.day}/${note.updatedAt.month}/${note.updatedAt.year}',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
                   ),
-                  const SizedBox(height: 4),
-                  Text(
-                    '${note.updatedAt.day}/${note.updatedAt.month}/${note.updatedAt.year}',
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                ],
-              ),
-            ),
+                ),
               ],
             ),
             if (isSelected)

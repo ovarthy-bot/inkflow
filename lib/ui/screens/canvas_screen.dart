@@ -3,12 +3,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../widgets/canvas_widget.dart';
 import '../../providers/note_providers.dart';
 import '../../utils/pdf_exporter.dart';
+import '../../utils/file_storage_helper.dart';
 import '../../data/models/inknote_model.dart' as model;
 import 'package:file_picker/file_picker.dart' as file_picker;
 
 class CanvasScreen extends ConsumerWidget {
   final model.InknoteModel note;
-  
+
   const CanvasScreen({super.key, required this.note});
 
   @override
@@ -27,9 +28,9 @@ class CanvasScreen extends ConsumerWidget {
             border: InputBorder.none,
             hintText: 'Note Title',
           ),
-          style: Theme.of(context).textTheme.titleLarge?.copyWith(
-            fontWeight: FontWeight.bold,
-          ),
+          style: Theme.of(
+            context,
+          ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold),
           onChanged: (value) {
             note.title = value;
             note.updatedAt = DateTime.now();
@@ -37,20 +38,68 @@ class CanvasScreen extends ConsumerWidget {
           },
         ),
         actions: [
-          IconButton(
-            icon: const Icon(Icons.picture_as_pdf),
-            tooltip: 'PDF İçe Aktar',
-            onPressed: () async {
-              final file = await file_picker.FilePicker.pickFile(
-                type: file_picker.FileType.custom,
-                allowedExtensions: ['pdf'],
-              );
-              if (file != null && file.path != null) {
-                note.pdfPath = file.path;
-                note.updatedAt = DateTime.now();
-                ref.read(notesProvider.notifier).updateNote(note);
+          PopupMenuButton<String>(
+            icon: const Icon(Icons.add),
+            tooltip: 'İçe Aktar',
+            onSelected: (value) async {
+              if (value == 'pdf') {
+                final file = await file_picker.FilePicker.pickFile(
+                  type: file_picker.FileType.custom,
+                  allowedExtensions: ['pdf'],
+                );
+                if (file != null && file.path != null) {
+                  final savedPath = await copyFileToAppStorage(
+                    file.path!,
+                    note.id,
+                  );
+                  note.pdfPath = savedPath;
+                  note.imagePath = null;
+                  note.updatedAt = DateTime.now();
+                  ref.read(notesProvider.notifier).updateNote(note);
+                  ref.read(activeNoteProvider.notifier).setNote(note);
+                }
+              } else if (value == 'image') {
+                final file = await file_picker.FilePicker.pickFile(
+                  type: file_picker.FileType.image,
+                );
+                if (file != null && file.path != null) {
+                  final savedPath = await copyFileToAppStorage(
+                    file.path!,
+                    note.id,
+                  );
+                  note.imagePath = savedPath;
+                  note.pdfPath = null;
+                  note.updatedAt = DateTime.now();
+                  ref.read(notesProvider.notifier).updateNote(note);
+                  ref.read(activeNoteProvider.notifier).setNote(note);
+                }
               }
             },
+            itemBuilder: (context) => [
+              const PopupMenuItem<String>(
+                value: 'pdf',
+                child: Row(
+                  children: [
+                    Icon(Icons.picture_as_pdf, color: Colors.redAccent),
+                    SizedBox(width: 12),
+                    Text('PDF', style: TextStyle(fontWeight: FontWeight.w600)),
+                  ],
+                ),
+              ),
+              const PopupMenuItem<String>(
+                value: 'image',
+                child: Row(
+                  children: [
+                    Icon(Icons.image, color: Colors.blueAccent),
+                    SizedBox(width: 12),
+                    Text(
+                      'GÖRÜNTÜ',
+                      style: TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                  ],
+                ),
+              ),
+            ],
           ),
           IconButton(
             icon: const Icon(Icons.delete_outline),
@@ -60,7 +109,9 @@ class CanvasScreen extends ConsumerWidget {
                 context: context,
                 builder: (context) => AlertDialog(
                   title: const Text('Notu sil'),
-                  content: const Text('Bu not çöp kutusuna taşınacak. Devam edilsin mi?'),
+                  content: const Text(
+                    'Bu not çöp kutusuna taşınacak. Devam edilsin mi?',
+                  ),
                   actions: [
                     TextButton(
                       onPressed: () => Navigator.pop(context, false),
@@ -68,7 +119,10 @@ class CanvasScreen extends ConsumerWidget {
                     ),
                     TextButton(
                       onPressed: () => Navigator.pop(context, true),
-                      child: const Text('Sil', style: TextStyle(color: Colors.red)),
+                      child: const Text(
+                        'Sil',
+                        style: TextStyle(color: Colors.red),
+                      ),
                     ),
                   ],
                 ),
@@ -115,9 +169,7 @@ class CanvasScreen extends ConsumerWidget {
           ),
         ],
       ),
-      body: const SafeArea(
-        child: CanvasWidget(),
-      ),
+      body: const SafeArea(child: CanvasWidget()),
     );
   }
 }
