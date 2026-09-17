@@ -1,4 +1,5 @@
 // ignore_for_file: avoid_print
+import 'dart:io' show Platform;
 import 'package:flutter/material.dart' hide Ink;
 import 'package:google_mlkit_digital_ink_recognition/google_mlkit_digital_ink_recognition.dart';
 import '../../data/models/inknote_model.dart' as model;
@@ -12,21 +13,27 @@ const double _strokeGroupingDistance = 120.0;
 const int _topCandidatesPerGroup = 3;
 
 class OcrService {
-  final DigitalInkRecognizerModelManager _modelManager;
+  final DigitalInkRecognizerModelManager? _modelManager;
   final Map<String, DigitalInkRecognizer> _recognizers = {};
 
-  OcrService() : _modelManager = DigitalInkRecognizerModelManager() {
-    for (final lang in _ocrLanguages) {
-      _recognizers[lang] = DigitalInkRecognizer(languageCode: lang);
+  OcrService()
+      : _modelManager = (Platform.isAndroid || Platform.isIOS)
+            ? DigitalInkRecognizerModelManager()
+            : null {
+    if (Platform.isAndroid || Platform.isIOS) {
+      for (final lang in _ocrLanguages) {
+        _recognizers[lang] = DigitalInkRecognizer(languageCode: lang);
+      }
     }
   }
 
   Future<void> downloadModelsIfNeeded() async {
+    if (_modelManager == null) return;
     for (final lang in _ocrLanguages) {
       try {
-        final isDownloaded = await _modelManager.isModelDownloaded(lang);
+        final isDownloaded = await _modelManager!.isModelDownloaded(lang);
         if (!isDownloaded) {
-          await _modelManager.downloadModel(lang);
+          await _modelManager!.downloadModel(lang);
         }
       } catch (e) {
         print('[OCR] Failed to download model: $e');
@@ -130,6 +137,8 @@ class OcrService {
       List<model.Stroke> group, WritingArea writingArea) async {
     final ink = _buildInkFromGroup(group);
     if (ink.strokes.isEmpty) return [];
+
+    if (_recognizers.isEmpty) return []; // Skip on unsupported platforms
 
     final context = DigitalInkRecognitionContext(writingArea: writingArea);
 

@@ -144,6 +144,23 @@ class MainActivity : FlutterActivity() {
                     requestDeviceAdmin()
                     result.success(null)
                 }
+                "lockDeviceAndExit" -> {
+                    window.clearFlags(
+                        WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
+                                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                                WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
+                    )
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                        setTurnScreenOn(false)
+                        setShowWhenLocked(false)
+                    }
+                    if (!lockDevice(this@MainActivity)) {
+                        Log.w(TAG, "Device-admin lock unavailable; finishing Activity only")
+                    }
+                    finishAndRemoveTask()
+                    result.success(null)
+                }
                 else -> result.notImplemented()
             }
         }
@@ -156,34 +173,11 @@ class MainActivity : FlutterActivity() {
         setIntent(intent)
 
         if (intent.getBooleanExtra("isSPenDocked", false)) {
-            Log.d(TAG, "onNewIntent: SPen docked received, closing app.")
+            Log.d(TAG, "onNewIntent: SPen docked received, delegating to Flutter.")
             intent.removeExtra("isSPenDocked")
             
-            // Tell Flutter to handle dock event
+            // Tell Flutter to handle dock event. Flutter will call lockDeviceAndExit when ready.
             methodChannel?.invokeMethod("onSPenDocked", null)
-            
-            val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-            val isMemoActive = prefs.getBoolean("flutter_isMemoScreenActive", false)
-            
-            if (isMemoActive) {
-                // Remove every flag that could keep the display awake. Then use
-                // the supported device-admin lock API so the display actually
-                // goes to sleep instead of merely showing the keyguard.
-                window.clearFlags(
-                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
-                            WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
-                            WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                            WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
-                )
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                    setTurnScreenOn(false)
-                    setShowWhenLocked(false)
-                }
-                if (!lockDevice(this)) {
-                    Log.w(TAG, "Device-admin lock unavailable; finishing Activity only")
-                }
-                finishAndRemoveTask()
-            }
             return
         }
 

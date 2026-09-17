@@ -229,8 +229,6 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                     builder: (context, constraints) {
                       _viewportHeight = constraints.maxHeight;
                       final double viewportWidth = constraints.maxWidth;
-                      final double canvasHeight = 1131.0 * (_hasPdf ? _pdfPageCount : activeNote.pageCount);
-
                       // Base paper width: 800px always (desktop stretches to fill when wider)
                       final double paperWidth = (viewportWidth >= 800 && !_hasPdf)
                           ? viewportWidth
@@ -239,14 +237,26 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                       // Minimum scale: canvas can never be narrower than the viewport
                       final double minScale = viewportWidth / paperWidth;
 
+                      double canvasHeight = 1131.0 * (_hasPdf ? _pdfPageCount : activeNote.pageCount);
+                      if (!_hasPdf) {
+                        final double minHeight = _viewportHeight / minScale;
+                        if (canvasHeight < minHeight) {
+                          canvasHeight = minHeight;
+                        }
+                      }
+
                       if (!_hasPdf && !_isZoomInitialized) {
                         _isZoomInitialized = true;
                         WidgetsBinding.instance.addPostFrameCallback((_) {
                           if (!mounted) return;
-                          // Scale to fit-to-width; with Alignment.center InteractiveViewer
-                          // automatically centers content horizontally — no manual tx needed.
+                          // Scale to fit-to-width. When paperWidth > viewportWidth (mobile),
+                          // InteractiveViewer with constrained:false does NOT auto-center,
+                          // so we compute the horizontal offset manually.
+                          final double scaledWidth = paperWidth * minScale;
+                          final double centerTx = (viewportWidth - scaledWidth) / 2.0;
                           _transformationController.value = Matrix4.identity()
-                            ..scale(minScale, minScale, 1.0);
+                            ..scale(minScale, minScale, 1.0)
+                            ..setTranslationRaw(centerTx, 0.0, 0.0);
                         });
                       }
 
@@ -254,8 +264,8 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                         children: [
                           Positioned.fill(
                             child: InteractiveViewer(
-                                // topCenter: content auto-centers horizontally, anchored to top
-                                alignment: Alignment.topCenter,
+                                // Use topLeft so we can manually control centering via transformation matrix
+                                alignment: Alignment.topLeft,
                                 clipBehavior: Clip.none,
                                 transformationController: _transformationController,
                               minScale: minScale,
@@ -271,15 +281,18 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                 double tx = m.entry(0, 3);
                                 double ty = m.entry(1, 3);
 
-                                // With Alignment.topCenter, InteractiveViewer auto-centers
-                                // horizontally. When canvas is smaller than viewport, tx=0 is
-                                // already centered. When canvas > viewport, allow panning ±halfExcess.
+                                // Horizontal clamping: keep the canvas centered.
+                                // When scaledWidth <= viewportWidth: lock to center.
+                                // When scaledWidth >  viewportWidth: allow panning but
+                                //   never beyond the edges (clamp around center).
                                 final double scaledWidth = paperWidth * scale;
+                                final double centerTx = (viewportWidth - scaledWidth) / 2.0;
                                 if (scaledWidth > viewportWidth) {
+                                  // Half-excess panning allowed on both sides of center
                                   final double halfExcess = (scaledWidth - viewportWidth) / 2.0;
-                                  tx = tx.clamp(-halfExcess, halfExcess);
+                                  tx = tx.clamp(centerTx - halfExcess, centerTx + halfExcess);
                                 } else {
-                                  tx = 0.0; // lock to center (topCenter handles visual offset)
+                                  tx = centerTx; // lock canvas to screen center
                                 }
 
                                 // Y: prevent scrolling above page top
@@ -323,15 +336,17 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                   if (_pullStatus != "none") setState(() => _pullStatus = "none");
                                 }
                               },
-                              panEnabled: !isTouchDrawingEnabled,
-                              scaleEnabled: true,
+                              // Disable pan while actively drawing to prevent the
+                              // canvas from drifting during stroke input.
+                              panEnabled: !_isDrawing && !isTouchDrawingEnabled,
+                              scaleEnabled: !_isDrawing,
                               constrained: false,
                               child: Container(
                                 width: paperWidth,
                                 height: canvasHeight,
                                 color: Theme.of(context).colorScheme.surfaceContainerHighest,
                                 child: Stack(
-                                  alignment: Alignment.topCenter,
+                                  alignment: Alignment.topLeft,
                                   children: [
                                     Container(
                                       width: paperWidth,

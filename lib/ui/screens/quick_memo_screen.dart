@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -7,6 +8,7 @@ import '../../data/models/inknote_model.dart' as model;
 import '../widgets/canvas_widget.dart';
 import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../../main.dart';
 
 class QuickMemoScreen extends ConsumerStatefulWidget {
   const QuickMemoScreen({super.key});
@@ -19,6 +21,7 @@ class _QuickMemoScreenState extends ConsumerState<QuickMemoScreen>
     with WidgetsBindingObserver, TickerProviderStateMixin {
   bool _isSaved = false;
   bool _showSavedOverlay = false;
+  StreamSubscription<String>? _spenSub;
 
   late final AnimationController _overlayController;
   late final Animation<double> _scaleAnim;
@@ -70,10 +73,17 @@ class _QuickMemoScreenState extends ConsumerState<QuickMemoScreen>
       // diske yazılmamış olur (boş not kaydedilmez).
       ref.read(activeNoteProvider.notifier).setNote(memo);
     });
+
+    _spenSub = spenEvents.stream.listen((event) {
+      if (event == 'onSPenDocked') {
+        _showSavedAnimationAndExit();
+      }
+    });
   }
 
   @override
   void dispose() {
+    _spenSub?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _overlayController.dispose();
     // Memo ekranı artık aktif değil — S Pen takıldığında bir daha bu
@@ -127,8 +137,14 @@ class _QuickMemoScreenState extends ConsumerState<QuickMemoScreen>
       await _overlayController.reverse();
     }
 
-    // Uygulamayı kapat
-    if (Platform.isAndroid || Platform.isIOS) {
+    // Ekranı kapat ve uygulamadan çık
+    if (Platform.isAndroid) {
+      try {
+        await spenChannel.invokeMethod('lockDeviceAndExit');
+      } catch (e) {
+        SystemNavigator.pop();
+      }
+    } else if (Platform.isIOS) {
       SystemNavigator.pop();
     } else {
       exit(0);

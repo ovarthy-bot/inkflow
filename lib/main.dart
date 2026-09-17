@@ -7,6 +7,10 @@ import 'ui/screens/quick_memo_screen.dart';
 import 'package:quick_actions/quick_actions.dart';
 import 'providers/settings_provider.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
+import 'dart:async';
+
+const MethodChannel spenChannel = MethodChannel('inkflow/spen_events');
+final StreamController<String> spenEvents = StreamController<String>.broadcast();
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -28,7 +32,6 @@ class InkFlowApp extends ConsumerStatefulWidget {
 
 class _InkFlowAppState extends ConsumerState<InkFlowApp> {
   final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
-  static const MethodChannel _spenChannel = MethodChannel('inkflow/spen_events');
   DateTime? _lastSPenEventTime;
 
   @override
@@ -45,7 +48,8 @@ class _InkFlowAppState extends ConsumerState<InkFlowApp> {
   }
 
   void _initSPenListener() {
-    _spenChannel.setMethodCallHandler((call) async {
+    spenChannel.setMethodCallHandler((call) async {
+      spenEvents.add(call.method);
       if (call.method == 'onSPenDetached') {
         final now = DateTime.now();
         if (_lastSPenEventTime == null ||
@@ -56,7 +60,7 @@ class _InkFlowAppState extends ConsumerState<InkFlowApp> {
           );
         }
       } else if (call.method == 'onSPenDocked') {
-        // Native side will close the app shortly.
+        // Broadcasted to spenEvents, QuickMemoScreen will handle it
       }
     });
   }
@@ -64,7 +68,7 @@ class _InkFlowAppState extends ConsumerState<InkFlowApp> {
   Future<void> _checkInitialSPenLaunch() async {
     try {
       final bool? isSPenLaunch =
-          await _spenChannel.invokeMethod<bool>('getInitialSPenIntent');
+          await spenChannel.invokeMethod<bool>('getInitialSPenIntent');
       if (isSPenLaunch == true) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           _navigatorKey.currentState?.push(
