@@ -16,16 +16,18 @@ class InknoteModel {
     required this.id,
     this.title = '',
     this.content = '',
-    this.tags = const [],
+    List<String>? tags,
     required this.createdAt,
     required this.updatedAt,
-    this.strokes = const [],
-    this.texts = const [],
+    List<Stroke>? strokes,
+    List<TextData>? texts,
     this.isDeleted = false,
     this.deletedAt,
     this.pdfPath,
     this.pageCount = 1,
-  });
+  }) : tags = tags ?? [],
+       strokes = strokes ?? [],
+       texts = texts ?? [];
 
     bool get isEmptyContent => strokes.isEmpty && content.isEmpty;
 

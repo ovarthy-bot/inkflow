@@ -228,68 +228,92 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                   child: LayoutBuilder(
                     builder: (context, constraints) {
                       _viewportHeight = constraints.maxHeight;
-                      final actualCanvasWidth = constraints.maxWidth;
+                      final double viewportWidth = constraints.maxWidth;
                       final double canvasHeight = 1131.0 * (_hasPdf ? _pdfPageCount : activeNote.pageCount);
-                      
-                      double outerWidth;
-                      double innerPaperWidth;
-                      double initialScale;
-                      
-                      if (actualCanvasWidth >= 800) {
-                        outerWidth = actualCanvasWidth;
-                        innerPaperWidth = _hasPdf ? 800.0 : actualCanvasWidth;
-                        initialScale = 1.0;
-                      } else {
-                        // Mobile: 20px padding on each side (40px total)
-                        initialScale = (actualCanvasWidth - 40) / 800.0;
-                        if (initialScale < 0.1) initialScale = 0.1;
-                        outerWidth = actualCanvasWidth / initialScale;
-                        innerPaperWidth = 800.0;
-                      }
+
+                      // Base paper width: 800px always (desktop stretches to fill when wider)
+                      final double paperWidth = (viewportWidth >= 800 && !_hasPdf)
+                          ? viewportWidth
+                          : 800.0;
+
+                      // Minimum scale: canvas can never be narrower than the viewport
+                      final double minScale = viewportWidth / paperWidth;
 
                       if (!_hasPdf && !_isZoomInitialized) {
                         _isZoomInitialized = true;
                         WidgetsBinding.instance.addPostFrameCallback((_) {
-                          if (mounted) {
-                             _transformationController.value = Matrix4.identity()..scale(initialScale);
-                          }
+                          if (!mounted) return;
+                          // Scale to fit-to-width; with Alignment.center InteractiveViewer
+                          // automatically centers content horizontally — no manual tx needed.
+                          _transformationController.value = Matrix4.identity()
+                            ..scale(minScale, minScale, 1.0);
                         });
                       }
-                      
+
                       return Stack(
                         children: [
                           Positioned.fill(
                             child: InteractiveViewer(
+                                // topCenter: content auto-centers horizontally, anchored to top
                                 alignment: Alignment.topCenter,
                                 clipBehavior: Clip.none,
                                 transformationController: _transformationController,
-                              minScale: 0.1,
+                              minScale: minScale,
                               maxScale: 20.0,
-                              boundaryMargin: _hasPdf
-                                  ? const EdgeInsets.all(0)
-                                  : const EdgeInsets.only(bottom: 250.0),
+                              // Must be ALL-infinite or ALL-finite — use all-infinite,
+                              // then clamp manually in onInteractionUpdate.
+                              boundaryMargin: const EdgeInsets.all(double.infinity),
                               onInteractionUpdate: (details) {
                                 if (_hasPdf) return;
-                                final scale = _transformationController.value.row1[1];
-                                final ty = _transformationController.value.row1[3];
-                                final scaledHeight = canvasHeight * scale;
-                                
+
+                                final Matrix4 m = _transformationController.value;
+                                final double scale = m.entry(0, 0);
+                                double tx = m.entry(0, 3);
+                                double ty = m.entry(1, 3);
+
+                                // With Alignment.topCenter, InteractiveViewer auto-centers
+                                // horizontally. When canvas is smaller than viewport, tx=0 is
+                                // already centered. When canvas > viewport, allow panning ±halfExcess.
+                                final double scaledWidth = paperWidth * scale;
+                                if (scaledWidth > viewportWidth) {
+                                  final double halfExcess = (scaledWidth - viewportWidth) / 2.0;
+                                  tx = tx.clamp(-halfExcess, halfExcess);
+                                } else {
+                                  tx = 0.0; // lock to center (topCenter handles visual offset)
+                                }
+
+                                // Y: prevent scrolling above page top
+                                if (ty > 0) ty = 0;
+
+                                // ── Y overscroll for pull-to-add-page ───────────────
+                                final double scaledHeight = canvasHeight * scale;
                                 double normalMinTy = _viewportHeight - scaledHeight;
                                 if (normalMinTy > 0) normalMinTy = 0;
-                                double overscroll = normalMinTy - ty;
-                                
-                                if (overscroll > 0) {
-                                  if (overscroll >= 120.0) {
-                                    if (_pullStatus != "release") setState(() => _pullStatus = "release");
+                                final double unscaledOverscroll = (normalMinTy - ty) / scale;
+
+                                if (unscaledOverscroll > 0) {
+                                  if (unscaledOverscroll >= 100.0) {
+                                    if (_pullStatus != "release") {
+                                      HapticFeedback.mediumImpact();
+                                      setState(() => _pullStatus = "release");
+                                    }
                                   } else {
-                                    if (_pullStatus != "pull") setState(() => _pullStatus = "pull");
+                                    if (_pullStatus != "pull") {
+                                      HapticFeedback.lightImpact();
+                                      setState(() => _pullStatus = "pull");
+                                    }
                                   }
                                 } else {
                                   if (_pullStatus != "none") setState(() => _pullStatus = "none");
                                 }
+
+                                // Apply clamped values
+                                final Matrix4 clamped = m.clone()..setTranslationRaw(tx, ty, 0.0);
+                                _transformationController.value = clamped;
                               },
                               onInteractionEnd: (details) {
                                 if (_pullStatus == "release") {
+                                  HapticFeedback.heavyImpact();
                                   setState(() {
                                     activeNote.pageCount += 1;
                                     _pullStatus = "none";
@@ -299,18 +323,18 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                   if (_pullStatus != "none") setState(() => _pullStatus = "none");
                                 }
                               },
-                              panEnabled: !isTouchDrawingEnabled && !_isStylusActive,
+                              panEnabled: !isTouchDrawingEnabled,
                               scaleEnabled: true,
                               constrained: false,
                               child: Container(
-                                width: outerWidth,
+                                width: paperWidth,
                                 height: canvasHeight,
                                 color: Theme.of(context).colorScheme.surfaceContainerHighest,
                                 child: Stack(
                                   alignment: Alignment.topCenter,
                                   children: [
                                     Container(
-                                      width: innerPaperWidth,
+                                      width: paperWidth,
                                       height: canvasHeight,
                                       color: canvasBackgroundColor,
                                       child: Stack(
@@ -500,8 +524,10 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
   }
 
   Widget _buildTextOverlays(model.InknoteModel activeNote, Color canvasBackgroundColor, double actualCanvasWidth, bool hasPdf) {
-    return Stack(
-      children: activeNote.texts.map((textData) {
+    return Positioned.fill(
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: activeNote.texts.map((textData) {
         final isEditing = textData.id == _activeEditingTextId;
 
         return Positioned(
@@ -528,10 +554,8 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
               constraints: BoxConstraints(maxWidth: actualCanvasWidth - textData.x - 16 > 0 ? actualCanvasWidth - textData.x - 16 : actualCanvasWidth),
               child: Container(
               padding: const EdgeInsets.all(4),
-              decoration: BoxDecoration(
-                border: isEditing 
-                    ? Border.all(color: Colors.blueAccent, width: 1.5)
-                    : Border.all(color: Colors.transparent),
+              decoration: const BoxDecoration(
+                border: Border.fromBorderSide(BorderSide(color: Colors.transparent)),
               ),
               child: isEditing
                   ? TapRegion(
@@ -606,6 +630,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
           ),
         );
       }).toList(),
+      ),
     );
   }
 
@@ -641,14 +666,12 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     
     return Container(
       color: theme.colorScheme.surface,
-      padding: const EdgeInsets.symmetric(horizontal: 24.0, vertical: 12.0),
-      child: Column(
-        children: [
-          // Tools row
-          Wrap(
-            spacing: 8.0,
-            runSpacing: 8.0,
-            crossAxisAlignment: WrapCrossAlignment.center,
+      height: 56.0,
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 16.0),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
             children: [
                 
                 // Color Picker
@@ -867,15 +890,60 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                   onPressed: _undoHistory.isEmpty ? null : () => _redo(activeNote),
                   tooltip: 'Redo',
                 ),
+
+                // Delete last page (only show if more than 1 page)
+                if (activeNote.pageCount > 1) ...[
+                  const SizedBox(width: 4),
+                  IconButton(
+                    icon: const Icon(Icons.delete_sweep_outlined),
+                    color: theme.colorScheme.error,
+                    tooltip: 'Son sayfayı sil',
+                    onPressed: () async {
+                      final confirmed = await showDialog<bool>(
+                        context: context,
+                        builder: (ctx) => AlertDialog(
+                          title: const Text('Son sayfayı sil'),
+                          content: const Text('Son sayfa silinecek. Bu işlem geri alınamaz.'),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(ctx, false),
+                              child: const Text('Vazgeç'),
+                            ),
+                            TextButton(
+                              onPressed: () => Navigator.pop(ctx, true),
+                              style: TextButton.styleFrom(foregroundColor: theme.colorScheme.error),
+                              child: const Text('Sil'),
+                            ),
+                          ],
+                        ),
+                      );
+                      if (confirmed == true) {
+                        setState(() {
+                          // Remove strokes that belong to the last page
+                          final lastPageTop = 1131.0 * (activeNote.pageCount - 1);
+                          activeNote.strokes.removeWhere((s) {
+                            if (s.points.isEmpty) return false;
+                            return s.points.any((p) => p.y >= lastPageTop);
+                          });
+                          // Remove texts on the last page
+                          activeNote.texts.removeWhere((t) => t.y >= lastPageTop);
+                          activeNote.pageCount -= 1;
+                          activeNote.updatedAt = DateTime.now();
+                        });
+                        ref.read(notesProvider.notifier).updateNote(activeNote);
+                      }
+                    },
+                  ),
+                ],
+
                 const SizedBox(width: 24),
               ],
             ),
-        ],
-      ),
-    );
-  }
-
-  void _undo(model.InknoteModel activeNote) {
+          ),
+        );
+      }
+    
+      void _undo(model.InknoteModel activeNote) {
     if (activeNote.strokes.isNotEmpty) {
       setState(() {
         _undoHistory.add(activeNote.strokes.removeLast());
