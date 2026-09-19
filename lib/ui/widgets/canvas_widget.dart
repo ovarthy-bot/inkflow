@@ -15,10 +15,15 @@ import '../../utils/image_manipulation_helper.dart';
 class CanvasWidget extends ConsumerStatefulWidget {
   final bool isMinimal;
   final Color? overrideBackgroundColor;
+  final void Function(model.ImageData? image)? onImageSelected;
+  final void Function(String action, model.ImageData image)? onImageAction;
+
   const CanvasWidget({
     super.key,
     this.isMinimal = false,
     this.overrideBackgroundColor,
+    this.onImageSelected,
+    this.onImageAction,
   });
 
   @override
@@ -495,8 +500,8 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                 setState(() {
                                                   _selectedImageId = img.id;
                                                   _isManipulatingImage = true;
-                                                  // Optional: hide text editing or others if active
                                                 });
+                                                widget.onImageSelected?.call(img);
                                               },
                                               onUpdate: (updatedImg) {
                                                 setState(() {
@@ -524,8 +529,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                   if (_selectedImageId ==
                                                       delImg.id) {
                                                     _selectedImageId = null;
-                                                    _isManipulatingImage =
-                                                        false;
+                                                    _isManipulatingImage = false;
                                                   }
                                                 });
                                                 ref
@@ -533,6 +537,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                       notesProvider.notifier,
                                                     )
                                                     .updateNote(activeNote);
+                                                widget.onImageSelected?.call(null);
                                               },
                                               onSelectPaste: () {
                                                 final pasted =
@@ -554,6 +559,9 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                       )
                                                       .updateNote(activeNote);
                                                 }
+                                              },
+                                              onImageAction: (action) {
+                                                widget.onImageAction?.call(action, img);
                                               },
                                             );
                                           }),
@@ -618,14 +626,41 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                 behavior:
                                                     HitTestBehavior.translucent,
                                                 onPointerDown: (event) {
-                                                  if (_selectedImageId !=
-                                                      null) {
+                                                  // Only process image hit testing for touches, not stylus. Stylus always draws.
+                                                  bool hitImage = false;
+                                                  if (event.kind == PointerDeviceKind.touch) {
+                                                    // Simple bounds check for currently selected image first (including handles/padding)
+                                                    if (_selectedImageId != null) {
+                                                      final selImg = activeNote.images.where((i) => i.id == _selectedImageId).firstOrNull;
+                                                      if (selImg != null) {
+                                                        // Bounding box + padding for handles (approx 30px)
+                                                        final rect = Rect.fromLTWH(selImg.x - 30, selImg.y - 60, selImg.width + 60, selImg.height + 120);
+                                                        if (rect.contains(event.localPosition)) {
+                                                          hitImage = true;
+                                                        }
+                                                      }
+                                                    }
+                                                    // Check other images if not hit yet
+                                                    if (!hitImage) {
+                                                      for (final img in activeNote.images) {
+                                                        final rect = Rect.fromLTWH(img.x, img.y, img.width, img.height);
+                                                        if (rect.contains(event.localPosition)) {
+                                                          hitImage = true;
+                                                          break;
+                                                        }
+                                                      }
+                                                    }
+                                                  }
+
+                                                  if (!hitImage && _selectedImageId != null) {
                                                     setState(() {
                                                       _selectedImageId = null;
-                                                      _isManipulatingImage =
-                                                          false;
+                                                      _isManipulatingImage = false;
                                                     });
+                                                    widget.onImageSelected?.call(null);
                                                   }
+
+                                                  if (hitImage) return; // Let ImageTransformBox handle it
 
                                                   if (event.kind ==
                                                       PointerDeviceKind.touch) {

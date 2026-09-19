@@ -11,6 +11,7 @@ class ImageTransformBox extends StatefulWidget {
   final Function(ImageData) onUpdate;
   final Function(ImageData) onDelete;
   final VoidCallback onSelectPaste;
+  final Function(String action)? onImageAction;
 
   const ImageTransformBox({
     super.key,
@@ -20,6 +21,7 @@ class ImageTransformBox extends StatefulWidget {
     required this.onUpdate,
     required this.onDelete,
     required this.onSelectPaste,
+    this.onImageAction,
   });
 
   @override
@@ -87,13 +89,6 @@ class _ImageTransformBoxState extends State<ImageTransformBox> {
 
             // Handles & Controls (only if selected)
             if (widget.isSelected) ...[
-              // Floating Menu (Positioned above)
-              Positioned(
-                top: -60,
-                left: (widget.imageData.width - 240) / 2, // approximate center
-                child: _buildFloatingMenu(context),
-              ),
-
               // 8 Handles
               _buildResizeHandle(Alignment.topLeft),
               _buildResizeHandle(Alignment.topCenter),
