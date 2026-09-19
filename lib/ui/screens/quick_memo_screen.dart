@@ -106,7 +106,8 @@ class _QuickMemoScreenState extends ConsumerState<QuickMemoScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // S-Pen yuvaya girince Android uygulamayı paused/inactive yapar
-    if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive) {
       _showSavedAnimationAndExit();
     }
   }
@@ -117,24 +118,26 @@ class _QuickMemoScreenState extends ConsumerState<QuickMemoScreen>
     _isSaved = true;
 
     // Notu kaydet — yalnızca içinde gerçek bir içerik varsa (çizim, metin
-    // veya eklenmiş bir PDF). Hiçbir şey girilmediyse hiç kayıt yapılmaz.
+    // veya eklenmiş bir PDF/görsel). Hiçbir şey girilmediyse hiç kayıt yapılmaz ve animasyon gösterilmez.
     final activeNote = ref.read(activeNoteProvider);
-    if (activeNote != null && !activeNote.isEmptyContent) {
+    final hasContent = activeNote != null && !activeNote.isEmptyContent;
+
+    if (hasContent) {
       ref.read(notesProvider.notifier).updateNote(activeNote);
-    }
 
-    // Animasyonu göster
-    if (mounted) {
-      setState(() => _showSavedOverlay = true);
-      await _overlayController.forward();
-    }
+      // Animasyonu göster
+      if (mounted) {
+        setState(() => _showSavedOverlay = true);
+        await _overlayController.forward();
+      }
 
-    // Animasyon bitti, kısa bekleme sonra kapat
-    await Future.delayed(const Duration(milliseconds: 900));
+      // Animasyon bitti, kısa bekleme sonra kapat
+      await Future.delayed(const Duration(milliseconds: 900));
 
-    // Fade out
-    if (mounted) {
-      await _overlayController.reverse();
+      // Fade out
+      if (mounted) {
+        await _overlayController.reverse();
+      }
     }
 
     // Ekranı kapat ve uygulamadan çık
@@ -190,7 +193,9 @@ class _QuickMemoScreenState extends ConsumerState<QuickMemoScreen>
                             ),
                             boxShadow: [
                               BoxShadow(
-                                color: Colors.greenAccent.withValues(alpha: 0.15),
+                                color: Colors.greenAccent.withValues(
+                                  alpha: 0.15,
+                                ),
                                 blurRadius: 48,
                                 spreadRadius: 8,
                               ),
@@ -205,9 +210,13 @@ class _QuickMemoScreenState extends ConsumerState<QuickMemoScreen>
                                 height: 72,
                                 decoration: BoxDecoration(
                                   shape: BoxShape.circle,
-                                  color: Colors.greenAccent.withValues(alpha: 0.15),
+                                  color: Colors.greenAccent.withValues(
+                                    alpha: 0.15,
+                                  ),
                                   border: Border.all(
-                                    color: Colors.greenAccent.withValues(alpha: 0.6),
+                                    color: Colors.greenAccent.withValues(
+                                      alpha: 0.6,
+                                    ),
                                     width: 2,
                                   ),
                                 ),

@@ -91,15 +91,6 @@ class InknoteModelPdfExporter {
       } catch (e) {
         print("Error rendering PDF background: $e");
       }
-    } else if (note.imagePath != null && File(note.imagePath!).existsSync()) {
-      try {
-        final imageBytes = await File(note.imagePath!).readAsBytes();
-        bgImages.add(
-          pw.Image(pw.MemoryImage(imageBytes), fit: pw.BoxFit.fitWidth),
-        );
-      } catch (e) {
-        print("Error rendering image background: $e");
-      }
     }
 
     // We have either 5 empty A4 pages or the PDF's pages
@@ -118,11 +109,37 @@ class InknoteModelPdfExporter {
                   if (bgImages.isNotEmpty && i < bgImages.length)
                     pw.Positioned.fill(child: bgImages[i]),
 
-                  // Draw Strokes and Texts on top
+                  // Draw Strokes, Images, and Texts on top
                   pw.Positioned.fill(
                     child: pw.ClipRect(
                       child: pw.Stack(
                         children: [
+                          // Images
+                          ...note.images
+                              .where((img) => File(img.path).existsSync())
+                              .map((img) {
+                                final localY = (img.y * scale) - pageOffsetY;
+                                final imgBytes = File(
+                                  img.path,
+                                ).readAsBytesSync();
+                                return pw.Positioned(
+                                  left: img.x * scale,
+                                  top: localY,
+                                  child: pw.Transform.rotate(
+                                    angle: -img
+                                        .rotation, // pdf package uses counter-clockwise
+                                    child: pw.Container(
+                                      width: img.width * scale,
+                                      height: img.height * scale,
+                                      child: pw.Image(
+                                        pw.MemoryImage(imgBytes),
+                                        fit: pw.BoxFit.fill,
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              }),
+
                           // Draw Strokes — opaque strokes first, then transparent
                           pw.CustomPaint(
                             size: const PdfPoint(595, 842),
@@ -168,7 +185,9 @@ class InknoteModelPdfExporter {
                                 child: pw.Text(
                                   textData.text,
                                   style: pw.TextStyle(
-                                    fontSize: textData.fontSize * scale,
+                                    fontSize: textData.fontSize <= 14.0
+                                        ? textData.fontSize
+                                        : 12.0,
                                     fontWeight: textData.isBold
                                         ? pw.FontWeight.bold
                                         : pw.FontWeight.normal,

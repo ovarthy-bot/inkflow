@@ -216,8 +216,28 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                           strokes: [],
                           createdAt: DateTime.now(),
                           updatedAt: DateTime.now(),
-                          imagePath: savedPath,
                         );
+
+                        final bytes = await File(savedPath).readAsBytes();
+                        final decoded = await decodeImageFromList(bytes);
+                        final double scaledHeight =
+                            (800.0 / decoded.width) * decoded.height;
+
+                        newNote.images.add(
+                          model.ImageData(
+                            id: DateTime.now().millisecondsSinceEpoch
+                                .toString(),
+                            path: savedPath,
+                            x: 0,
+                            y: 50,
+                            width: 800,
+                            height: scaledHeight,
+                          ),
+                        );
+
+                        newNote.pageCount = (scaledHeight / 1131.0)
+                            .ceil()
+                            .clamp(1, 100);
                         ref.read(activeNoteProvider.notifier).setNote(newNote);
                         ref.read(notesProvider.notifier).addNote(newNote);
                         if (mounted) {
@@ -341,14 +361,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             createdAt: DateTime.now(),
             updatedAt: DateTime.now(),
           );
-          // activeNoteProvider'ı burada, senkron olarak set ediyoruz.
-          // CanvasScreen'in postFrameCallback'ine kadar beklenirse, ekran
-          // ilk karede eski aktif notu (son görüntülenen notu) gösterip
-          // ardından yeni nota geçiyordu — bu da "+ bazen son notu açıyor"
-          // hissi veriyordu. Senkron set ederek bu yarış durumunu ortadan
-          // kaldırıyoruz.
+          // activeNoteProvider'ı burada senkron olarak set ediyoruz.
+          // Notu henüz notesProvider'a eklemiyoruz; kullanıcı çizim, metin veya dosya
+          // eklediğinde otomatik olarak kaydedilecek. Hiçbir şey yapmadan çıkarsa boş not kalmayacak.
           ref.read(activeNoteProvider.notifier).setNote(newNote);
-          ref.read(notesProvider.notifier).addNote(newNote);
           Navigator.push(
             context,
             MaterialPageRoute(

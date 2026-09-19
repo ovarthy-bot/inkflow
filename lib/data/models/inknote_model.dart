@@ -7,10 +7,17 @@ class InknoteModel {
   DateTime updatedAt;
   List<Stroke> strokes;
   List<TextData> texts;
+  List<ImageData> images;
   bool isDeleted;
   DateTime? deletedAt;
   String? pdfPath;
-  String? imagePath;
+
+  String? _imagePath;
+  String? get imagePath => images.isNotEmpty ? images.first.path : _imagePath;
+  set imagePath(String? value) {
+    _imagePath = value;
+  }
+
   int pageCount;
 
   InknoteModel({
@@ -22,16 +29,25 @@ class InknoteModel {
     required this.updatedAt,
     List<Stroke>? strokes,
     List<TextData>? texts,
+    List<ImageData>? images,
     this.isDeleted = false,
     this.deletedAt,
     this.pdfPath,
-    this.imagePath,
+    String? imagePath,
     this.pageCount = 1,
   }) : tags = tags ?? [],
        strokes = strokes ?? [],
-       texts = texts ?? [];
+       texts = texts ?? [],
+       images = images ?? [],
+       _imagePath = imagePath;
 
-  bool get isEmptyContent => strokes.isEmpty && content.isEmpty;
+  bool get isEmptyContent =>
+      strokes.isEmpty &&
+      content.isEmpty &&
+      texts.isEmpty &&
+      pdfPath == null &&
+      imagePath == null &&
+      images.isEmpty;
 
   Map<String, dynamic> toJson() => {
     'id': id,
@@ -42,6 +58,7 @@ class InknoteModel {
     'updatedAt': updatedAt.toIso8601String(),
     'strokes': strokes.map((s) => s.toJson()).toList(),
     'texts': texts.map((t) => t.toJson()).toList(),
+    'images': images.map((i) => i.toJson()).toList(),
     'isDeleted': isDeleted,
     'deletedAt': deletedAt?.toIso8601String(),
     'pdfPath': pdfPath,
@@ -49,30 +66,92 @@ class InknoteModel {
     'pageCount': pageCount,
   };
 
-  factory InknoteModel.fromJson(Map<String, dynamic> json) => InknoteModel(
+  factory InknoteModel.fromJson(Map<String, dynamic> json) {
+    final model = InknoteModel(
+      id: json['id'],
+      title: json['title'] ?? '',
+      content: json['content'] ?? '',
+      tags: List<String>.from(json['tags'] ?? []),
+      createdAt: DateTime.parse(json['createdAt']),
+      updatedAt: DateTime.parse(json['updatedAt']),
+      strokes:
+          (json['strokes'] as List<dynamic>?)
+              ?.map((s) => Stroke.fromJson(s as Map<String, dynamic>))
+              .toList() ??
+          [],
+      texts:
+          (json['texts'] as List<dynamic>?)
+              ?.map((t) => TextData.fromJson(t as Map<String, dynamic>))
+              .toList() ??
+          [],
+      images:
+          (json['images'] as List<dynamic>?)
+              ?.map((i) => ImageData.fromJson(i as Map<String, dynamic>))
+              .toList() ??
+          [],
+      isDeleted: json['isDeleted'] ?? false,
+      deletedAt: json['deletedAt'] != null
+          ? DateTime.parse(json['deletedAt'])
+          : null,
+      pdfPath: json['pdfPath'],
+      imagePath: json['imagePath'],
+      pageCount: json['pageCount'] ?? 1,
+    );
+
+    // Migrate existing single imagePath to images list if it exists and list is empty
+    if (model.images.isEmpty && model._imagePath != null) {
+      model.images.add(
+        ImageData(
+          id: DateTime.now().millisecondsSinceEpoch.toString(),
+          path: model._imagePath!,
+          x: 0,
+          y: 50,
+          width: 800,
+          height: 800, // placeholder, will be constrained by UI
+        ),
+      );
+    }
+    return model;
+  }
+}
+
+class ImageData {
+  String id;
+  String path;
+  double x;
+  double y;
+  double width;
+  double height;
+  double rotation;
+
+  ImageData({
+    required this.id,
+    required this.path,
+    required this.x,
+    required this.y,
+    required this.width,
+    required this.height,
+    this.rotation = 0.0,
+  });
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'path': path,
+    'x': x,
+    'y': y,
+    'width': width,
+    'height': height,
+    'rotation': rotation,
+  };
+
+  factory ImageData.fromJson(Map<String, dynamic> json) => ImageData(
     id: json['id'],
-    title: json['title'] ?? '',
-    content: json['content'] ?? '',
-    tags: List<String>.from(json['tags'] ?? []),
-    createdAt: DateTime.parse(json['createdAt']),
-    updatedAt: DateTime.parse(json['updatedAt']),
-    strokes:
-        (json['strokes'] as List<dynamic>?)
-            ?.map((s) => Stroke.fromJson(s as Map<String, dynamic>))
-            .toList() ??
-        [],
-    texts:
-        (json['texts'] as List<dynamic>?)
-            ?.map((t) => TextData.fromJson(t as Map<String, dynamic>))
-            .toList() ??
-        [],
-    isDeleted: json['isDeleted'] ?? false,
-    deletedAt: json['deletedAt'] != null
-        ? DateTime.parse(json['deletedAt'])
-        : null,
-    pdfPath: json['pdfPath'],
-    imagePath: json['imagePath'],
-    pageCount: json['pageCount'] ?? 1,
+    path: json['path'],
+    x: (json['x'] as num).toDouble(),
+    y: (json['y'] as num).toDouble(),
+    width: (json['width'] as num).toDouble(),
+    height: (json['height'] as num).toDouble(),
+    rotation: (json['rotation'] as num?)?.toDouble() ?? 0.0,
   );
 }
 

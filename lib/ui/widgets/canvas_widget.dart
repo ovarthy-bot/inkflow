@@ -9,6 +9,8 @@ import '../../providers/settings_provider.dart';
 import '../../data/models/inknote_model.dart' as model;
 import 'package:pdfx/pdfx.dart';
 import 'package:flutter/gestures.dart';
+import 'image_transform_box.dart';
+import '../../utils/image_manipulation_helper.dart';
 
 class CanvasWidget extends ConsumerStatefulWidget {
   final bool isMinimal;
@@ -74,6 +76,9 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
 
   String? _currentImagePath;
   bool _hasImage = false;
+  
+  String? _selectedImageId;
+  bool _isManipulatingImage = false;
 
   final TransformationController _transformationController =
       TransformationController();
@@ -431,8 +436,8 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                               },
                               // Disable pan while actively drawing to prevent the
                               // canvas from drifting during stroke input.
-                              panEnabled: !_isDrawing && !isTouchDrawingEnabled,
-                              scaleEnabled: !_isDrawing,
+                              panEnabled: !_isDrawing && !isTouchDrawingEnabled && !_isManipulatingImage,
+                              scaleEnabled: !_isDrawing && !_isManipulatingImage,
                               constrained: false,
                               child: Container(
                                 width: paperWidth,
@@ -474,25 +479,46 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                 ),
                                               ),
                                             ),
-                                          // 0.1 Image Background Layer
-                                          if (_hasImage &&
-                                              activeNote.imagePath != null &&
-                                              File(
-                                                activeNote.imagePath!,
-                                              ).existsSync())
-                                            Positioned(
-                                              top: 0,
-                                              left: 0,
-                                              right: 0,
-                                              child: IgnorePointer(
-                                                child: Image.file(
-                                                  File(activeNote.imagePath!),
-                                                  fit: BoxFit.fitWidth,
-                                                  alignment:
-                                                      Alignment.topCenter,
-                                                ),
-                                              ),
-                                            ),
+                                          // 0.1 Images Layer
+                                          ...activeNote.images.map((img) {
+                                            return ImageTransformBox(
+                                              imageData: img,
+                                              isSelected: _selectedImageId == img.id,
+                                              onTap: () {
+                                                setState(() {
+                                                  _selectedImageId = img.id;
+                                                  _isManipulatingImage = true;
+                                                  // Optional: hide text editing or others if active
+                                                });
+                                              },
+                                              onUpdate: (updatedImg) {
+                                                setState(() {
+                                                  final idx = activeNote.images.indexWhere((i) => i.id == updatedImg.id);
+                                                  if (idx != -1) activeNote.images[idx] = updatedImg;
+                                                });
+                                                ref.read(notesProvider.notifier).updateNote(activeNote);
+                                              },
+                                              onDelete: (delImg) {
+                                                setState(() {
+                                                  activeNote.images.removeWhere((i) => i.id == delImg.id);
+                                                  if (_selectedImageId == delImg.id) {
+                                                    _selectedImageId = null;
+                                                    _isManipulatingImage = false;
+                                                  }
+                                                });
+                                                ref.read(notesProvider.notifier).updateNote(activeNote);
+                                              },
+                                              onSelectPaste: () {
+                                                final pasted = ImageManipulationHelper.pasteImage(Offset(img.x + 20, img.y + 20));
+                                                if (pasted != null) {
+                                                  setState(() {
+                                                    activeNote.images.add(pasted);
+                                                  });
+                                                  ref.read(notesProvider.notifier).updateNote(activeNote);
+                                                }
+                                              },
+                                            );
+                                          }),
                                           // 0.5. Watermark Layer
                                           if (!_hasPdf && !_hasImage)
                                             Positioned.fill(
@@ -554,6 +580,13 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                 behavior:
                                                     HitTestBehavior.translucent,
                                                 onPointerDown: (event) {
+                                                  if (_selectedImageId != null) {
+                                                    setState(() {
+                                                      _selectedImageId = null;
+                                                      _isManipulatingImage = false;
+                                                    });
+                                                  }
+                                                  
                                                   if (event.kind ==
                                                       PointerDeviceKind.touch) {
                                                     _activeTouchPointers.add(
@@ -852,7 +885,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                               fontWeight: textData.isBold
                                   ? FontWeight.bold
                                   : FontWeight.normal,
-                              fontSize: textData.fontSize,
+                              fontSize: _getVisualFontSize(textData.fontSize),
                               color:
                                   (!hasPdf &&
                                       canvasBackgroundColor == Colors.black &&
@@ -898,7 +931,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                             fontWeight: textData.isBold
                                 ? FontWeight.bold
                                 : FontWeight.normal,
-                            fontSize: textData.fontSize,
+                            fontSize: _getVisualFontSize(textData.fontSize),
                             color:
                                 (!hasPdf &&
                                     canvasBackgroundColor == Colors.black &&
@@ -917,6 +950,16 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     );
   }
 
+  /// Modelde gerçek font boyutu 12 pt (Calibri 12) olarak saklanır.
+  /// 800px genişliğindeki sanal tuvalde ve mobil ekran ölçeklemesinde
+  /// metnin rahat ve belirgin okunabilmesi için görsel tasarım boyutu ölçeklendirilir.
+  double _getVisualFontSize(double modelFontSize) {
+    if (modelFontSize <= 14.0) {
+      return modelFontSize * 3.0; // 12.0 * 3.0 = 36.0 px
+    }
+    return 36.0;
+  }
+
   void _focusTextNode() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -931,7 +974,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
       x: position.dx,
       y: position.dy,
       colorValue: _selectedColor.toARGB32(),
-      fontSize: 24.0,
+      fontSize: 12.0, // Gerçekte Calibri 12 boyutunda
       isBold: _isTextBold,
     );
     setState(() {
