@@ -76,7 +76,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
 
   String? _currentImagePath;
   bool _hasImage = false;
-  
+
   String? _selectedImageId;
   bool _isManipulatingImage = false;
 
@@ -410,8 +410,9 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                     }
                                   }
                                 } else {
-                                  if (_pullStatus != "none")
+                                  if (_pullStatus != "none") {
                                     setState(() => _pullStatus = "none");
+                                  }
                                 }
 
                                 // Apply clamped values
@@ -430,14 +431,19 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                       .read(notesProvider.notifier)
                                       .updateNote(activeNote);
                                 } else {
-                                  if (_pullStatus != "none")
+                                  if (_pullStatus != "none") {
                                     setState(() => _pullStatus = "none");
+                                  }
                                 }
                               },
                               // Disable pan while actively drawing to prevent the
                               // canvas from drifting during stroke input.
-                              panEnabled: !_isDrawing && !isTouchDrawingEnabled && !_isManipulatingImage,
-                              scaleEnabled: !_isDrawing && !_isManipulatingImage,
+                              panEnabled:
+                                  !_isDrawing &&
+                                  !isTouchDrawingEnabled &&
+                                  !_isManipulatingImage,
+                              scaleEnabled:
+                                  !_isDrawing && !_isManipulatingImage,
                               constrained: false,
                               child: Container(
                                 width: paperWidth,
@@ -483,7 +489,8 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                           ...activeNote.images.map((img) {
                                             return ImageTransformBox(
                                               imageData: img,
-                                              isSelected: _selectedImageId == img.id,
+                                              isSelected:
+                                                  _selectedImageId == img.id,
                                               onTap: () {
                                                 setState(() {
                                                   _selectedImageId = img.id;
@@ -493,28 +500,59 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                               },
                                               onUpdate: (updatedImg) {
                                                 setState(() {
-                                                  final idx = activeNote.images.indexWhere((i) => i.id == updatedImg.id);
-                                                  if (idx != -1) activeNote.images[idx] = updatedImg;
+                                                  final idx = activeNote.images
+                                                      .indexWhere(
+                                                        (i) =>
+                                                            i.id ==
+                                                            updatedImg.id,
+                                                      );
+                                                  if (idx != -1)
+                                                    activeNote.images[idx] =
+                                                        updatedImg;
                                                 });
-                                                ref.read(notesProvider.notifier).updateNote(activeNote);
+                                                ref
+                                                    .read(
+                                                      notesProvider.notifier,
+                                                    )
+                                                    .updateNote(activeNote);
                                               },
                                               onDelete: (delImg) {
                                                 setState(() {
-                                                  activeNote.images.removeWhere((i) => i.id == delImg.id);
-                                                  if (_selectedImageId == delImg.id) {
+                                                  activeNote.images.removeWhere(
+                                                    (i) => i.id == delImg.id,
+                                                  );
+                                                  if (_selectedImageId ==
+                                                      delImg.id) {
                                                     _selectedImageId = null;
-                                                    _isManipulatingImage = false;
+                                                    _isManipulatingImage =
+                                                        false;
                                                   }
                                                 });
-                                                ref.read(notesProvider.notifier).updateNote(activeNote);
+                                                ref
+                                                    .read(
+                                                      notesProvider.notifier,
+                                                    )
+                                                    .updateNote(activeNote);
                                               },
                                               onSelectPaste: () {
-                                                final pasted = ImageManipulationHelper.pasteImage(Offset(img.x + 20, img.y + 20));
+                                                final pasted =
+                                                    ImageManipulationHelper.pasteImage(
+                                                      Offset(
+                                                        img.x + 20,
+                                                        img.y + 20,
+                                                      ),
+                                                    );
                                                 if (pasted != null) {
                                                   setState(() {
-                                                    activeNote.images.add(pasted);
+                                                    activeNote.images.add(
+                                                      pasted,
+                                                    );
                                                   });
-                                                  ref.read(notesProvider.notifier).updateNote(activeNote);
+                                                  ref
+                                                      .read(
+                                                        notesProvider.notifier,
+                                                      )
+                                                      .updateNote(activeNote);
                                                 }
                                               },
                                             );
@@ -580,13 +618,15 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                 behavior:
                                                     HitTestBehavior.translucent,
                                                 onPointerDown: (event) {
-                                                  if (_selectedImageId != null) {
+                                                  if (_selectedImageId !=
+                                                      null) {
                                                     setState(() {
                                                       _selectedImageId = null;
-                                                      _isManipulatingImage = false;
+                                                      _isManipulatingImage =
+                                                          false;
                                                     });
                                                   }
-                                                  
+
                                                   if (event.kind ==
                                                       PointerDeviceKind.touch) {
                                                     _activeTouchPointers.add(
@@ -607,11 +647,12 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                       event.kind ==
                                                           PointerDeviceKind
                                                               .invertedStylus) {
-                                                    if (!_isStylusActive)
+                                                    if (!_isStylusActive) {
                                                       setState(
                                                         () => _isStylusActive =
                                                             true,
                                                       );
+                                                    }
                                                   }
 
                                                   if (_activeEditingTextId !=
@@ -632,10 +673,12 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                   );
                                                 },
                                                 onPointerMove: (event) {
-                                                  if (_multiTouchGesture)
+                                                  if (_multiTouchGesture) {
                                                     return;
-                                                  if (!_shouldDraw(event))
+                                                  }
+                                                  if (!_shouldDraw(event)) {
                                                     return;
+                                                  }
                                                   _onPointerMove(
                                                     event,
                                                     activeNote,
@@ -658,14 +701,16 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                       event.kind ==
                                                           PointerDeviceKind
                                                               .invertedStylus) {
-                                                    if (_isStylusActive)
+                                                    if (_isStylusActive) {
                                                       setState(
                                                         () => _isStylusActive =
                                                             false,
                                                       );
+                                                    }
                                                   }
-                                                  if (_multiTouchGesture)
+                                                  if (_multiTouchGesture) {
                                                     return;
+                                                  }
                                                   _onPointerUp(
                                                     event,
                                                     activeNote,
@@ -688,14 +733,16 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                       event.kind ==
                                                           PointerDeviceKind
                                                               .invertedStylus) {
-                                                    if (_isStylusActive)
+                                                    if (_isStylusActive) {
                                                       setState(
                                                         () => _isStylusActive =
                                                             false,
                                                       );
+                                                    }
                                                   }
-                                                  if (_multiTouchGesture)
+                                                  if (_multiTouchGesture) {
                                                     return;
+                                                  }
                                                   _onPointerUp(
                                                     event,
                                                     activeNote,

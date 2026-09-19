@@ -17,9 +17,9 @@ class OcrService {
   final Map<String, DigitalInkRecognizer> _recognizers = {};
 
   OcrService()
-      : _modelManager = (Platform.isAndroid || Platform.isIOS)
-            ? DigitalInkRecognizerModelManager()
-            : null {
+    : _modelManager = (Platform.isAndroid || Platform.isIOS)
+          ? DigitalInkRecognizerModelManager()
+          : null {
     if (Platform.isAndroid || Platform.isIOS) {
       for (final lang in _ocrLanguages) {
         _recognizers[lang] = DigitalInkRecognizer(languageCode: lang);
@@ -31,9 +31,9 @@ class OcrService {
     if (_modelManager == null) return;
     for (final lang in _ocrLanguages) {
       try {
-        final isDownloaded = await _modelManager!.isModelDownloaded(lang);
+        final isDownloaded = await _modelManager.isModelDownloaded(lang);
         if (!isDownloaded) {
-          await _modelManager!.downloadModel(lang);
+          await _modelManager.downloadModel(lang);
         }
       } catch (e) {
         print('[OCR] Failed to download model: $e');
@@ -113,15 +113,18 @@ class OcrService {
       int? previousTime;
       for (final point in stroke.points) {
         // We don't have timeMs in the new Point model, so we simulate time completely
-        final int safeTime =
-            previousTime == null ? syntheticTimeMs : previousTime + 15;
+        final int safeTime = previousTime == null
+            ? syntheticTimeMs
+            : previousTime + 15;
         inkStroke.points.add(StrokePoint(x: point.x, y: point.y, t: safeTime));
         previousTime = safeTime;
         syntheticTimeMs = safeTime;
       }
       if (inkStroke.points.length == 1) {
         final p = inkStroke.points.first;
-        inkStroke.points.add(StrokePoint(x: p.x + 0.5, y: p.y + 0.5, t: p.t + 15));
+        inkStroke.points.add(
+          StrokePoint(x: p.x + 0.5, y: p.y + 0.5, t: p.t + 15),
+        );
       }
       if (inkStroke.points.isNotEmpty) {
         ink.strokes.add(inkStroke);
@@ -134,7 +137,9 @@ class OcrService {
   /// Recognizes a single ink group and returns the top [_topCandidatesPerGroup]
   /// candidates across all configured languages.
   Future<List<String>> _recognizeGroup(
-      List<model.Stroke> group, WritingArea writingArea) async {
+    List<model.Stroke> group,
+    WritingArea writingArea,
+  ) async {
     final ink = _buildInkFromGroup(group);
     if (ink.strokes.isEmpty) return [];
 
@@ -146,14 +151,15 @@ class OcrService {
     final Map<String, int> scoreMap = {};
     for (final lang in _ocrLanguages) {
       try {
-        final candidates = await _recognizers[lang]!.recognize(ink, context: context);
+        final candidates = await _recognizers[lang]!.recognize(
+          ink,
+          context: context,
+        );
         for (int i = 0; i < candidates.length; i++) {
           final text = candidates[i].text.trim();
           if (text.isEmpty) continue;
           // Lower index = better candidate → lower score = better
-          scoreMap[text] = (scoreMap[text] ?? 9999) < i
-              ? scoreMap[text]!
-              : i;
+          scoreMap[text] = (scoreMap[text] ?? 9999) < i ? scoreMap[text]! : i;
         }
       } catch (e) {
         print('[OCR] Recognition error for lang=$lang: $e');
@@ -165,10 +171,7 @@ class OcrService {
     final sorted = scoreMap.entries.toList()
       ..sort((a, b) => a.value.compareTo(b.value));
 
-    return sorted
-        .take(_topCandidatesPerGroup)
-        .map((e) => e.key)
-        .toList();
+    return sorted.take(_topCandidatesPerGroup).map((e) => e.key).toList();
   }
 
   /// Recognizes all strokes and returns a rich content string containing:

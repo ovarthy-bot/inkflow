@@ -33,13 +33,12 @@ class InknoteModel {
     this.isDeleted = false,
     this.deletedAt,
     this.pdfPath,
-    String? imagePath,
+    this._imagePath,
     this.pageCount = 1,
   }) : tags = tags ?? [],
        strokes = strokes ?? [],
        texts = texts ?? [],
-       images = images ?? [],
-       _imagePath = imagePath;
+       images = images ?? [];
 
   bool get isEmptyContent =>
       strokes.isEmpty &&

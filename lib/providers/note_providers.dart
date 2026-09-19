@@ -275,8 +275,9 @@ class SyncStateNotifier extends Notifier<SyncStateData>
           if (!silent) {
             state = SyncStateData(SyncState.error, 'Giriş başarısız: $e');
             Future.delayed(const Duration(seconds: 5), () {
-              if (state.state == SyncState.error)
+              if (state.state == SyncState.error) {
                 state = SyncStateData(SyncState.idle);
+              }
             });
           } else {
             state = SyncStateData(SyncState.idle);
@@ -303,8 +304,9 @@ class SyncStateNotifier extends Notifier<SyncStateData>
         if (!silent) {
           state = SyncStateData(SyncState.success, 'Senkronizasyon başarılı');
           Future.delayed(const Duration(seconds: 3), () {
-            if (state.state == SyncState.success)
+            if (state.state == SyncState.success) {
               state = SyncStateData(SyncState.idle);
+            }
           });
         } else {
           state = SyncStateData(SyncState.idle);
@@ -313,8 +315,9 @@ class SyncStateNotifier extends Notifier<SyncStateData>
         if (!silent) {
           state = SyncStateData(SyncState.error, 'Hata: $e');
           Future.delayed(const Duration(seconds: 5), () {
-            if (state.state == SyncState.error)
+            if (state.state == SyncState.error) {
               state = SyncStateData(SyncState.idle);
+            }
           });
         } else {
           state = SyncStateData(SyncState.idle);

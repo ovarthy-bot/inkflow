@@ -47,7 +47,9 @@ class _TrashScreenState extends ConsumerState<TrashScreen> {
                 onPressed: _clearSelection,
               )
             : null,
-        title: Text(isSelectionMode ? '${_selectedNoteIds.length} Seçildi' : 'Çöp Kutusu'),
+        title: Text(
+          isSelectionMode ? '${_selectedNoteIds.length} Seçildi' : 'Çöp Kutusu',
+        ),
         actions: [
           if (isSelectionMode) ...[
             IconButton(
@@ -79,7 +81,9 @@ class _TrashScreenState extends ConsumerState<TrashScreen> {
                   context: context,
                   builder: (context) => AlertDialog(
                     title: const Text('Seçilenleri Sil'),
-                    content: const Text('Seçilen notlar kalıcı olarak silinecek. Bu işlem geri alınamaz. Devam edilsin mi?'),
+                    content: const Text(
+                      'Seçilen notlar kalıcı olarak silinecek. Bu işlem geri alınamaz. Devam edilsin mi?',
+                    ),
                     actions: [
                       TextButton(
                         onPressed: () => Navigator.pop(context, false),
@@ -87,14 +91,19 @@ class _TrashScreenState extends ConsumerState<TrashScreen> {
                       ),
                       TextButton(
                         onPressed: () => Navigator.pop(context, true),
-                        child: const Text('Sil', style: TextStyle(color: Colors.red)),
+                        child: const Text(
+                          'Sil',
+                          style: TextStyle(color: Colors.red),
+                        ),
                       ),
                     ],
                   ),
                 );
                 if (confirmed == true) {
                   for (final id in _selectedNoteIds) {
-                    await ref.read(notesProvider.notifier).permanentlyDeleteNote(id);
+                    await ref
+                        .read(notesProvider.notifier)
+                        .permanentlyDeleteNote(id);
                   }
                   _clearSelection();
                   ref.invalidate(trashedNotesProvider);
@@ -119,12 +128,14 @@ class _TrashScreenState extends ConsumerState<TrashScreen> {
               onPressed: () async {
                 final trashedNotes = ref.read(trashedNotesProvider).value ?? [];
                 if (trashedNotes.isEmpty) return;
-                
+
                 final confirmed = await showDialog<bool>(
                   context: context,
                   builder: (context) => AlertDialog(
                     title: const Text('Tümünü Sil'),
-                    content: const Text('Çöp kutusundaki tüm notlar kalıcı olarak silinecek. Bu işlem geri alınamaz. Devam edilsin mi?'),
+                    content: const Text(
+                      'Çöp kutusundaki tüm notlar kalıcı olarak silinecek. Bu işlem geri alınamaz. Devam edilsin mi?',
+                    ),
                     actions: [
                       TextButton(
                         onPressed: () => Navigator.pop(context, false),
@@ -132,7 +143,10 @@ class _TrashScreenState extends ConsumerState<TrashScreen> {
                       ),
                       TextButton(
                         onPressed: () => Navigator.pop(context, true),
-                        child: const Text('Tümünü Sil', style: TextStyle(color: Colors.red)),
+                        child: const Text(
+                          'Tümünü Sil',
+                          style: TextStyle(color: Colors.red),
+                        ),
                       ),
                     ],
                   ),
@@ -174,7 +188,7 @@ class _TrashScreenState extends ConsumerState<TrashScreen> {
             itemBuilder: (context, index) {
               final note = trashedNotes[index];
               final isSelected = _selectedNoteIds.contains(note.id);
-              
+
               return GestureDetector(
                 onLongPress: () => _toggleSelection(note.id),
                 onTap: isSelectionMode ? () => _toggleSelection(note.id) : null,
@@ -204,13 +218,18 @@ class _TrashScreenState extends ConsumerState<TrashScreen> {
                               ),
                               TextButton(
                                 onPressed: () => Navigator.pop(context, true),
-                                child: const Text('Sil', style: TextStyle(color: Colors.red)),
+                                child: const Text(
+                                  'Sil',
+                                  style: TextStyle(color: Colors.red),
+                                ),
                               ),
                             ],
                           ),
                         );
                         if (confirmed == true) {
-                          ref.read(notesProvider.notifier).permanentlyDeleteNote(note.id);
+                          ref
+                              .read(notesProvider.notifier)
+                              .permanentlyDeleteNote(note.id);
                           ref.invalidate(trashedNotesProvider);
                         }
                       },
@@ -219,7 +238,7 @@ class _TrashScreenState extends ConsumerState<TrashScreen> {
                       Positioned.fill(
                         child: Container(
                           decoration: BoxDecoration(
-                            color: Colors.blue.withOpacity(0.3),
+                            color: Colors.blue.withValues(alpha: 0.3),
                             borderRadius: BorderRadius.circular(12),
                             border: Border.all(color: Colors.blue, width: 3),
                           ),
@@ -227,7 +246,11 @@ class _TrashScreenState extends ConsumerState<TrashScreen> {
                             alignment: Alignment.topLeft,
                             child: Padding(
                               padding: EdgeInsets.all(8.0),
-                              child: Icon(Icons.check_circle, color: Colors.blue, size: 28),
+                              child: Icon(
+                                Icons.check_circle,
+                                color: Colors.blue,
+                                size: 28,
+                              ),
                             ),
                           ),
                         ),
@@ -242,7 +265,11 @@ class _TrashScreenState extends ConsumerState<TrashScreen> {
                             alignment: Alignment.topLeft,
                             child: Padding(
                               padding: const EdgeInsets.all(8.0),
-                              child: Icon(Icons.radio_button_unchecked, color: Colors.grey.shade400, size: 28),
+                              child: Icon(
+                                Icons.radio_button_unchecked,
+                                color: Colors.grey.shade400,
+                                size: 28,
+                              ),
                             ),
                           ),
                         ),
@@ -263,7 +290,7 @@ class _TrashNoteCard extends StatefulWidget {
   final String dateLabel;
   final VoidCallback onRestore;
   final VoidCallback onDeleteForever;
-  
+
   const _TrashNoteCard({
     required this.note,
     required this.dateLabel,
@@ -310,28 +337,29 @@ class _TrashNoteCardState extends State<_TrashNoteCard> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final note = widget.note;
-    
+
     return Card(
       elevation: 2,
       clipBehavior: Clip.antiAlias,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
-      ),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Expanded(
             child: Container(
-              color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.3),
+              color: theme.colorScheme.surfaceContainerHighest.withValues(
+                alpha: 0.3,
+              ),
               child: Padding(
                 padding: const EdgeInsets.all(4.0),
                 child: IgnorePointer(
                   child: LayoutBuilder(
                     builder: (context, constraints) {
-                      final canvasWidth = MediaQuery.of(context).size.width > 800 
-                          ? 800.0 
+                      final canvasWidth =
+                          MediaQuery.of(context).size.width > 800
+                          ? 800.0
                           : MediaQuery.of(context).size.width;
-                      
+
                       if (note.pdfPath != null && _pdfThumbnail != null) {
                         return FittedBox(
                           fit: BoxFit.cover,
@@ -347,7 +375,8 @@ class _TrashNoteCardState extends State<_TrashNoteCard> {
                                     fit: BoxFit.fill,
                                   ),
                                 ),
-                                if (note.strokes.isNotEmpty || note.texts.isNotEmpty)
+                                if (note.strokes.isNotEmpty ||
+                                    note.texts.isNotEmpty)
                                   Positioned.fill(
                                     child: CustomPaint(
                                       painter: StrokePainter(
@@ -373,15 +402,23 @@ class _TrashNoteCardState extends State<_TrashNoteCard> {
                               Icon(
                                 Icons.picture_as_pdf,
                                 size: 40,
-                                color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.5),
+                                color: theme.colorScheme.onSurfaceVariant
+                                    .withValues(alpha: 0.5),
                               ),
                               const SizedBox(height: 8),
-                              Text('PDF', style: TextStyle(fontSize: 12, color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.5))),
+                              Text(
+                                'PDF',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: theme.colorScheme.onSurfaceVariant
+                                      .withValues(alpha: 0.5),
+                                ),
+                              ),
                             ],
                           ),
                         );
                       }
-                      
+
                       return FittedBox(
                         fit: BoxFit.cover,
                         alignment: Alignment.topCenter,
@@ -393,21 +430,25 @@ class _TrashNoteCardState extends State<_TrashNoteCard> {
                               strokes: note.strokes,
                               texts: note.texts,
                               currentStroke: null,
-                              backgroundColor: theme.brightness == Brightness.dark 
-                                  ? Colors.black 
+                              backgroundColor:
+                                  theme.brightness == Brightness.dark
+                                  ? Colors.black
                                   : Colors.white,
                             ),
                           ),
                         ),
                       );
-                    }
+                    },
                   ),
                 ),
               ),
             ),
           ),
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12.0, vertical: 8.0),
+            padding: const EdgeInsets.symmetric(
+              horizontal: 12.0,
+              vertical: 8.0,
+            ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -438,7 +479,11 @@ class _TrashNoteCardState extends State<_TrashNoteCard> {
                       constraints: const BoxConstraints(),
                     ),
                     IconButton(
-                      icon: const Icon(Icons.delete_forever, size: 20, color: Colors.red),
+                      icon: const Icon(
+                        Icons.delete_forever,
+                        size: 20,
+                        color: Colors.red,
+                      ),
                       tooltip: 'Kalıcı Olarak Sil',
                       onPressed: widget.onDeleteForever,
                       padding: EdgeInsets.zero,

@@ -46,32 +46,30 @@ class _ImageTransformBoxState extends State<ImageTransformBox> {
             // Image Content
             GestureDetector(
               onTap: widget.onTap,
-              onPanStart: widget.isSelected
-                  ? (details) {
-                      setState(() => _isDragging = true);
-                    }
-                  : null,
-              onPanUpdate: widget.isSelected
-                  ? (details) {
-                      // To support rotated movement correctly, apply rotation matrix to delta
-                      final angle = widget.imageData.rotation;
-                      final dx =
-                          details.delta.dx * cos(-angle) -
-                          details.delta.dy * sin(-angle);
-                      final dy =
-                          details.delta.dx * sin(-angle) +
-                          details.delta.dy * cos(-angle);
-                      widget.imageData.x += dx;
-                      widget.imageData.y += dy;
-                      widget.onUpdate(widget.imageData);
-                    }
-                  : null,
-              onPanEnd: widget.isSelected
-                  ? (details) {
-                      setState(() => _isDragging = false);
-                      widget.onUpdate(widget.imageData);
-                    }
-                  : null,
+              onPanStart: (details) {
+                if (!widget.isSelected) {
+                  widget
+                      .onTap(); // Select it automatically when starting to drag
+                }
+                setState(() => _isDragging = true);
+              },
+              onPanUpdate: (details) {
+                // To support rotated movement correctly, apply rotation matrix to delta
+                final angle = widget.imageData.rotation;
+                final dx =
+                    details.delta.dx * cos(-angle) -
+                    details.delta.dy * sin(-angle);
+                final dy =
+                    details.delta.dx * sin(-angle) +
+                    details.delta.dy * cos(-angle);
+                widget.imageData.x += dx;
+                widget.imageData.y += dy;
+                widget.onUpdate(widget.imageData);
+              },
+              onPanEnd: (details) {
+                setState(() => _isDragging = false);
+                widget.onUpdate(widget.imageData);
+              },
               child: Container(
                 width: widget.imageData.width,
                 height: widget.imageData.height,
