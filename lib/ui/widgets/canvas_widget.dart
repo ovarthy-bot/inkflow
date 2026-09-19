@@ -357,10 +357,10 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                   _transformationController,
                               minScale: minScale,
                               maxScale: 20.0,
-                              // Must be ALL-infinite or ALL-finite — use all-infinite,
-                              // then clamp manually in onInteractionUpdate.
-                              boundaryMargin: const EdgeInsets.all(
-                                double.infinity,
+                              // Lock left, top, and right to prevent scrolling outside the page bounds.
+                              // Allow only bottom margin for the "pull-to-add-page" gesture.
+                              boundaryMargin: const EdgeInsets.only(
+                                bottom: 300.0, // allow scrolling past bottom
                               ),
                               onInteractionUpdate: (details) {
                                 if (_hasPdf) return;
@@ -371,29 +371,8 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                 double tx = m.entry(0, 3);
                                 double ty = m.entry(1, 3);
 
-                                // Horizontal clamping: keep the canvas centered.
-                                // When scaledWidth <= viewportWidth: lock to center.
-                                // When scaledWidth >  viewportWidth: allow panning but
-                                //   never beyond the edges (clamp around center).
-                                final double scaledWidth = paperWidth * scale;
-                                final double centerTx =
-                                    (viewportWidth - scaledWidth) / 2.0;
-                                if (scaledWidth > viewportWidth) {
-                                  // Half-excess panning allowed on both sides of center
-                                  final double halfExcess =
-                                      (scaledWidth - viewportWidth) / 2.0;
-                                  tx = tx.clamp(
-                                    centerTx - halfExcess,
-                                    centerTx + halfExcess,
-                                  );
-                                } else {
-                                  tx = centerTx; // lock canvas to screen center
-                                }
-
-                                // Y: prevent scrolling above page top
-                                if (ty > 0) ty = 0;
-
-                                // ── Y overscroll for pull-to-add-page ───────────────
+                                // The InteractiveViewer naturally clamps to boundaryMargin,
+                                // but we calculate unscaledOverscroll to trigger pull-to-add.
                                 final double scaledHeight =
                                     canvasHeight * scale;
                                 double normalMinTy =
@@ -419,11 +398,6 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                     setState(() => _pullStatus = "none");
                                   }
                                 }
-
-                                // Apply clamped values
-                                final Matrix4 clamped = m.clone()
-                                  ..setTranslationRaw(tx, ty, 0.0);
-                                _transformationController.value = clamped;
                               },
                               onInteractionEnd: (details) {
                                 if (_pullStatus == "release") {
@@ -501,7 +475,9 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                   _selectedImageId = img.id;
                                                   _isManipulatingImage = true;
                                                 });
-                                                widget.onImageSelected?.call(img);
+                                                widget.onImageSelected?.call(
+                                                  img,
+                                                );
                                               },
                                               onUpdate: (updatedImg) {
                                                 setState(() {
@@ -529,7 +505,8 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                   if (_selectedImageId ==
                                                       delImg.id) {
                                                     _selectedImageId = null;
-                                                    _isManipulatingImage = false;
+                                                    _isManipulatingImage =
+                                                        false;
                                                   }
                                                 });
                                                 ref
@@ -537,7 +514,9 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                       notesProvider.notifier,
                                                     )
                                                     .updateNote(activeNote);
-                                                widget.onImageSelected?.call(null);
+                                                widget.onImageSelected?.call(
+                                                  null,
+                                                );
                                               },
                                               onSelectPaste: () {
                                                 final pasted =
@@ -561,7 +540,10 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                 }
                                               },
                                               onImageAction: (action) {
-                                                widget.onImageAction?.call(action, img);
+                                                widget.onImageAction?.call(
+                                                  action,
+                                                  img,
+                                                );
                                               },
                                             );
                                           }),
@@ -628,23 +610,51 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                 onPointerDown: (event) {
                                                   // Only process image hit testing for touches, not stylus. Stylus always draws.
                                                   bool hitImage = false;
-                                                  if (event.kind == PointerDeviceKind.touch) {
+                                                  if (event.kind ==
+                                                      PointerDeviceKind.touch) {
                                                     // Simple bounds check for currently selected image first (including handles/padding)
-                                                    if (_selectedImageId != null) {
-                                                      final selImg = activeNote.images.where((i) => i.id == _selectedImageId).firstOrNull;
+                                                    if (_selectedImageId !=
+                                                        null) {
+                                                      final selImg = activeNote
+                                                          .images
+                                                          .where(
+                                                            (i) =>
+                                                                i.id ==
+                                                                _selectedImageId,
+                                                          )
+                                                          .firstOrNull;
                                                       if (selImg != null) {
                                                         // Bounding box + padding for handles (approx 30px)
-                                                        final rect = Rect.fromLTWH(selImg.x - 30, selImg.y - 60, selImg.width + 60, selImg.height + 120);
-                                                        if (rect.contains(event.localPosition)) {
+                                                        final rect =
+                                                            Rect.fromLTWH(
+                                                              selImg.x - 30,
+                                                              selImg.y - 60,
+                                                              selImg.width + 60,
+                                                              selImg.height +
+                                                                  120,
+                                                            );
+                                                        if (rect.contains(
+                                                          event.localPosition,
+                                                        )) {
                                                           hitImage = true;
                                                         }
                                                       }
                                                     }
                                                     // Check other images if not hit yet
                                                     if (!hitImage) {
-                                                      for (final img in activeNote.images) {
-                                                        final rect = Rect.fromLTWH(img.x, img.y, img.width, img.height);
-                                                        if (rect.contains(event.localPosition)) {
+                                                      for (final img
+                                                          in activeNote
+                                                              .images) {
+                                                        final rect =
+                                                            Rect.fromLTWH(
+                                                              img.x,
+                                                              img.y,
+                                                              img.width,
+                                                              img.height,
+                                                            );
+                                                        if (rect.contains(
+                                                          event.localPosition,
+                                                        )) {
                                                           hitImage = true;
                                                           break;
                                                         }
@@ -652,15 +662,20 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                     }
                                                   }
 
-                                                  if (!hitImage && _selectedImageId != null) {
+                                                  if (!hitImage &&
+                                                      _selectedImageId !=
+                                                          null) {
                                                     setState(() {
                                                       _selectedImageId = null;
-                                                      _isManipulatingImage = false;
+                                                      _isManipulatingImage =
+                                                          false;
                                                     });
-                                                    widget.onImageSelected?.call(null);
+                                                    widget.onImageSelected
+                                                        ?.call(null);
                                                   }
 
-                                                  if (hitImage) return; // Let ImageTransformBox handle it
+                                                  if (hitImage)
+                                                    return; // Let ImageTransformBox handle it
 
                                                   if (event.kind ==
                                                       PointerDeviceKind.touch) {
@@ -909,6 +924,11 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                       setState(() {
                         textData.x += details.delta.dx;
                         textData.y += details.delta.dy;
+
+                        // Clamp horizontal position
+                        // Assume a rough max text width of 200 for clamping if it's very long
+                        textData.x = textData.x.clamp(0.0, 750.0);
+
                         activeNote.updatedAt = DateTime.now();
                       });
                       ref.read(notesProvider.notifier).updateNote(activeNote);
@@ -1475,6 +1495,8 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     if (renderBox == null) return;
     final offset = renderBox.globalToLocal(event.position);
     final pressure = _normalizePressure(event);
+    final clampedX = offset.dx.clamp(0.0, 800.0);
+    final clampedY = offset.dy;
 
     // Determine color and size based on active mode
     final int strokeColor;
@@ -1505,7 +1527,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
       }
 
       _currentStroke = model.Stroke(
-        points: [model.Point(offset.dx, offset.dy)],
+        points: [model.Point(clampedX, clampedY)],
         pressure: [pressure],
         color: finalStrokeColor,
         strokeWidth: strokeSize,
@@ -1524,11 +1546,13 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     if (renderBox == null) return;
     final offset = renderBox.globalToLocal(event.position);
     final pressure = _normalizePressure(event);
+    final clampedX = offset.dx.clamp(0.0, 800.0);
+    final clampedY = offset.dy;
 
     setState(() {
       _debugPenState =
           "Move: buttons=${event.buttons}, kind=${event.kind.name}";
-      _currentStroke!.points.add(model.Point(offset.dx, offset.dy));
+      _currentStroke!.points.add(model.Point(clampedX, clampedY));
       _currentStroke!.pressure.add(pressure);
     });
   }

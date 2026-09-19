@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../data/models/inknote_model.dart';
@@ -157,6 +158,30 @@ class NotesNotifier extends Notifier<List<InknoteModel>> {
   /// Notu çöp kutusundan kalıcı olarak siler (yerelden ve Google Drive'dan).
   Future<void> permanentlyDeleteNote(String id) async {
     final repository = ref.read(noteRepositoryProvider);
+    final noteToDelete = state.firstWhere(
+      (n) => n.id == id,
+      orElse: () => InknoteModel(
+        id: id,
+        title: '',
+        createdAt: DateTime.now(),
+        updatedAt: DateTime.now(),
+      ),
+    );
+
+    // Delete physical files
+    if (noteToDelete.pdfPath != null) {
+      final file = File(noteToDelete.pdfPath!);
+      if (file.existsSync()) file.deleteSync();
+    }
+    for (final img in noteToDelete.images) {
+      final file = File(img.path);
+      if (file.existsSync()) file.deleteSync();
+    }
+    if (noteToDelete.imagePath != null) {
+      final file = File(noteToDelete.imagePath!);
+      if (file.existsSync()) file.deleteSync();
+    }
+
     await repository.deleteNote(id);
     state = state.where((n) => n.id != id).toList();
 
@@ -168,14 +193,29 @@ class NotesNotifier extends Notifier<List<InknoteModel>> {
   /// Çöp kutusundaki tüm notları kalıcı olarak siler (yerelden ve Google Drive'dan).
   Future<void> emptyTrash() async {
     final repository = ref.read(noteRepositoryProvider);
-    final allNotes = await repository.getAllNotes();
     final driveSync = ref.read(driveSyncServiceProvider);
-    for (final n in allNotes) {
-      if (n.isDeleted) {
-        await repository.deleteNote(n.id);
-        await driveSync.deleteNote(n.id);
+
+    final notesToDelete = state.where((n) => n.isDeleted).toList();
+    for (final n in notesToDelete) {
+      // Delete physical files
+      if (n.pdfPath != null) {
+        final file = File(n.pdfPath!);
+        if (file.existsSync()) file.deleteSync();
       }
+      for (final img in n.images) {
+        final file = File(img.path);
+        if (file.existsSync()) file.deleteSync();
+      }
+      if (n.imagePath != null) {
+        final file = File(n.imagePath!);
+        if (file.existsSync()) file.deleteSync();
+      }
+
+      await repository.deleteNote(n.id);
+      await driveSync.deleteNote(n.id);
     }
+
+    state = state.where((n) => !n.isDeleted).toList();
   }
 }
 

@@ -66,6 +66,13 @@ class _ImageTransformBoxState extends State<ImageTransformBox> {
                     details.delta.dy * cos(-angle);
                 widget.imageData.x += dx;
                 widget.imageData.y += dy;
+
+                // Clamp horizontal position to prevent moving out of bounds
+                widget.imageData.x = widget.imageData.x.clamp(
+                  0.0,
+                  (800.0 - widget.imageData.width).clamp(0.0, double.infinity),
+                );
+
                 widget.onUpdate(widget.imageData);
               },
               onPanEnd: (details) {
@@ -89,6 +96,13 @@ class _ImageTransformBoxState extends State<ImageTransformBox> {
 
             // Handles & Controls (only if selected)
             if (widget.isSelected) ...[
+              // Floating Menu (Positioned above)
+              Positioned(
+                top: -60,
+                left: (widget.imageData.width - 240) / 2, // approximate center
+                child: _buildFloatingMenu(context),
+              ),
+
               // 8 Handles
               _buildResizeHandle(Alignment.topLeft),
               _buildResizeHandle(Alignment.topCenter),
