@@ -1,10 +1,13 @@
 import 'dart:async';
 import 'dart:io';
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path/path.dart' as p;
 import '../data/models/inknote_model.dart';
 import '../data/repositories/note_repository.dart';
 import '../services/drive_sync_service.dart';
+import '../services/inknote_manager.dart';
 import '../utils/ocr_service.dart';
 
 final ocrServiceProvider = Provider<OcrService>((ref) {
@@ -37,10 +40,20 @@ class ActiveNoteNotifier extends Notifier<InknoteModel?> {
 }
 
 class NotesNotifier extends Notifier<List<InknoteModel>> {
-  Timer? _debounceTimer;
+  static const Duration _saveDelay = Duration(milliseconds: 1500);
+
+  // Her not için ayrı debounce: iki not art arda değiştiğinde biri kaybolmaz.
+  final Map<String, Timer> _saveTimers = {};
+  final Map<String, InknoteModel> _pendingSaves = {};
 
   @override
   List<InknoteModel> build() {
+    ref.onDispose(() {
+      for (final timer in _saveTimers.values) {
+        timer.cancel();
+      }
+      _saveTimers.clear();
+    });
     _loadNotes();
     return [];
   }
@@ -52,10 +65,48 @@ class NotesNotifier extends Notifier<List<InknoteModel>> {
     state = allNotes.where((n) => !n.isDeleted).toList();
   }
 
-  Future<void> addNote(InknoteModel note) async {
+  /// Notu diske yazar, Drive için "değişti" olarak işaretler ve hızlı bir
+  /// senkronizasyon ister.
+  Future<void> _persist(InknoteModel note) async {
     final repository = ref.read(noteRepositoryProvider);
+    await repository.saveNote(note);
+    await ref.read(driveSyncServiceProvider).markDirty(note.id);
+    ref.read(syncStateProvider.notifier).requestSync();
+  }
+
+  void _persistInBackground(InknoteModel note) {
+    _persist(note).catchError((Object e) {
+      debugPrint('Not kaydedilemedi (${note.id}): $e');
+    });
+  }
+
+  void _scheduleSave(InknoteModel note) {
+    _pendingSaves[note.id] = note;
+    _saveTimers[note.id]?.cancel();
+    _saveTimers[note.id] = Timer(_saveDelay, () => _flushNote(note.id));
+  }
+
+  Future<void> _flushNote(String id) async {
+    _saveTimers.remove(id)?.cancel();
+    final note = _pendingSaves.remove(id);
+    if (note == null) return;
+    try {
+      await _persist(note);
+    } catch (e) {
+      debugPrint('Not kaydedilemedi ($id): $e');
+    }
+  }
+
+  /// Bekleyen (debounce süresi dolmamış) kayıtları hemen yazar. Uygulama arka
+  /// plana giderken çağrılır.
+  Future<void> flushPending() async {
+    final ids = _pendingSaves.keys.toList();
+    await Future.wait(ids.map(_flushNote));
+  }
+
+  Future<void> addNote(InknoteModel note) async {
     // Asynchronously save note without awaiting it to avoid blocking UI during quick additions
-    repository.saveNote(note);
+    _persistInBackground(note);
     state = [...state, note];
   }
 
@@ -63,15 +114,8 @@ class NotesNotifier extends Notifier<List<InknoteModel>> {
     // 1-2 saniyelik debounce (throttle) mekanizması
     // Her stroke eklendiğinde diske yazmak ve isolate oluşturmak yerine,
     // kullanıcı çizmeyi bıraktıktan 1.5 saniye sonra dosyaya yazar.
-
-    _debounceTimer?.cancel();
-    _debounceTimer = Timer(const Duration(milliseconds: 1500), () {
-      final repository = ref.read(noteRepositoryProvider);
-      repository.saveNote(note).then((_) {
-        // Otomatik senkronizasyon (fire and forget)
-        ref.read(syncStateProvider.notifier).sync(silent: true);
-      });
-    });
+    _scheduleSave(note);
+    ref.read(syncStateProvider.notifier).noteActivity();
 
     final exists = state.any((n) => n.id == note.id);
     state = exists
@@ -89,15 +133,11 @@ class NotesNotifier extends Notifier<List<InknoteModel>> {
   Future<void> _runOcrOnNote(InknoteModel note) async {
     try {
       final ocrService = ref.read(ocrServiceProvider);
-      // Pass empty list or adapt OCR service since stroke structure changed.
-      // Wait, ocrService.recognizeStrokes might break because we changed Stroke!
-      // But we will update ocrService in the next phase.
-      // For now, let's just pass note.strokes and see if we can adapt it later.
       final extractedText = await ocrService.recognizeStrokes(note.strokes);
       if (extractedText.isNotEmpty && extractedText != note.content) {
         note.content = extractedText;
-        final repository = ref.read(noteRepositoryProvider);
-        repository.saveNote(note);
+        // Aynı debounce'a katılır: çizimle birlikte tek yükleme yapılır.
+        _scheduleSave(note);
 
         // State'i güncelle ki arama sonuçlarına yansısın
         state = [
@@ -106,13 +146,12 @@ class NotesNotifier extends Notifier<List<InknoteModel>> {
         ];
       }
     } catch (e) {
-      print('Failed to run OCR: $e');
+      debugPrint('Failed to run OCR: $e');
     }
   }
 
   /// Notu kalıcı olarak silmek yerine çöp kutusuna taşır (soft delete).
   Future<void> deleteNote(String id) async {
-    final repository = ref.read(noteRepositoryProvider);
     InknoteModel? target;
     for (final n in state) {
       if (n.id == id) {
@@ -124,98 +163,166 @@ class NotesNotifier extends Notifier<List<InknoteModel>> {
 
     target.isDeleted = true;
     target.deletedAt = DateTime.now();
-    await repository.saveNote(target);
+    // Bekleyen debounce kaydı varsa aynı nesne olduğundan zaten güncel.
+    _pendingSaves.remove(id);
+    _saveTimers.remove(id)?.cancel();
 
     // Çöp kutusuna taşınan not artık ana listede görünmemeli.
     state = state.where((n) => n.id != id).toList();
-
-    // Google Drive'a değişikliği yansıt (silent sync)
-    ref.read(syncStateProvider.notifier).sync(silent: true);
+    // Çöp durumu (isDeleted) not dosyasının içinde olduğundan normal bir not
+    // güncellemesi olarak Drive'a gider.
+    await _persist(target);
   }
 
   /// Çöp kutusundaki bir notu geri yükler.
   Future<void> restoreNote(String id) async {
     final repository = ref.read(noteRepositoryProvider);
-    final allNotes = await repository.getAllNotes();
-    InknoteModel? target;
-    for (final n in allNotes) {
-      if (n.id == id) {
-        target = n;
-        break;
-      }
-    }
+    final target = await repository.getNote(id);
     if (target == null) return;
 
     target.isDeleted = false;
     target.deletedAt = null;
-    await repository.saveNote(target);
-    state = [...state, target];
-
-    // Google Drive'a değişikliği yansıt (silent sync)
-    ref.read(syncStateProvider.notifier).sync(silent: true);
+    state = [...state.where((n) => n.id != id), target];
+    await _persist(target);
   }
 
   /// Notu çöp kutusundan kalıcı olarak siler (yerelden ve Google Drive'dan).
-  Future<void> permanentlyDeleteNote(String id) async {
-    final repository = ref.read(noteRepositoryProvider);
-    final noteToDelete = state.firstWhere(
-      (n) => n.id == id,
-      orElse: () => InknoteModel(
-        id: id,
-        title: '',
-        createdAt: DateTime.now(),
-        updatedAt: DateTime.now(),
-      ),
-    );
-
-    // Delete physical files
-    if (noteToDelete.pdfPath != null) {
-      final file = File(noteToDelete.pdfPath!);
-      if (file.existsSync()) file.deleteSync();
-    }
-    for (final img in noteToDelete.images) {
-      final file = File(img.path);
-      if (file.existsSync()) file.deleteSync();
-    }
-    if (noteToDelete.imagePath != null) {
-      final file = File(noteToDelete.imagePath!);
-      if (file.existsSync()) file.deleteSync();
-    }
-
-    await repository.deleteNote(id);
-    state = state.where((n) => n.id != id).toList();
-
-    // Google Drive'dan da kalıcı olarak sil
-    final driveSync = ref.read(driveSyncServiceProvider);
-    await driveSync.deleteNote(id);
+  Future<void> permanentlyDeleteNote(String id) {
+    return permanentlyDeleteMany([id]);
   }
 
   /// Çöp kutusundaki tüm notları kalıcı olarak siler (yerelden ve Google Drive'dan).
-  Future<void> emptyTrash() async {
+  Future<void> emptyTrash({void Function(int done, int total)? onProgress}) async {
+    final trashedValue = ref.exists(trashedNotesProvider)
+        ? ref.read(trashedNotesProvider).value
+        : null;
+    final List<InknoteModel> trashed;
+    if (trashedValue != null) {
+      trashed = trashedValue;
+    } else {
+      final all = await ref.read(noteRepositoryProvider).getAllNotes();
+      trashed = all.where((n) => n.isDeleted).toList();
+    }
+    await permanentlyDeleteMany(
+      trashed.map((n) => n.id).toList(),
+      onProgress: onProgress,
+    );
+  }
+
+  /// Birden fazla notu kalıcı siler.
+  ///
+  /// Yerel silme (dosyalar + liste) hemen ve paralel yapılır, sonra Drive
+  /// silmeleri sınırlı paralellikle yürür. [onProgress] yalnızca Drive
+  /// aşamasını raporlar (done / total).
+  Future<void> permanentlyDeleteMany(
+    List<String> ids, {
+    void Function(int done, int total)? onProgress,
+  }) async {
+    if (ids.isEmpty) return;
     final repository = ref.read(noteRepositoryProvider);
     final driveSync = ref.read(driveSyncServiceProvider);
+    final idSet = ids.toSet();
 
-    final notesToDelete = state.where((n) => n.isDeleted).toList();
-    for (final n in notesToDelete) {
-      // Delete physical files
-      if (n.pdfPath != null) {
-        final file = File(n.pdfPath!);
-        if (file.existsSync()) file.deleteSync();
-      }
-      for (final img in n.images) {
-        final file = File(img.path);
-        if (file.existsSync()) file.deleteSync();
-      }
-      if (n.imagePath != null) {
-        final file = File(n.imagePath!);
-        if (file.existsSync()) file.deleteSync();
-      }
-
-      await repository.deleteNote(n.id);
-      await driveSync.deleteNote(n.id);
+    // 1. Notları bellekten topla. Bellekte olmayanlar (ör. çöp kutusu listesi
+    //    yüklü değilken) yalnızca kendi dosyalarından okunur; tüm notlar
+    //    gereksiz yere çözülmez.
+    final trashedValue = ref.exists(trashedNotesProvider)
+        ? ref.read(trashedNotesProvider).value
+        : null;
+    var universe = <InknoteModel>[
+      ...state,
+      if (trashedValue != null) ...trashedValue,
+    ];
+    final byId = <String, InknoteModel>{};
+    for (final n in universe) {
+      byId.putIfAbsent(n.id, () => n);
     }
 
-    state = state.where((n) => !n.isDeleted).toList();
+    var needFullScan = false;
+    for (final id in ids) {
+      if (byId.containsKey(id)) continue;
+      final n = await repository.getNote(id);
+      if (n == null) continue;
+      byId[id] = n;
+      if (InknoteManager.assetNamesOfNote(n).isNotEmpty) needFullScan = true;
+    }
+    // Resim/PDF'i olan bir not diskten okunduysa, dosyaların başka notlarca
+    // kullanılıp kullanılmadığını doğru anlamak için tüm notlara bakılır.
+    if (needFullScan && trashedValue == null) {
+      universe = await repository.getAllNotes();
+    }
+
+    // 2. Silinmeyen notların kullandığı dosyalar korunur (aynı resim başka
+    //    notta da kullanılıyor olabilir).
+    final keepAssets = <String>{};
+    for (final n in universe) {
+      if (!idSet.contains(n.id)) {
+        keepAssets.addAll(InknoteManager.assetNamesOfNote(n));
+      }
+    }
+
+    final deletions = <NoteDeletion>[];
+    final assetsToDeleteLocally = <String>{};
+    for (final id in ids) {
+      final note = byId[id];
+      final assets = note == null
+          ? <String>{}
+          : (InknoteManager.assetNamesOfNote(note)..removeAll(keepAssets));
+      assetsToDeleteLocally.addAll(assets);
+      deletions.add(NoteDeletion(id, assets.toList()));
+
+      // Bekleyen debounce kaydı silinen notu diriltmesin.
+      _pendingSaves.remove(id);
+      _saveTimers.remove(id)?.cancel();
+    }
+
+    // 3. Yerel silme: dosyalar paralel, UI hemen güncellenir.
+    final assetsDir = await InknoteManager.assetsDirPath();
+    await Future.wait([
+      for (final id in ids) repository.deleteNote(id),
+      for (final name in assetsToDeleteLocally)
+        _deleteFileQuietly(p.join(assetsDir, name)),
+    ]);
+    state = state.where((n) => !idSet.contains(n.id)).toList();
+    ref.invalidate(trashedNotesProvider);
+
+    // 4. Google Drive'dan sil (ilerleme bildirilir).
+    await driveSync.deleteNotes(deletions, onProgress: onProgress);
+  }
+
+  Future<void> _deleteFileQuietly(String path) async {
+    try {
+      final file = File(path);
+      if (await file.exists()) await file.delete();
+    } catch (_) {}
+  }
+
+  /// Senkronizasyonun uzaktan getirdiği / sildiği notları listeye yansıtır.
+  /// Tüm notları yeniden okumak yerine yalnızca değişenler okunur.
+  Future<void> applyRemoteChanges(
+    Set<String> changedIds,
+    Set<String> removedIds,
+  ) async {
+    // İlk / tam eşitlemede çok sayıda not gelebilir: tek seferde yeniden oku.
+    if (changedIds.length > 20) {
+      await _loadNotes();
+      return;
+    }
+
+    final repository = ref.read(noteRepositoryProvider);
+    final loaded = <String, InknoteModel?>{};
+    for (final id in changedIds) {
+      loaded[id] = await repository.getNote(id);
+    }
+
+    final next = state
+        .where((n) => !removedIds.contains(n.id) && !loaded.containsKey(n.id))
+        .toList();
+    loaded.forEach((id, note) {
+      // Çöp kutusuna taşınmış notlar ana listede gösterilmez.
+      if (note != null && !note.isDeleted) next.add(note);
+    });
+    state = next;
   }
 }
 
@@ -251,120 +358,230 @@ final syncStateProvider = NotifierProvider<SyncStateNotifier, SyncStateData>(
   },
 );
 
+/// Senkronizasyonu yönetir.
+///
+///  * Yerel değişiklik: kayıttan hemen sonra tek not Drive'a gönderilir.
+///  * Uzak değişiklik: Drive Changes API her ~4 sn'de bir (kullanıcı aktifken)
+///    sorgulanır. Bir sorgu tek istektir; kota sınırının çok altında kalır.
+///    Boşta kalındıkça aralık 15 → 30 sn'ye uzar, hata / kota durumunda
+///    üstel olarak (en fazla 60 sn) geri çekilir.
 class SyncStateNotifier extends Notifier<SyncStateData>
     with WidgetsBindingObserver {
-  Timer? _pollingTimer;
+  static const Duration _activeInterval = Duration(seconds: 4);
+  static const Duration _idleInterval = Duration(seconds: 15);
+  static const Duration _deepIdleInterval = Duration(seconds: 30);
+  static const Duration _unfocusedInterval = Duration(seconds: 20);
+  static const Duration _maxBackoff = Duration(seconds: 60);
+
+  Timer? _pollTimer;
+  Timer? _requestTimer;
+  Duration? _currentDelay;
   bool _isSyncing = false;
+  bool _rerun = false;
+  bool _rerunFull = false;
+  bool _rerunSilent = true;
+  DateTime _lastActivity = DateTime.now();
+  DateTime _nextSilentSignIn = DateTime.fromMillisecondsSinceEpoch(0);
+  AppLifecycleState _lifecycle = AppLifecycleState.resumed;
+  int _consecutiveErrors = 0;
 
   @override
   SyncStateData build() {
     WidgetsBinding.instance.addObserver(this);
     ref.onDispose(() {
       WidgetsBinding.instance.removeObserver(this);
-      _pollingTimer?.cancel();
+      _pollTimer?.cancel();
+      _requestTimer?.cancel();
     });
 
-    _startPolling();
+    _schedulePoll();
     return SyncStateData(SyncState.idle);
   }
 
-  void _startPolling() {
-    _pollingTimer?.cancel();
-    _pollingTimer = Timer.periodic(const Duration(seconds: 30), (_) {
-      sync(silent: true);
+  // ---- Zamanlama ----------------------------------------------------
+
+  Duration? _computeInterval() {
+    Duration base;
+    if (_lifecycle == AppLifecycleState.resumed) {
+      final idle = DateTime.now().difference(_lastActivity);
+      if (idle < const Duration(minutes: 2)) {
+        base = _activeInterval;
+      } else if (idle < const Duration(minutes: 10)) {
+        base = _idleInterval;
+      } else {
+        base = _deepIdleInterval;
+      }
+    } else if (Platform.isWindows &&
+        _lifecycle != AppLifecycleState.detached) {
+      // Windows'ta pencere odağı kaybedince de (başka pencerede çalışırken)
+      // arka planda daha seyrek eşitlemeye devam edilir.
+      base = _unfocusedInterval;
+    } else {
+      return null; // Mobilde arka planda durdur.
+    }
+
+    if (_consecutiveErrors > 0) {
+      final exp = _consecutiveErrors > 4 ? 4 : _consecutiveErrors;
+      final backed = Duration(seconds: base.inSeconds * (1 << exp));
+      return backed > _maxBackoff ? _maxBackoff : backed;
+    }
+    return base;
+  }
+
+  void _schedulePoll() {
+    _pollTimer?.cancel();
+    final delay = _computeInterval();
+    _currentDelay = delay;
+    if (delay == null) {
+      _pollTimer = null;
+      return;
+    }
+    _pollTimer = Timer(delay, () async {
+      if (!_isSyncing) {
+        await sync(silent: true);
+      }
+      _schedulePoll();
     });
   }
 
-  void _stopPolling() {
-    _pollingTimer?.cancel();
-    _pollingTimer = null;
+  /// Kullanıcı bir notu düzenlediğinde çağrılır: seyrek polling'e düşmüşse
+  /// tekrar sık aralığa döner.
+  void noteActivity() {
+    _lastActivity = DateTime.now();
+    final delay = _currentDelay;
+    if (delay != null && delay > _activeInterval) {
+      _schedulePoll();
+    }
+  }
+
+  /// Bir not kaydedildikten sonra çağrılır: kısa bir birleştirme süresinden
+  /// sonra hemen senkronizasyon yapılır.
+  void requestSync() {
+    noteActivity();
+    _requestTimer?.cancel();
+    _requestTimer = Timer(const Duration(milliseconds: 250), () {
+      sync(silent: true);
+    });
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState appState) {
     super.didChangeAppLifecycleState(appState);
+    _lifecycle = appState;
     if (appState == AppLifecycleState.resumed) {
-      _startPolling();
+      _lastActivity = DateTime.now();
+      _consecutiveErrors = 0;
+      _schedulePoll();
       sync(silent: true);
     } else if (appState == AppLifecycleState.paused ||
         appState == AppLifecycleState.inactive ||
         appState == AppLifecycleState.hidden) {
-      _stopPolling();
+      // Bekleyen kayıtları hemen yaz ve son bir gönderim yap; sonra (mobilde)
+      // polling durur.
+      final notes = ref.read(notesProvider.notifier);
+      notes.flushPending().then((_) => sync(silent: true));
+      _schedulePoll();
     }
   }
 
-  Future<void> sync({bool silent = false}) async {
-    if (_isSyncing) return;
+  // ---- Senkronizasyon -----------------------------------------------
+
+  void _setState(SyncState s, [String? message]) {
+    if (state.state == s && state.message == message) return;
+    state = SyncStateData(s, message);
+  }
+
+  /// [silent] false ise (kullanıcı butona bastı) durum ve hata mesajları
+  /// gösterilir. [full] true ise tüm klasör listelenip yerelle karşılaştırılır.
+  Future<void> sync({bool silent = false, bool full = false}) async {
+    if (_isSyncing) {
+      // Çalışan tur bittikten sonra bir tur daha yapılır (istek kaybolmaz).
+      _rerun = true;
+      if (full) _rerunFull = true;
+      _rerunSilent = _rerunSilent && silent;
+      return;
+    }
     _isSyncing = true;
-
     try {
-      final driveSync = ref.read(driveSyncServiceProvider);
-
-      if (!driveSync.isSignedIn) {
-        try {
-          state = SyncStateData(
-            SyncState.syncing,
-            silent ? null : 'Giriş yapılıyor...',
-          );
-          await driveSync.signIn(silent: silent);
-          if (!driveSync.isSignedIn) {
-            state = SyncStateData(SyncState.idle);
-            return; // Silent login aborted
-          }
-        } catch (e) {
-          if (!silent) {
-            state = SyncStateData(SyncState.error, 'Giriş başarısız: $e');
-            Future.delayed(const Duration(seconds: 5), () {
-              if (state.state == SyncState.error) {
-                state = SyncStateData(SyncState.idle);
-              }
-            });
-          } else {
-            state = SyncStateData(SyncState.idle);
-          }
-          return;
-        }
-      }
-
-      try {
-        state = SyncStateData(
-          SyncState.syncing,
-          silent ? null : 'Senkronize ediliyor...',
-        );
-
-        final repository = ref.read(noteRepositoryProvider);
-        final allNotes = await repository.getAllNotes();
-
-        await driveSync.syncNotes(allNotes);
-
-        // Yeniden yükleme yap (UI güncellensin)
-        ref.read(notesProvider.notifier)._loadNotes();
-        ref.invalidate(trashedNotesProvider);
-
-        if (!silent) {
-          state = SyncStateData(SyncState.success, 'Senkronizasyon başarılı');
-          Future.delayed(const Duration(seconds: 3), () {
-            if (state.state == SyncState.success) {
-              state = SyncStateData(SyncState.idle);
-            }
-          });
-        } else {
-          state = SyncStateData(SyncState.idle);
-        }
-      } catch (e) {
-        if (!silent) {
-          state = SyncStateData(SyncState.error, 'Hata: $e');
-          Future.delayed(const Duration(seconds: 5), () {
-            if (state.state == SyncState.error) {
-              state = SyncStateData(SyncState.idle);
-            }
-          });
-        } else {
-          state = SyncStateData(SyncState.idle);
-        }
+      var runFull = full;
+      var runSilent = silent;
+      while (true) {
+        _rerun = false;
+        await _syncOnce(silent: runSilent, full: runFull);
+        if (!_rerun) break;
+        runFull = _rerunFull;
+        runSilent = _rerunSilent;
+        _rerunFull = false;
+        _rerunSilent = true;
       }
     } finally {
       _isSyncing = false;
+    }
+  }
+
+  void _showError(bool silent, String message) {
+    if (silent) {
+      _setState(SyncState.idle);
+      return;
+    }
+    _setState(SyncState.error, message);
+    Future.delayed(const Duration(seconds: 5), () {
+      if (state.state == SyncState.error) {
+        _setState(SyncState.idle);
+      }
+    });
+  }
+
+  Future<void> _syncOnce({required bool silent, required bool full}) async {
+    final driveSync = ref.read(driveSyncServiceProvider);
+
+    if (!driveSync.isSignedIn) {
+      final now = DateTime.now();
+      // Sessiz giriş denemeleri en fazla dakikada bir.
+      if (silent && now.isBefore(_nextSilentSignIn)) return;
+      try {
+        if (!silent) _setState(SyncState.syncing, 'Giriş yapılıyor...');
+        await driveSync.signIn(silent: silent);
+      } catch (e) {
+        _nextSilentSignIn = now.add(const Duration(seconds: 60));
+        _showError(silent, 'Giriş başarısız: $e');
+        return;
+      }
+      if (!driveSync.isSignedIn) {
+        _nextSilentSignIn = now.add(const Duration(seconds: 60));
+        _setState(SyncState.idle); // Silent login aborted
+        return;
+      }
+    }
+
+    try {
+      if (!silent) _setState(SyncState.syncing, 'Senkronize ediliyor...');
+
+      final result = await driveSync.sync(full: full);
+      _consecutiveErrors = 0;
+
+      if (result.hasRemoteChanges) {
+        _lastActivity = DateTime.now();
+        await ref
+            .read(notesProvider.notifier)
+            .applyRemoteChanges(result.changed, result.removed);
+        ref.invalidate(trashedNotesProvider);
+      }
+
+      if (!silent) {
+        _setState(SyncState.success, 'Senkronizasyon başarılı');
+        Future.delayed(const Duration(seconds: 3), () {
+          if (state.state == SyncState.success) {
+            _setState(SyncState.idle);
+          }
+        });
+      } else {
+        _setState(SyncState.idle);
+      }
+    } catch (e) {
+      _consecutiveErrors++;
+      debugPrint('Senkronizasyon hatası: $e');
+      _showError(silent, 'Hata: $e');
     }
   }
 }

@@ -10,7 +10,7 @@ class AppSettings {
 
   AppSettings({
     this.themeMode = ThemeMode.system,
-    this.backgroundColor = const Color(0xFFFFF9C4), // Saman Sarısı as default
+    this.backgroundColor = Colors.black, // AMOLED Siyah varsayılan
     this.isTouchDrawingEnabled = false,
     this.autoLaunchOnSPenRemove = true,
   });
@@ -41,7 +41,7 @@ class SettingsNotifier extends Notifier<AppSettings> {
     final prefs = await SharedPreferences.getInstance();
     
     final themeIndex = prefs.getInt('themeMode') ?? ThemeMode.system.index;
-    final colorValue = prefs.getInt('backgroundColor') ?? const Color(0xFFFFF9C4).toARGB32();
+    final colorValue = prefs.getInt('backgroundColor') ?? Colors.black.toARGB32();
     final touchDrawing = prefs.getBool('isTouchDrawingEnabled') ?? false;
     final autoLaunch = prefs.getBool('autoLaunchOnSPenRemove') ?? true;
 

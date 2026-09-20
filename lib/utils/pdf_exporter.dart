@@ -22,16 +22,17 @@ class InknoteModelPdfExporter {
           builder: (context, setState) {
             return AlertDialog(
               title: const Text('PDF Olarak Dışa Aktar'),
-              content: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Text('Sayfa numaraları PDF\'te görünsün mü?'),
-                  const Spacer(),
-                  Switch(
-                    value: showPageNumbers,
-                    onChanged: (val) => setState(() => showPageNumbers = val),
-                  ),
-                ],
+              // Row + Spacer, metnin sığmadığı dar ekranlarda içeriğin sağa
+              // taşmasına yol açıyordu. SwitchListTile metni sarar ve anahtarı
+              // her zaman pencerenin içinde tutar.
+              content: SizedBox(
+                width: 320,
+                child: SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Sayfa numaraları PDF\'te görünsün mü?'),
+                  value: showPageNumbers,
+                  onChanged: (val) => setState(() => showPageNumbers = val),
+                ),
               ),
               actions: [
                 TextButton(
@@ -200,23 +201,23 @@ class InknoteModelPdfExporter {
                             );
                           }),
 
-                          // Watermarks
-                          if (showPageNumbers &&
-                              !note.pdfPath.toString().isNotEmpty)
+                          // Sayfa numarası. (Eskiden koşul her zaman false
+                          // olduğu için hiç çizilmiyordu.) pdf paketi metin
+                          // renginin alfa değerini uygulamadığından saydamlık
+                          // pw.Opacity ile verilir.
+                          if (showPageNumbers)
                             pw.Positioned(
                               bottom: 20,
                               right: 30,
-                              child: pw.Text(
-                                'Sayfa ${i + 1}',
-                                style: pw.TextStyle(
-                                  fontSize: 48 * scale,
-                                  fontWeight: pw.FontWeight.bold,
-                                  color: const PdfColor(
-                                    0.5,
-                                    0.5,
-                                    0.5,
-                                    0.2,
-                                  ), // 20% transparent gray
+                              child: pw.Opacity(
+                                opacity: 0.35,
+                                child: pw.Text(
+                                  'Sayfa ${i + 1}',
+                                  style: pw.TextStyle(
+                                    fontSize: 48 * scale,
+                                    fontWeight: pw.FontWeight.bold,
+                                    color: PdfColors.grey700,
+                                  ),
                                 ),
                               ),
                             ),

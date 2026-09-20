@@ -50,40 +50,37 @@ class SPenReceiver : BroadcastReceiver() {
             // takılması kendi başına uygulamayı kapatmamalı/kilitlememeli.
             val prefs = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
             val memoScreenActive = prefs.getBoolean("flutter.isMemoScreenActive", false)
+            val activity = MainActivity.instance
 
-            if (!memoScreenActive || !MainActivity.isAppForeground) {
-                Log.d(TAG, "SPEN_INSERT_EVENT ignored — memo screen not active (memoScreenActive=$memoScreenActive, appForeground=${MainActivity.isAppForeground})")
+            if (!memoScreenActive || activity == null) {
+                Log.d(TAG, "SPEN_INSERT_EVENT ignored — memo screen not active (memoScreenActive=$memoScreenActive, activity=${activity != null})")
                 return
             }
 
-            Log.d(TAG, "SPEN_INSERT_EVENT (pen docked while memo screen active) — locking and turning screen off")
+            Log.d(TAG, "SPEN_INSERT_EVENT (pen docked while memo screen active) — save then screen off")
 
-            // DevicePolicyManager.lockNow() is the supported Android API that
-            // locks the device and puts the display to sleep. Not: bu çağrı,
-            // Android'in cihaz-yönetici (device admin) ile yapılan programatik
-            // kilitlemelerde güvenlik gereği bir sonraki açılışta birincil
-            // kimlik doğrulamayı (PIN/desen/şifre) zorunlu kılması nedeniyle
-            // yüz tanıma/parmak izi gibi biyometrik yöntemleri bir kerelik
-            // devre dışı bırakabilir. Bu, işletim sisteminin lockNow() için
-            // tasarladığı davranıştır ve uygulama tarafında atlatılamaz; bu
-            // yüzden bu çağrı artık yalnızca kullanıcının bilerek memo
-            // ekranını kullandığı anda tetikleniyor.
-            if (MainActivity.lockDevice(context)) {
-                Log.d(TAG, "Device locked successfully; display should turn off")
+            // Ekran zaten kapalıysa (ör. kullanıcı güç tuşuna bastı) animasyon
+            // göstermenin anlamı yok ve Flutter kare üretmeyebilir; sadece
+            // memo activity'sini kapat. Ekran zaten kapalı olduğundan ayrıca
+            // kilitleme yapmaya gerek yok.
+            val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (!powerManager.isInteractive) {
+                Log.d(TAG, "SPEN_INSERT_EVENT while screen already off — just closing memo")
+                activity.runOnUiThread {
+                    activity.clearWakeAndLockscreenFlags()
+                    activity.finishAndRemoveTask()
+                }
                 return
             }
 
-            // Fallback until the one-time device-admin permission is enabled.
-            val closeIntent = Intent(context, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP
-                putExtra("isSPenDocked", true)
-            }
-            try {
-                context.startActivity(closeIntent)
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to send close intent: ${e.message}")
+            // Ekran KAPATMA burada yapılmaz: activity hâlâ FLAG_KEEP_SCREEN_ON /
+            // setTurnScreenOn ile duruyorken kilitlemek Samsung'da paneli açık
+            // bırakır. Sıra: Flutter "Not Kaydedildi" animasyonunu gösterir →
+            // lockDeviceAndExit flag'leri temizler, activity'yi kapatır →
+            // gecikmeli GLOBAL_ACTION_LOCK_SCREEN ekranı uyutur. (lockNow()
+            // kullanılmaz: yüz tanıma / parmak izi ile kilit açmayı bozar.)
+            activity.runOnUiThread {
+                activity.notifySPenDocked()
             }
             return
         }

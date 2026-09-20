@@ -33,6 +33,89 @@ class _TrashScreenState extends ConsumerState<TrashScreen> {
     });
   }
 
+  /// Notları kalıcı siler. Birden fazla not varsa silme aşaması (yerel silme +
+  /// Google Drive ile eşitleme) bir ilerleme penceresiyle gösterilir; böylece
+  /// işlem sürerken uygulama donmuş gibi görünmez.
+  Future<void> _deleteWithProgress(List<String> ids) async {
+    if (ids.isEmpty) return;
+    final notifier = ref.read(notesProvider.notifier);
+
+    // Tek not: hızlı, ilerleme penceresi gerekmez.
+    if (ids.length == 1) {
+      await notifier.permanentlyDeleteMany(ids);
+      if (!mounted) return;
+      _clearSelection();
+      ref.invalidate(trashedNotesProvider);
+      return;
+    }
+
+    final progress = ValueNotifier<_DeleteProgress>(
+      _DeleteProgress(0, ids.length, 'Notlar siliniyor…'),
+    );
+    var closed = false;
+
+    // Pencere, silme başlamadan hemen açılır (anında geri bildirim).
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => PopScope(
+        canPop: false,
+        child: _DeleteProgressDialog(progress: progress),
+      ),
+    );
+
+    var timedOut = false;
+    Object? error;
+    try {
+      await notifier
+          .permanentlyDeleteMany(
+            ids,
+            onProgress: (done, total) {
+              if (closed) return;
+              progress.value = _DeleteProgress(
+                done,
+                total,
+                'Siliniyor (Google Drive dahil)…',
+              );
+            },
+          )
+          .timeout(
+            const Duration(seconds: 30),
+            onTimeout: () {
+              // Bağlantı çok yavaş: pencere kapanır, kalan silmeler arka planda
+              // (sonraki senkronizasyonlarda) tamamlanır.
+              timedOut = true;
+            },
+          );
+    } catch (e) {
+      error = e;
+    } finally {
+      closed = true;
+      if (mounted) Navigator.of(context, rootNavigator: true).pop();
+    }
+
+    if (!mounted) return;
+    _clearSelection();
+    ref.invalidate(trashedNotesProvider);
+
+    if (error != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Silme sırasında hata oluştu: $error'),
+          backgroundColor: Colors.red,
+        ),
+      );
+    } else if (timedOut) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Notlar cihazdan silindi. Google Drive silmesi arka planda tamamlanacak.',
+          ),
+        ),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final trashedNotesAsync = ref.watch(trashedNotesProvider);
@@ -100,13 +183,7 @@ class _TrashScreenState extends ConsumerState<TrashScreen> {
                   ),
                 );
                 if (confirmed == true) {
-                  for (final id in _selectedNoteIds) {
-                    await ref
-                        .read(notesProvider.notifier)
-                        .permanentlyDeleteNote(id);
-                  }
-                  _clearSelection();
-                  ref.invalidate(trashedNotesProvider);
+                  await _deleteWithProgress(_selectedNoteIds.toList());
                 }
               },
             ),
@@ -152,8 +229,9 @@ class _TrashScreenState extends ConsumerState<TrashScreen> {
                   ),
                 );
                 if (confirmed == true) {
-                  await ref.read(notesProvider.notifier).emptyTrash();
-                  ref.invalidate(trashedNotesProvider);
+                  await _deleteWithProgress(
+                    trashedNotes.map((n) => n.id).toList(),
+                  );
                 }
               },
             ),
@@ -227,10 +305,7 @@ class _TrashScreenState extends ConsumerState<TrashScreen> {
                           ),
                         );
                         if (confirmed == true) {
-                          ref
-                              .read(notesProvider.notifier)
-                              .permanentlyDeleteNote(note.id);
-                          ref.invalidate(trashedNotesProvider);
+                          await _deleteWithProgress([note.id]);
                         }
                       },
                     ),
@@ -280,6 +355,47 @@ class _TrashScreenState extends ConsumerState<TrashScreen> {
             },
           );
         },
+      ),
+    );
+  }
+}
+
+class _DeleteProgress {
+  final int done;
+  final int total;
+  final String label;
+
+  const _DeleteProgress(this.done, this.total, this.label);
+}
+
+class _DeleteProgressDialog extends StatelessWidget {
+  final ValueNotifier<_DeleteProgress> progress;
+
+  const _DeleteProgressDialog({required this.progress});
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Notlar siliniyor'),
+      content: SizedBox(
+        width: 300,
+        child: ValueListenableBuilder<_DeleteProgress>(
+          valueListenable: progress,
+          builder: (context, value, _) {
+            final double? fraction = value.done == 0 || value.total == 0
+                ? null
+                : (value.done / value.total).clamp(0.0, 1.0).toDouble();
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                LinearProgressIndicator(value: fraction),
+                const SizedBox(height: 12),
+                Text('${value.label} (${value.done}/${value.total})'),
+              ],
+            );
+          },
+        ),
       ),
     );
   }
@@ -355,18 +471,16 @@ class _TrashNoteCardState extends State<_TrashNoteCard> {
                 child: IgnorePointer(
                   child: LayoutBuilder(
                     builder: (context, constraints) {
-                      final canvasWidth =
-                          MediaQuery.of(context).size.width > 800
-                          ? 800.0
-                          : MediaQuery.of(context).size.width;
+                      // Önizleme için küçük sanal tuval (aynı home_screen mantığı)
+                      const thumbCanvas = 280.0;
 
                       if (note.pdfPath != null && _pdfThumbnail != null) {
                         return FittedBox(
                           fit: BoxFit.cover,
                           alignment: Alignment.topCenter,
                           child: SizedBox(
-                            width: canvasWidth,
-                            height: canvasWidth,
+                            width: thumbCanvas,
+                            height: thumbCanvas,
                             child: Stack(
                               children: [
                                 Positioned.fill(
@@ -385,6 +499,7 @@ class _TrashNoteCardState extends State<_TrashNoteCard> {
                                         currentStroke: null,
                                         backgroundColor: Colors.white,
                                         hasPdf: true,
+                                        textScale: 3.0,
                                       ),
                                     ),
                                   ),
@@ -423,8 +538,8 @@ class _TrashNoteCardState extends State<_TrashNoteCard> {
                         fit: BoxFit.cover,
                         alignment: Alignment.topCenter,
                         child: SizedBox(
-                          width: canvasWidth,
-                          height: canvasWidth,
+                          width: thumbCanvas,
+                          height: thumbCanvas,
                           child: CustomPaint(
                             painter: StrokePainter(
                               strokes: note.strokes,
@@ -434,6 +549,7 @@ class _TrashNoteCardState extends State<_TrashNoteCard> {
                                   theme.brightness == Brightness.dark
                                   ? Colors.black
                                   : Colors.white,
+                              textScale: 3.0,
                             ),
                           ),
                         ),

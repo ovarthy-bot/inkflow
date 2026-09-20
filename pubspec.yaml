@@ -55,6 +55,7 @@ dependencies:
   path: ^1.9.1
   flutter_dotenv: ^6.0.1
   url_launcher: ^6.3.2
+  crypto: ^3.0.7
 
 dev_dependencies:
   flutter_test:
@@ -71,6 +72,9 @@ dev_dependencies:
 flutter_launcher_icons:
   android: true
   ios: false
+  windows:
+    generate: true
+    image_path: "assets/icon.png"
   image_path: "assets/icon.png"
 
 # For information on the generic Dart part of this file, see the

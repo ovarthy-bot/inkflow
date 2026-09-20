@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../widgets/canvas_widget.dart';
+import '../widgets/image_transform_box.dart';
 import '../../providers/note_providers.dart';
 import '../../utils/pdf_exporter.dart';
 import '../../utils/file_storage_helper.dart';
@@ -19,8 +20,6 @@ class CanvasScreen extends ConsumerStatefulWidget {
 }
 
 class _CanvasScreenState extends ConsumerState<CanvasScreen> {
-  model.ImageData? _selectedImage;
-
   @override
   Widget build(BuildContext context) {
     final note = widget.note;
@@ -43,68 +42,13 @@ class _CanvasScreenState extends ConsumerState<CanvasScreen> {
         }
       },
       child: Scaffold(
-        appBar: _selectedImage != null
-            ? _buildImageAppBar(context, note)
-            : _buildNormalAppBar(context, note),
+        appBar: _buildNormalAppBar(context, note),
         body: SafeArea(
           child: CanvasWidget(
-            onImageSelected: (image) {
-              setState(() => _selectedImage = image);
-            },
-            onImageAction: (action, image) {
-              _handleImageAction(action, image, note);
-            },
-          ),
-        ),
-      ),
-    );
-  }
 
-  AppBar _buildImageAppBar(BuildContext context, model.InknoteModel note) {
-    return AppBar(
-      leading: IconButton(
-        icon: const Icon(Icons.close),
-        onPressed: () => setState(() => _selectedImage = null),
-      ),
-      title: const Text('Görsel Seçili'),
-      actions: [
-        TextButton(
-          onPressed: () => _handleImageAction('cut', _selectedImage!, note),
-          child: const Text('Kes', style: TextStyle(color: Colors.white)),
-        ),
-        TextButton(
-          onPressed: () => _handleImageAction('copy', _selectedImage!, note),
-          child: const Text('Kopyala', style: TextStyle(color: Colors.white)),
-        ),
-        TextButton(
-          onPressed: ImageManipulationHelper.hasClipboardImage
-              ? () => _handleImageAction('paste', _selectedImage!, note)
-              : null,
-          child: Text(
-            'Yapıştır',
-            style: TextStyle(
-              color: ImageManipulationHelper.hasClipboardImage
-                  ? Colors.white
-                  : Colors.white38,
-            ),
           ),
         ),
-        TextButton(
-          onPressed: () => _handleImageAction('delete', _selectedImage!, note),
-          child: const Text('Sil', style: TextStyle(color: Colors.redAccent)),
-        ),
-        TextButton(
-          onPressed: () => _handleImageAction('crop', _selectedImage!, note),
-          child: const Text('Kırp', style: TextStyle(color: Colors.white)),
-        ),
-        PopupMenuButton<String>(
-          onSelected: (val) => _handleImageAction(val, _selectedImage!, note),
-          itemBuilder: (_) => [
-            const PopupMenuItem(value: 'flip_h', child: Text('Yatay Çevir')),
-            const PopupMenuItem(value: 'flip_v', child: Text('Dikey Çevir')),
-          ],
-        ),
-      ],
+      ),
     );
   }
 
@@ -282,146 +226,4 @@ class _CanvasScreenState extends ConsumerState<CanvasScreen> {
     );
   }
 
-  void _handleImageAction(
-    String action,
-    model.ImageData image,
-    model.InknoteModel note,
-  ) {
-    switch (action) {
-      case 'copy':
-        ImageManipulationHelper.copyImage(image);
-        if (mounted) {
-          ScaffoldMessenger.of(
-            context,
-          ).showSnackBar(const SnackBar(content: Text('Görsel kopyalandı')));
-          setState(() {}); // refresh to enable Yapıştır button
-        }
-        break;
-
-      case 'cut':
-        ImageManipulationHelper.copyImage(image);
-        note.images.removeWhere((i) => i.id == image.id);
-        note.updatedAt = DateTime.now();
-        ref.read(notesProvider.notifier).updateNote(note);
-        ref.read(activeNoteProvider.notifier).setNote(note);
-        setState(() => _selectedImage = null);
-        break;
-
-      case 'paste':
-        final pasted = ImageManipulationHelper.pasteImage(
-          Offset(image.x + 30, image.y + 30),
-        );
-        if (pasted != null) {
-          note.images.add(pasted);
-          note.updatedAt = DateTime.now();
-          ref.read(notesProvider.notifier).updateNote(note);
-          ref.read(activeNoteProvider.notifier).setNote(note);
-        }
-        break;
-
-      case 'delete':
-        note.images.removeWhere((i) => i.id == image.id);
-        note.updatedAt = DateTime.now();
-        ref.read(notesProvider.notifier).updateNote(note);
-        ref.read(activeNoteProvider.notifier).setNote(note);
-        setState(() => _selectedImage = null);
-        break;
-
-      case 'crop':
-        // Show crop dialog (basic version)
-        _showCropDialog(image, note);
-        break;
-    }
-  }
-
-  void _showCropDialog(model.ImageData image, model.InknoteModel note) {
-    Rect cropRect = Rect.fromLTWH(0, 0, image.width, image.height);
-
-    showDialog(
-      context: context,
-      builder: (ctx) {
-        return StatefulBuilder(
-          builder: (context, setDialogState) {
-            return AlertDialog(
-              contentPadding: const EdgeInsets.all(8),
-              title: const Text('Görseli Kırp'),
-              content: SizedBox(
-                width: 300,
-                height: 300,
-                child: Stack(
-                  children: [
-                    Image.file(File(image.path), fit: BoxFit.fill),
-                    Positioned.fromRect(
-                      rect: Rect.fromLTWH(
-                        cropRect.left / image.width * 300,
-                        cropRect.top / image.height * 300,
-                        cropRect.width / image.width * 300,
-                        cropRect.height / image.height * 300,
-                      ),
-                      child: GestureDetector(
-                        onPanUpdate: (details) {
-                          setDialogState(() {
-                            final newW =
-                                (cropRect.width +
-                                        details.delta.dx / 300 * image.width)
-                                    .clamp(50.0, image.width - cropRect.left);
-                            final newH =
-                                (cropRect.height +
-                                        details.delta.dy / 300 * image.height)
-                                    .clamp(50.0, image.height - cropRect.top);
-                            cropRect = Rect.fromLTWH(
-                              cropRect.left,
-                              cropRect.top,
-                              newW,
-                              newH,
-                            );
-                          });
-                        },
-                        child: Container(
-                          decoration: BoxDecoration(
-                            border: Border.all(color: Colors.white, width: 2),
-                          ),
-                          child: const Align(
-                            alignment: Alignment.bottomRight,
-                            child: Icon(Icons.open_with, color: Colors.white),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.pop(ctx),
-                  child: const Text('Vazgeç'),
-                ),
-                TextButton(
-                  onPressed: () async {
-                    Navigator.pop(ctx);
-                    final newPath = await ImageManipulationHelper.cropImageFile(
-                      image.path,
-                      cropRect,
-                      Size(image.width, image.height),
-                    );
-                    final idx = note.images.indexWhere((i) => i.id == image.id);
-                    if (idx != -1) {
-                      note.images[idx].path = newPath;
-                      note.images[idx].width = cropRect.width;
-                      note.images[idx].height = cropRect.height;
-                      note.updatedAt = DateTime.now();
-                      ref.read(notesProvider.notifier).updateNote(note);
-                      ref.read(activeNoteProvider.notifier).setNote(note);
-                    }
-                    setState(() => _selectedImage = null);
-                  },
-                  child: const Text('Kırp'),
-                ),
-              ],
-            );
-          },
-        );
-      },
-    );
-  }
 }

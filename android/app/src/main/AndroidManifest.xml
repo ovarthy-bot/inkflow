@@ -16,19 +16,21 @@
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
         
-        <receiver
-            android:name=".InkFlowDeviceAdminReceiver"
-            android:description="@string/app_name"
-            android:exported="true"
+        <!-- Ekranı güç tuşu gibi kilitler (GLOBAL_ACTION_LOCK_SCREEN).
+             DevicePolicyManager.lockNow()'un aksine biyometrik kilit açmayı
+             (yüz tanıma / parmak izi) devre dışı bırakmaz. -->
+        <service
+            android:name=".InkFlowAccessibilityService"
+            android:exported="false"
             android:label="@string/app_name"
-            android:permission="android.permission.BIND_DEVICE_ADMIN">
-            <meta-data
-                android:name="android.app.device_admin"
-                android:resource="@xml/device_admin" />
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
-                <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+                <action android:name="android.accessibilityservice.AccessibilityService" />
             </intent-filter>
-        </receiver>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
 
         <receiver
             android:name=".SPenReceiver"

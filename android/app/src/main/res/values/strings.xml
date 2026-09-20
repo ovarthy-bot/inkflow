@@ -1,2 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?><resources>    <string name="app_name">InkFlow</string>
+<?xml version="1.0" encoding="utf-8"?><resources>
+    <string name="app_name">InkFlow</string>
+    <string name="accessibility_service_description">S Pen yuvaya takıldığında ekranı güç tuşuyla aynı şekilde kapatır; böylece yüz tanıma ve parmak izi ile kilit açma çalışmaya devam eder. Ekran içeriğini okumaz ve olayları dinlemez.</string>
 </resources>

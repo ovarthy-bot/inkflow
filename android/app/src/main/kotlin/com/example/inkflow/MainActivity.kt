@@ -3,14 +3,15 @@ package com.example.inkflow
 import android.Manifest
 import android.app.KeyguardManager
 import android.app.NotificationManager
-import android.app.admin.DevicePolicyManager
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import android.view.WindowManager
@@ -28,29 +29,48 @@ class MainActivity : FlutterActivity() {
 
     companion object {
         private const val REQUEST_NOTIFICATION_PERMISSION = 1001
-        private const val REQUEST_DEVICE_ADMIN = 1002
         var isAppForeground = false
+        @Volatile
+        var instance: MainActivity? = null
 
-        fun isDeviceAdminActive(context: Context): Boolean {
-            val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
-            val admin = ComponentName(context, InkFlowDeviceAdminReceiver::class.java)
-            return dpm.isAdminActive(admin)
-        }
-
-        fun lockDevice(context: Context): Boolean {
+        /**
+         * Ekranı kapatır. Güç tuşuyla aynı yolu izleyen erişilebilirlik
+         * eylemi (GLOBAL_ACTION_LOCK_SCREEN) kullanılır; DevicePolicyManager
+         * .lockNow() KULLANILMAZ çünkü lockNow() strong-auth gerektirir ve
+         * yüz tanıma / parmak izi ile kilit açmayı devre dışı bırakır.
+         */
+        fun lockDevice(): Boolean {
             return try {
-                val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
-                val admin = ComponentName(context, InkFlowDeviceAdminReceiver::class.java)
-                if (!dpm.isAdminActive(admin)) {
-                    false
-                } else {
-                    dpm.lockNow()
-                    true
-                }
+                InkFlowAccessibilityService.lockScreen()
             } catch (e: Exception) {
-                Log.e("MainActivity", "Device lock failed: ${e.message}")
+                Log.e("MainActivity", "Screen lock failed: ${e.message}")
                 false
             }
+        }
+
+        /**
+         * Kilitleme, show-when-locked / keep-screen-on penceresi hâlâ bağlıyken
+         * yapılırsa Samsung'da panel açık kalabiliyor. Bu yüzden önce flag'ler
+         * temizlenir, activity kapatılır, kilitleme pencere gittikten sonra
+         * yapılır.
+         */
+        fun scheduleScreenOff(context: Context) {
+            val appContext = context.applicationContext
+            val handler = Handler(Looper.getMainLooper())
+            // İlk deneme: activity penceresi kalktıktan sonra.
+            handler.postDelayed({
+                val locked = lockDevice()
+                Log.d("MainActivity", "Delayed screen-off lock result=$locked")
+            }, 400)
+            // Samsung bazen task tamamen gidene kadar paneli açık tutar;
+            // ekran hâlâ etkileşimliyse ikinci bir deneme yap.
+            handler.postDelayed({
+                val pm = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+                if (pm.isInteractive) {
+                    val locked = lockDevice()
+                    Log.d("MainActivity", "Screen still on — retry lock result=$locked")
+                }
+            }, 900)
         }
     }
 
@@ -65,6 +85,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        instance = this
         // ÖNEMLİ: Kilit ekranı flag'lerini super.onCreate()'den ÖNCE ayarla!
         // FlutterActivity.super.onCreate() pencereyi oluşturur, bu yüzden
         // flag'ler önceden set edilmezse activity kilit ekranının arkasında kalır.
@@ -137,27 +158,16 @@ class MainActivity : FlutterActivity() {
                     requestFullScreenIntentPermission()
                     result.success(null)
                 }
-                "checkDeviceAdmin" -> {
-                    result.success(isDeviceAdminActive(this))
+                "checkAccessibilityService" -> {
+                    result.success(InkFlowAccessibilityService.isEnabled(this))
                 }
-                "requestDeviceAdmin" -> {
-                    requestDeviceAdmin()
+                "requestAccessibilityService" -> {
+                    openAccessibilitySettings()
                     result.success(null)
                 }
                 "lockDeviceAndExit" -> {
-                    window.clearFlags(
-                        WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
-                                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
-                                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                                WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
-                    )
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                        setTurnScreenOn(false)
-                        setShowWhenLocked(false)
-                    }
-                    if (!lockDevice(this@MainActivity)) {
-                        Log.w(TAG, "Device-admin lock unavailable; finishing Activity only")
-                    }
+                    clearWakeAndLockscreenFlags()
+                    scheduleScreenOff(this@MainActivity)
                     finishAndRemoveTask()
                     result.success(null)
                 }
@@ -221,6 +231,30 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onDestroy() {
+        if (instance === this) {
+            instance = null
+        }
+        super.onDestroy()
+    }
+
+    fun notifySPenDocked() {
+        methodChannel?.invokeMethod("onSPenDocked", null)
+    }
+
+    fun clearWakeAndLockscreenFlags() {
+        window.clearFlags(
+            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
+                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                    WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setTurnScreenOn(false)
+            setShowWhenLocked(false)
+        }
+    }
+
     /**
      * KeyguardManager ile kilit ekranını kaldır.
      * Bu, PIN/desen kilidi olan cihazlarda kullanıcıya kilit açma ekranı gösterir,
@@ -247,19 +281,11 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun requestDeviceAdmin() {
+    private fun openAccessibilitySettings() {
         try {
-            val admin = ComponentName(this, InkFlowDeviceAdminReceiver::class.java)
-            val intent = Intent(android.app.admin.DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
-                putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, admin)
-                putExtra(
-                    DevicePolicyManager.EXTRA_ADD_EXPLANATION,
-                    "S Pen yuvaya takıldığında InkFlow'un ekranı güvenli şekilde kapatabilmesi için gereklidir."
-                )
-            }
-            startActivityForResult(intent, REQUEST_DEVICE_ADMIN)
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         } catch (e: Exception) {
-            Log.e(TAG, "Could not request device admin: ${e.message}")
+            Log.e(TAG, "Could not open accessibility settings: ${e.message}")
         }
     }
 

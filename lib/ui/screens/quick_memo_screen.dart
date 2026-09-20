@@ -18,7 +18,7 @@ class QuickMemoScreen extends ConsumerStatefulWidget {
 }
 
 class _QuickMemoScreenState extends ConsumerState<QuickMemoScreen>
-    with WidgetsBindingObserver, TickerProviderStateMixin {
+    with TickerProviderStateMixin {
   bool _isSaved = false;
   bool _showSavedOverlay = false;
   StreamSubscription<String>? _spenSub;
@@ -30,8 +30,6 @@ class _QuickMemoScreenState extends ConsumerState<QuickMemoScreen>
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
-
     // Overlay animation setup
     _overlayController = AnimationController(
       vsync: this,
@@ -84,7 +82,6 @@ class _QuickMemoScreenState extends ConsumerState<QuickMemoScreen>
   @override
   void dispose() {
     _spenSub?.cancel();
-    WidgetsBinding.instance.removeObserver(this);
     _overlayController.dispose();
     // Memo ekranı artık aktif değil — S Pen takıldığında bir daha bu
     // ekrandan dolayı otomatik ekran kapatma tetiklenmesin.
@@ -103,41 +100,35 @@ class _QuickMemoScreenState extends ConsumerState<QuickMemoScreen>
     }
   }
 
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    // S-Pen yuvaya girince Android uygulamayı paused/inactive yapar
-    if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.inactive) {
-      _showSavedAnimationAndExit();
-    }
-  }
-
-  /// Notu kaydeder, "Not Kaydedildi" animasyonunu gösterir ve ekranı kapatır.
+  /// S Pen yuvaya takılınca çağrılır (yalnızca native tarafın gönderdiği
+  /// `onSPenDocked` olayıyla).
+  ///
+  /// Sıra her zaman aynıdır — çizim yapılmış olsun ya da olmasın:
+  ///   1. (içerik varsa) notu kaydet
+  ///   2. "Not Kaydedildi" animasyonunu göster
+  ///   3. hemen ardından ekranı kapat ve uygulamadan çık
+  ///
+  /// Ekran kapatma native tarafta güç tuşuyla aynı yoldan (erişilebilirlik
+  /// GLOBAL_ACTION_LOCK_SCREEN) yapılır; böylece yüz tanıma ile kilit açma
+  /// çalışmaya devam eder.
   Future<void> _showSavedAnimationAndExit() async {
-    if (_isSaved) return; // Çift kayıtı önle
+    if (_isSaved) return; // Çift tetiklemeyi önle
     _isSaved = true;
 
-    // Notu kaydet — yalnızca içinde gerçek bir içerik varsa (çizim, metin
-    // veya eklenmiş bir PDF/görsel). Hiçbir şey girilmediyse hiç kayıt yapılmaz ve animasyon gösterilmez.
+    // Boş not diske yazılmaz (not listesi boş kayıtlarla dolmasın), ama
+    // animasyon içerik olsun olmasın gösterilir.
     final activeNote = ref.read(activeNoteProvider);
     final hasContent = activeNote != null && !activeNote.isEmptyContent;
-
     if (hasContent) {
       ref.read(notesProvider.notifier).updateNote(activeNote);
+    }
 
-      // Animasyonu göster
-      if (mounted) {
-        setState(() => _showSavedOverlay = true);
-        await _overlayController.forward();
-      }
-
-      // Animasyon bitti, kısa bekleme sonra kapat
-      await Future.delayed(const Duration(milliseconds: 900));
-
-      // Fade out
-      if (mounted) {
-        await _overlayController.reverse();
-      }
+    if (mounted) {
+      setState(() => _showSavedOverlay = true);
+      // Giriş animasyonu (500 ms) + kısa bekleme; sonra ekran hemen kapanır.
+      // Çıkış (fade-out) animasyonu yok: ekran zaten kapanacak.
+      await _overlayController.forward();
+      await Future.delayed(const Duration(milliseconds: 600));
     }
 
     // Ekranı kapat ve uygulamadan çık

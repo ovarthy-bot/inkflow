@@ -15,7 +15,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with WidgetsBin
   bool? _overlayGranted;
   bool? _notificationGranted;
   bool? _fullScreenIntentGranted;
-  bool? _deviceAdminGranted;
+  bool? _accessibilityGranted;
 
   @override
   void initState() {
@@ -42,7 +42,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with WidgetsBin
     _refreshOverlayStatus();
     _refreshNotificationStatus();
     _refreshFullScreenIntentStatus();
-    _refreshDeviceAdminStatus();
+    _refreshAccessibilityStatus();
   }
 
   Future<void> _refreshOverlayStatus() async {
@@ -72,20 +72,20 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with WidgetsBin
     }
   }
 
-  Future<void> _refreshDeviceAdminStatus() async {
+  Future<void> _refreshAccessibilityStatus() async {
     try {
-      final granted = await _spenChannel.invokeMethod<bool>('checkDeviceAdmin');
-      if (mounted) setState(() => _deviceAdminGranted = granted ?? false);
+      final granted = await _spenChannel.invokeMethod<bool>('checkAccessibilityService');
+      if (mounted) setState(() => _accessibilityGranted = granted ?? false);
     } catch (_) {
-      if (mounted) setState(() => _deviceAdminGranted = false);
+      if (mounted) setState(() => _accessibilityGranted = false);
     }
   }
 
-  Future<void> _requestDeviceAdmin() async {
+  Future<void> _requestAccessibilityService() async {
     try {
-      await _spenChannel.invokeMethod('requestDeviceAdmin');
-      await Future.delayed(const Duration(milliseconds: 500));
-      _refreshDeviceAdminStatus();
+      // Sistem erişilebilirlik ayarlarını açar; kullanıcı döndüğünde
+      // didChangeAppLifecycleState(resumed) durumu yeniden kontrol eder.
+      await _spenChannel.invokeMethod('requestAccessibilityService');
     } catch (_) {}
   }
 
@@ -183,35 +183,34 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with WidgetsBin
           ),
           if (settings.autoLaunchOnSPenRemove) ...[
             const Divider(),
-            // Device Admin: required for a real screen-off on S Pen dock.
+            // Erişilebilirlik servisi: S Pen yuvaya takılınca ekranı güç tuşu
+            // gibi kapatmak için. (Device admin lockNow() yüz tanımayı bozduğu
+            // için kullanılmıyor.)
             ListTile(
               title: const Text('S Pen ekran kapatma izni'),
               subtitle: Text(
-                _deviceAdminGranted == null
+                _accessibilityGranted == null
                     ? 'Kontrol ediliyor...'
-                    : _deviceAdminGranted!
+                    : _accessibilityGranted!
                         ? 'Verildi ✓'
-                        : 'Gerekli — S Pen yuvaya takıldığında ekranı gerçekten kapatmak için dokunun.',
+                        : 'Gerekli — S Pen yuvaya takıldığında ekranı kapatmak için dokunun, '
+                            'Ayarlar > Erişilebilirlik > Yüklü uygulamalar > InkFlow\'u açın.',
               ),
               leading: Icon(
-                _deviceAdminGranted == true ? Icons.check_circle : Icons.warning_amber_rounded,
-                color: _deviceAdminGranted == true ? Colors.green : Colors.red,
+                _accessibilityGranted == true ? Icons.check_circle : Icons.warning_amber_rounded,
+                color: _accessibilityGranted == true ? Colors.green : Colors.red,
               ),
-              onTap: _deviceAdminGranted == true ? null : _requestDeviceAdmin,
+              onTap: _accessibilityGranted == true ? null : _requestAccessibilityService,
             ),
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
               child: Text(
                 'Not: Ekran, S Pen yuvaya takıldığında SADECE memo (hızlı not) '
-                'ekranı aktifken kapatılır. Bu kapatma, Android\'in cihaz '
-                'yöneticisi (device admin) kilitleme API\'siyle yapılır; '
-                'güvenlik amacıyla işletim sistemi bu tür programatik '
-                'kilitlemelerden sonra bir sonraki açılışta yüz tanıma / '
-                'parmak izi yerine PIN, desen ya da şifre istenmesini '
-                'zorunlu kılabilir. Bu, Android\'in kendi davranışıdır ve '
-                'uygulama tarafından değiştirilemez; biyometrik kilit '
-                'açma bir sonraki manuel kilit açışınızdan sonra normal '
-                'şekilde tekrar çalışır.',
+                'ekranı aktifken kapatılır. Kapatma işlemi güç tuşuna basmakla '
+                'aynı yoldan yapıldığı için yüz tanıma ve parmak izi ile kilit '
+                'açma normal şekilde çalışmaya devam eder. Bu servis ekran '
+                'içeriğini okumaz ve hiçbir olayı dinlemez; yalnızca ekranı '
+                'kilitleme eylemini tetikler.',
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: theme.colorScheme.onSurfaceVariant,
                 ),

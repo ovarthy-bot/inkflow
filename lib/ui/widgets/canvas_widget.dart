@@ -1,9 +1,9 @@
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:perfect_freehand/perfect_freehand.dart';
 import 'package:flutter/services.dart';
-import 'package:file_picker/file_picker.dart';
 import '../../providers/note_providers.dart';
 import '../../providers/settings_provider.dart';
 import '../../data/models/inknote_model.dart' as model;
@@ -56,7 +56,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
 
   String _debugPenState = "Waiting for pen..."; // For debugging Lenovo Pen
 
-  double _strokeSize = 2.0;
+  double _strokeSize = 3.5; // Orta boy kalem — kullanıcı tercihi
   double _eraserSize = 20.0;
   Color _selectedColor = Colors.black;
 
@@ -84,6 +84,16 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
 
   String? _selectedImageId;
   bool _isManipulatingImage = false;
+  ImageHitTarget? _imageDragTarget;
+  String? _imageDragId;
+  Offset? _imageDragLast;
+  Offset? _lastPointerPos; // LongPress paste için
+
+  // In-place kırpma modu
+  String? _cropImageId;
+  Rect? _inPlaceCropRect;
+  Alignment? _activeCropHandle; // Sürüklenen köşe tutamacı
+  Offset? _cropDragLastCanvas; // Son pointer konumu (canvas koordinat)
 
   final TransformationController _transformationController =
       TransformationController();
@@ -418,11 +428,14 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                               // Disable pan while actively drawing to prevent the
                               // canvas from drifting during stroke input.
                               panEnabled:
+                                  _cropImageId == null &&
                                   !_isDrawing &&
                                   !isTouchDrawingEnabled &&
                                   !_isManipulatingImage,
                               scaleEnabled:
-                                  !_isDrawing && !_isManipulatingImage,
+                                  _cropImageId == null &&
+                                  !_isDrawing &&
+                                  !_isManipulatingImage,
                               constrained: false,
                               child: Container(
                                 width: paperWidth,
@@ -438,6 +451,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                       height: canvasHeight,
                                       color: canvasBackgroundColor,
                                       child: Stack(
+                                        clipBehavior: Clip.none,
                                         children: [
                                           // 0. PDF Background Layer
                                           if (_hasPdf && _pdfPages.isNotEmpty)
@@ -470,83 +484,14 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                               imageData: img,
                                               isSelected:
                                                   _selectedImageId == img.id,
-                                              onTap: () {
-                                                setState(() {
-                                                  _selectedImageId = img.id;
-                                                  _isManipulatingImage = true;
-                                                });
-                                                widget.onImageSelected?.call(
-                                                  img,
-                                                );
-                                              },
-                                              onUpdate: (updatedImg) {
-                                                setState(() {
-                                                  final idx = activeNote.images
-                                                      .indexWhere(
-                                                        (i) =>
-                                                            i.id ==
-                                                            updatedImg.id,
-                                                      );
-                                                  if (idx != -1)
-                                                    activeNote.images[idx] =
-                                                        updatedImg;
-                                                });
-                                                ref
-                                                    .read(
-                                                      notesProvider.notifier,
-                                                    )
-                                                    .updateNote(activeNote);
-                                              },
-                                              onDelete: (delImg) {
-                                                setState(() {
-                                                  activeNote.images.removeWhere(
-                                                    (i) => i.id == delImg.id,
-                                                  );
-                                                  if (_selectedImageId ==
-                                                      delImg.id) {
-                                                    _selectedImageId = null;
-                                                    _isManipulatingImage =
-                                                        false;
-                                                  }
-                                                });
-                                                ref
-                                                    .read(
-                                                      notesProvider.notifier,
-                                                    )
-                                                    .updateNote(activeNote);
-                                                widget.onImageSelected?.call(
-                                                  null,
-                                                );
-                                              },
-                                              onSelectPaste: () {
-                                                final pasted =
-                                                    ImageManipulationHelper.pasteImage(
-                                                      Offset(
-                                                        img.x + 20,
-                                                        img.y + 20,
-                                                      ),
-                                                    );
-                                                if (pasted != null) {
-                                                  setState(() {
-                                                    activeNote.images.add(
-                                                      pasted,
-                                                    );
-                                                  });
-                                                  ref
-                                                      .read(
-                                                        notesProvider.notifier,
-                                                      )
-                                                      .updateNote(activeNote);
-                                                }
-                                              },
-                                              onImageAction: (action) {
-                                                widget.onImageAction?.call(
-                                                  action,
-                                                  img,
-                                                );
-                                              },
                                             );
                                           }),
+                                          // 0.15. In-place Crop Overlay
+                                          if (_cropImageId != null)
+                                            _buildInPlaceCropOverlay(
+                                              activeNote,
+                                            ),
+
                                           // 0.5. Watermark Layer
                                           if (!_hasPdf && !_hasImage)
                                             Positioned.fill(
@@ -604,219 +549,231 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                           // 2. Drawing Layer
                                           Positioned.fill(
                                             child: RepaintBoundary(
-                                              child: Listener(
+                                              child: GestureDetector(
                                                 behavior:
                                                     HitTestBehavior.translucent,
-                                                onPointerDown: (event) {
-                                                  // Only process image hit testing for touches, not stylus. Stylus always draws.
-                                                  bool hitImage = false;
-                                                  if (event.kind ==
-                                                      PointerDeviceKind.touch) {
-                                                    // Simple bounds check for currently selected image first (including handles/padding)
-                                                    if (_selectedImageId !=
-                                                        null) {
-                                                      final selImg = activeNote
-                                                          .images
-                                                          .where(
-                                                            (i) =>
-                                                                i.id ==
-                                                                _selectedImageId,
-                                                          )
-                                                          .firstOrNull;
-                                                      if (selImg != null) {
-                                                        // Bounding box + padding for handles (approx 30px)
-                                                        final rect =
-                                                            Rect.fromLTWH(
-                                                              selImg.x - 30,
-                                                              selImg.y - 60,
-                                                              selImg.width + 60,
-                                                              selImg.height +
-                                                                  120,
-                                                            );
-                                                        if (rect.contains(
-                                                          event.localPosition,
-                                                        )) {
-                                                          hitImage = true;
-                                                        }
-                                                      }
-                                                    }
-                                                    // Check other images if not hit yet
-                                                    if (!hitImage) {
-                                                      for (final img
-                                                          in activeNote
-                                                              .images) {
-                                                        final rect =
-                                                            Rect.fromLTWH(
-                                                              img.x,
-                                                              img.y,
-                                                              img.width,
-                                                              img.height,
-                                                            );
-                                                        if (rect.contains(
-                                                          event.localPosition,
-                                                        )) {
-                                                          hitImage = true;
-                                                          break;
-                                                        }
-                                                      }
-                                                    }
-                                                  }
-
-                                                  if (!hitImage &&
-                                                      _selectedImageId !=
-                                                          null) {
+                                                onLongPress: () {
+                                                  if (!ImageManipulationHelper
+                                                      .hasClipboardImage)
+                                                    return;
+                                                  if (_selectedImageId != null)
+                                                    return;
+                                                  if (_cropImageId != null)
+                                                    return;
+                                                  if (_isDrawing) {
                                                     setState(() {
-                                                      _selectedImageId = null;
-                                                      _isManipulatingImage =
-                                                          false;
-                                                    });
-                                                    widget.onImageSelected
-                                                        ?.call(null);
-                                                  }
-
-                                                  if (hitImage)
-                                                    return; // Let ImageTransformBox handle it
-
-                                                  if (event.kind ==
-                                                      PointerDeviceKind.touch) {
-                                                    _activeTouchPointers.add(
-                                                      event.pointer,
-                                                    );
-                                                    if (_activeTouchPointers
-                                                            .length >=
-                                                        2) {
-                                                      _multiTouchGesture = true;
                                                       _currentStroke = null;
+                                                      _isDrawing = false;
+                                                    });
+                                                  }
+                                                  _pasteAtCanvasPos(
+                                                    _lastPointerPos ??
+                                                        const Offset(100, 100),
+                                                    activeNote,
+                                                  );
+                                                },
+                                                child: Listener(
+                                                  behavior: HitTestBehavior
+                                                      .translucent,
+                                                  onPointerDown: (event) {
+                                                    _lastPointerPos =
+                                                        event.localPosition;
+                                                    // Kırpma modunda Listener, köşe sürüklemeyi yönetir
+                                                    if (_cropImageId != null) {
+                                                      _handleCropPointerDown(
+                                                        event,
+                                                        activeNote,
+                                                      );
+                                                      return; // Çizimi her koşulda engelle
+                                                    }
+                                                    if (_handleImagePointerDown(
+                                                      event,
+                                                      activeNote,
+                                                    )) {
                                                       return;
                                                     }
-                                                  }
 
-                                                  if (event.kind ==
-                                                          PointerDeviceKind
-                                                              .stylus ||
-                                                      event.kind ==
-                                                          PointerDeviceKind
-                                                              .invertedStylus) {
-                                                    if (!_isStylusActive) {
-                                                      setState(
-                                                        () => _isStylusActive =
-                                                            true,
+                                                    if (event.kind ==
+                                                        PointerDeviceKind
+                                                            .touch) {
+                                                      _activeTouchPointers.add(
+                                                        event.pointer,
                                                       );
+                                                      if (_activeTouchPointers
+                                                              .length >=
+                                                          2) {
+                                                        _multiTouchGesture =
+                                                            true;
+                                                        _currentStroke = null;
+                                                        return;
+                                                      }
                                                     }
-                                                  }
 
-                                                  if (_activeEditingTextId !=
-                                                      null) {
-                                                    return;
-                                                  } else if (_isTextMode) {
-                                                    _createNewText(
-                                                      event.localPosition,
+                                                    if (event.kind ==
+                                                            PointerDeviceKind
+                                                                .stylus ||
+                                                        event.kind ==
+                                                            PointerDeviceKind
+                                                                .invertedStylus) {
+                                                      if (!_isStylusActive) {
+                                                        setState(
+                                                          () =>
+                                                              _isStylusActive =
+                                                                  true,
+                                                        );
+                                                      }
+                                                    }
+
+                                                    if (_activeEditingTextId !=
+                                                        null) {
+                                                      return;
+                                                    } else if (_isTextMode) {
+                                                      _createNewText(
+                                                        event.localPosition,
+                                                        activeNote,
+                                                      );
+                                                      return;
+                                                    }
+
+                                                    if (_isTextMode) return;
+                                                    _onPointerDown(
+                                                      event,
                                                       activeNote,
                                                     );
-                                                    return;
-                                                  }
-
-                                                  if (_isTextMode) return;
-                                                  _onPointerDown(
-                                                    event,
-                                                    activeNote,
-                                                  );
-                                                },
-                                                onPointerMove: (event) {
-                                                  if (_multiTouchGesture) {
-                                                    return;
-                                                  }
-                                                  if (!_shouldDraw(event)) {
-                                                    return;
-                                                  }
-                                                  _onPointerMove(
-                                                    event,
-                                                    activeNote,
-                                                  );
-                                                },
-                                                onPointerUp: (event) {
-                                                  if (event.kind ==
-                                                      PointerDeviceKind.touch) {
-                                                    _activeTouchPointers.remove(
-                                                      event.pointer,
-                                                    );
-                                                    if (_activeTouchPointers
-                                                        .isEmpty) {
-                                                      _multiTouchGesture =
-                                                          false;
-                                                    }
-                                                  } else if (event.kind ==
-                                                          PointerDeviceKind
-                                                              .stylus ||
-                                                      event.kind ==
-                                                          PointerDeviceKind
-                                                              .invertedStylus) {
-                                                    if (_isStylusActive) {
-                                                      setState(
-                                                        () => _isStylusActive =
-                                                            false,
+                                                  },
+                                                  onPointerMove: (event) {
+                                                    if (_cropImageId != null) {
+                                                      _handleCropPointerMove(
+                                                        event,
+                                                        activeNote,
                                                       );
+                                                      return;
                                                     }
-                                                  }
-                                                  if (_multiTouchGesture) {
-                                                    return;
-                                                  }
-                                                  _onPointerUp(
-                                                    event,
-                                                    activeNote,
-                                                  );
-                                                },
-                                                onPointerCancel: (event) {
-                                                  if (event.kind ==
-                                                      PointerDeviceKind.touch) {
-                                                    _activeTouchPointers.remove(
-                                                      event.pointer,
+                                                    if (_handleImagePointerMove(
+                                                      event,
+                                                      activeNote,
+                                                    )) {
+                                                      return;
+                                                    }
+                                                    if (_multiTouchGesture) {
+                                                      return;
+                                                    }
+                                                    if (!_shouldDraw(event)) {
+                                                      return;
+                                                    }
+                                                    _onPointerMove(
+                                                      event,
+                                                      activeNote,
                                                     );
-                                                    if (_activeTouchPointers
-                                                        .isEmpty) {
-                                                      _multiTouchGesture =
-                                                          false;
-                                                    }
-                                                  } else if (event.kind ==
-                                                          PointerDeviceKind
-                                                              .stylus ||
-                                                      event.kind ==
-                                                          PointerDeviceKind
-                                                              .invertedStylus) {
-                                                    if (_isStylusActive) {
-                                                      setState(
-                                                        () => _isStylusActive =
-                                                            false,
+                                                  },
+                                                  onPointerUp: (event) {
+                                                    if (_cropImageId != null) {
+                                                      _handleCropPointerUp(
+                                                        event,
                                                       );
+                                                      return;
                                                     }
-                                                  }
-                                                  if (_multiTouchGesture) {
-                                                    return;
-                                                  }
-                                                  _onPointerUp(
-                                                    event,
-                                                    activeNote,
-                                                  );
-                                                },
-                                                onPointerSignal: (event) {},
-                                                child: Container(
-                                                  key: _canvasKey,
-                                                  color: Colors.transparent,
-                                                  width: double.infinity,
-                                                  height: double.infinity,
-                                                  child: CustomPaint(
-                                                    painter: StrokePainter(
-                                                      strokes:
-                                                          activeNote.strokes,
-                                                      currentStroke:
-                                                          _currentStroke,
-                                                      backgroundColor:
-                                                          canvasBackgroundColor,
-                                                      hasPdf: _hasPdf,
+                                                    final consumed =
+                                                        _handleImagePointerUp(
+                                                          event,
+                                                          activeNote,
+                                                        );
+                                                    if (event.kind ==
+                                                        PointerDeviceKind
+                                                            .touch) {
+                                                      _activeTouchPointers
+                                                          .remove(
+                                                            event.pointer,
+                                                          );
+                                                      if (_activeTouchPointers
+                                                          .isEmpty) {
+                                                        _multiTouchGesture =
+                                                            false;
+                                                      }
+                                                    } else if (event.kind ==
+                                                            PointerDeviceKind
+                                                                .stylus ||
+                                                        event.kind ==
+                                                            PointerDeviceKind
+                                                                .invertedStylus) {
+                                                      if (_isStylusActive) {
+                                                        setState(
+                                                          () =>
+                                                              _isStylusActive =
+                                                                  false,
+                                                        );
+                                                      }
+                                                    }
+                                                    if (consumed ||
+                                                        _multiTouchGesture) {
+                                                      return;
+                                                    }
+                                                    _onPointerUp(
+                                                      event,
+                                                      activeNote,
+                                                    );
+                                                  },
+                                                  onPointerCancel: (event) {
+                                                    final consumed =
+                                                        _handleImagePointerUp(
+                                                          event,
+                                                          activeNote,
+                                                        );
+                                                    if (event.kind ==
+                                                        PointerDeviceKind
+                                                            .touch) {
+                                                      _activeTouchPointers
+                                                          .remove(
+                                                            event.pointer,
+                                                          );
+                                                      if (_activeTouchPointers
+                                                          .isEmpty) {
+                                                        _multiTouchGesture =
+                                                            false;
+                                                      }
+                                                    } else if (event.kind ==
+                                                            PointerDeviceKind
+                                                                .stylus ||
+                                                        event.kind ==
+                                                            PointerDeviceKind
+                                                                .invertedStylus) {
+                                                      if (_isStylusActive) {
+                                                        setState(
+                                                          () =>
+                                                              _isStylusActive =
+                                                                  false,
+                                                        );
+                                                      }
+                                                    }
+                                                    if (consumed ||
+                                                        _multiTouchGesture) {
+                                                      return;
+                                                    }
+                                                    _onPointerUp(
+                                                      event,
+                                                      activeNote,
+                                                    );
+                                                  },
+                                                  onPointerSignal: (event) {},
+                                                  child: Container(
+                                                    key: _canvasKey,
+                                                    color: Colors.transparent,
+                                                    width: double.infinity,
+                                                    height: double.infinity,
+                                                    child: CustomPaint(
+                                                      painter: StrokePainter(
+                                                        strokes:
+                                                            activeNote.strokes,
+                                                        currentStroke:
+                                                            _currentStroke,
+                                                        backgroundColor:
+                                                            canvasBackgroundColor,
+                                                        hasPdf: _hasPdf,
+                                                      ),
                                                     ),
                                                   ),
                                                 ),
-                                              ),
+                                              ), // GestureDetector (LongPress paste)
                                             ),
                                           ),
 
@@ -835,6 +792,39 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                               ),
                             ),
                           ),
+
+                          // In-place Kırpma: Onayla / İptal butonları
+                          if (_cropImageId != null)
+                            Positioned(
+                              bottom: 80,
+                              right: 16,
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                crossAxisAlignment: CrossAxisAlignment.end,
+                                children: [
+                                  FloatingActionButton(
+                                    heroTag: 'crop_confirm',
+                                    backgroundColor: Colors.green,
+                                    onPressed: () =>
+                                        _confirmInPlaceCrop(activeNote),
+                                    child: const Icon(
+                                      Icons.check,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 12),
+                                  FloatingActionButton.small(
+                                    heroTag: 'crop_cancel',
+                                    backgroundColor: Colors.red.shade700,
+                                    onPressed: _cancelInPlaceCrop,
+                                    child: const Icon(
+                                      Icons.close,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
 
                           // Pull-to-add Indicator
                           if (_pullStatus != "none")
@@ -1353,6 +1343,27 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
 
             const SizedBox(width: 16),
 
+            // Pano'dan Yapıştır (pano doluyken görünür)
+            if (ImageManipulationHelper.hasClipboardImage) ...[
+              const SizedBox(width: 8),
+              IconButton(
+                icon: const Icon(Icons.content_paste_rounded),
+                color: Theme.of(context).colorScheme.primary,
+                tooltip: 'Görseli Yapıştır',
+                onPressed: () {
+                  // Ekranın üst-ortasına (canvas koordinatları) yapıştır
+                  final m = _transformationController.value;
+                  final scale = m.entry(0, 0);
+                  final tx = m.entry(0, 3);
+                  final ty = m.entry(1, 3);
+                  final cx =
+                      (-tx + MediaQuery.sizeOf(context).width / 2) / scale;
+                  final cy = (-ty + _viewportHeight / 2) / scale;
+                  _pasteAtCanvasPos(Offset(cx, cy), activeNote);
+                },
+              ),
+            ],
+
             // Undo / Redo (Moved to end)
             IconButton(
               icon: const Icon(Icons.undo),
@@ -1479,6 +1490,437 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     return isSecondary || isTertiary || hasOtherButtons;
   }
 
+  bool _isFingerLikePointer(PointerDeviceKind kind) {
+    return kind == PointerDeviceKind.touch || kind == PointerDeviceKind.mouse;
+  }
+
+  bool _handleImagePointerDown(
+    PointerEvent event,
+    model.InknoteModel activeNote,
+  ) {
+    // Kırpma modu aktifken görsel sürükleme/seçimi engelle;
+    // Dokunma olayları crop handle GestureDetector'larına geçsin.
+    if (_cropImageId != null) return false;
+    if (!_isFingerLikePointer(event.kind)) return false;
+    if (activeNote.images.isEmpty) return false;
+
+    final showPaste = ImageManipulationHelper.hasClipboardImage;
+    final pos = event.localPosition;
+
+    model.ImageData? hitImg;
+    var hitTarget = ImageHitTarget.none;
+
+    if (_selectedImageId != null) {
+      final selected = activeNote.images
+          .where((i) => i.id == _selectedImageId)
+          .firstOrNull;
+      if (selected != null) {
+        hitTarget = ImageTransformHit.hitTest(
+          selected,
+          pos,
+          selected: true,
+          showPaste: showPaste,
+        );
+        if (hitTarget != ImageHitTarget.none) {
+          hitImg = selected;
+        }
+      }
+    }
+
+    if (hitImg == null) {
+      for (final img in activeNote.images.reversed) {
+        final t = ImageTransformHit.hitTest(
+          img,
+          pos,
+          selected: img.id == _selectedImageId,
+          showPaste: showPaste,
+        );
+        if (t != ImageHitTarget.none) {
+          hitImg = img;
+          hitTarget = t;
+          break;
+        }
+      }
+    }
+
+    if (hitImg == null) {
+      if (_selectedImageId != null) {
+        setState(() {
+          _selectedImageId = null;
+          _isManipulatingImage = false;
+          _imageDragTarget = null;
+          _imageDragId = null;
+        });
+        widget.onImageSelected?.call(null);
+      }
+      return false;
+    }
+
+    _isManipulatingImage = true;
+    _selectedImageId = hitImg.id;
+    setState(() {});
+    widget.onImageSelected?.call(hitImg);
+
+    if (ImageTransformHit.isMenu(hitTarget)) {
+      _runImageMenuAction(
+        ImageTransformHit.menuAction(hitTarget)!,
+        hitImg,
+        activeNote,
+      );
+      return true;
+    }
+
+    _imageDragTarget = hitTarget == ImageHitTarget.none
+        ? ImageHitTarget.body
+        : hitTarget;
+    _imageDragId = hitImg.id;
+    _imageDragLast = pos;
+    return true;
+  }
+
+  bool _handleImagePointerMove(
+    PointerEvent event,
+    model.InknoteModel activeNote,
+  ) {
+    if (_imageDragTarget == null ||
+        _imageDragId == null ||
+        _imageDragLast == null) {
+      return false;
+    }
+    if (!_isFingerLikePointer(event.kind)) return false;
+
+    final img = activeNote.images
+        .where((i) => i.id == _imageDragId)
+        .firstOrNull;
+    if (img == null) return true;
+
+    ImageTransformHit.applyDrag(
+      img,
+      _imageDragTarget!,
+      _imageDragLast!,
+      event.localPosition,
+    );
+    _imageDragLast = event.localPosition;
+    setState(() {});
+    return true;
+  }
+
+  bool _handleImagePointerUp(
+    PointerEvent event,
+    model.InknoteModel activeNote,
+  ) {
+    if (_imageDragTarget == null) return false;
+    _imageDragTarget = null;
+    _imageDragId = null;
+    _imageDragLast = null;
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+    return true;
+  }
+
+  void _runImageMenuAction(
+    String action,
+    model.ImageData image,
+    model.InknoteModel activeNote,
+  ) {
+    switch (action) {
+      case 'copy':
+        ImageManipulationHelper.copyImage(image);
+        if (mounted) {
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(const SnackBar(content: Text('Görsel kopyalandı')));
+        }
+        widget.onImageAction?.call(action, image);
+        setState(() {});
+        break;
+      case 'cut':
+        ImageManipulationHelper.copyImage(image);
+        _removeImage(image, activeNote);
+        widget.onImageAction?.call(action, image);
+        break;
+      case 'paste':
+        final pasted = ImageManipulationHelper.pasteImage(
+          Offset(image.x + 24, image.y + 24),
+        );
+        if (pasted != null) {
+          setState(() {
+            activeNote.images.add(pasted);
+            _selectedImageId = pasted.id;
+            _isManipulatingImage = true;
+          });
+          ref.read(notesProvider.notifier).updateNote(activeNote);
+          widget.onImageSelected?.call(pasted);
+        }
+        widget.onImageAction?.call(action, image);
+        break;
+      case 'delete':
+        _removeImage(image, activeNote);
+        widget.onImageAction?.call(action, image);
+        break;
+      case 'crop':
+        // Dialog açmak yerine doğrudan tuval üzerinde kırpma moduna geç
+        setState(() {
+          _cropImageId = image.id;
+          _inPlaceCropRect = Rect.fromLTWH(0, 0, image.width, image.height);
+          _selectedImageId =
+              null; // Seçim halkalarını gizle, crop overlay göster
+          _isManipulatingImage = false;
+        });
+        // onImageAction ÇAĞRILMAZ; canvas_screen'de crop handler yok artık
+        break;
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // In-place kırpma
+  // ── Listener tabanlı kırpma köşesi etkileşimi ─────────────────────────────
+  //
+  // Bu metodlar GestureDetector yerine raw Listener olaylarını kullanır.
+  // Böylece üst katmandaki Drawing Layer veya InteractiveViewer ile
+  // hiçbir gesture çakışması yaşanmaz.
+  //
+  // Koordinat sistemi: event.localPosition = canvas koordinatı (0-800 arası)
+  // Resim-yerel koordinat: img.x/y ve rotasyon dönüşümüyle hesaplanır.
+
+  static const List<Alignment> _kCropHandles = [
+    Alignment.topLeft,
+    Alignment.topCenter,
+    Alignment.topRight,
+    Alignment.centerLeft,
+    Alignment.centerRight,
+    Alignment.bottomLeft,
+    Alignment.bottomCenter,
+    Alignment.bottomRight,
+  ];
+
+  /// Kırpma köşesi isabet testi. Canvas koordinatı → resim-yerel koordinat.
+  /// Döndürülen Alignment: hangi köşeye dokunuldu (null = hiçbiri).
+  Alignment? _cropHitTest(model.ImageData img, Offset canvasPos) {
+    if (_inPlaceCropRect == null) return null;
+    final local = ImageTransformHit.toLocal(img, canvasPos);
+    const hitRadius = 50.0; // Geniş dokunma hedefi (parmak için ~10mm)
+
+    Alignment? nearest;
+    double nearestDist = hitRadius;
+
+    for (final align in _kCropHandles) {
+      final cx =
+          _inPlaceCropRect!.left + (align.x + 1) / 2 * _inPlaceCropRect!.width;
+      final cy =
+          _inPlaceCropRect!.top + (align.y + 1) / 2 * _inPlaceCropRect!.height;
+      final d = (local - Offset(cx, cy)).distance;
+      if (d < nearestDist) {
+        nearestDist = d;
+        nearest = align;
+      }
+    }
+    return nearest;
+  }
+
+  /// Pointer aşağı: hangi köşeye basıldığını belirle, sürüklemeye hazırla.
+  void _handleCropPointerDown(
+    PointerEvent event,
+    model.InknoteModel activeNote,
+  ) {
+    if (_cropImageId == null || _inPlaceCropRect == null) return;
+    final img = activeNote.images
+        .where((i) => i.id == _cropImageId)
+        .firstOrNull;
+    if (img == null) return;
+
+    final hit = _cropHitTest(img, event.localPosition);
+    if (hit != null) {
+      // setState gerekmez; onPointerMove'da gerçek güncelleme olacak
+      _activeCropHandle = hit;
+      _cropDragLastCanvas = event.localPosition;
+    }
+    // Handle bulunamasada return void: çizimi zaten engelliyoruz (caller'da return)
+  }
+
+  /// Pointer hareketi: aktif köşeyi sürükle, crop rect'i güncelle.
+  void _handleCropPointerMove(
+    PointerEvent event,
+    model.InknoteModel activeNote,
+  ) {
+    if (_activeCropHandle == null || _cropDragLastCanvas == null) return;
+    if (_cropImageId == null || _inPlaceCropRect == null) return;
+
+    final img = activeNote.images
+        .where((i) => i.id == _cropImageId)
+        .firstOrNull;
+    if (img == null) return;
+
+    final prev = _cropDragLastCanvas!;
+    final curr = event.localPosition;
+    final dx = curr.dx - prev.dx;
+    final dy = curr.dy - prev.dy;
+
+    // Canvas delta'yı resim-yerel delta'ya çevir (ters rotasyon uygula)
+    final c = math.cos(-img.rotation);
+    final sn = math.sin(-img.rotation);
+    final localDx = dx * c - dy * sn;
+    final localDy = dx * sn + dy * c;
+
+    _cropDragLastCanvas = curr;
+
+    final align = _activeCropHandle!;
+    var l = _inPlaceCropRect!.left;
+    var t = _inPlaceCropRect!.top;
+    var r = _inPlaceCropRect!.right;
+    var b = _inPlaceCropRect!.bottom;
+
+    // Sadece ilgili kenarı taşı
+    if (align.x < 0) l += localDx;
+    if (align.x > 0) r += localDx;
+    if (align.y < 0) t += localDy;
+    if (align.y > 0) b += localDy;
+
+    // Sınır koruması
+    const minCrop = 40.0;
+    l = l.clamp(0.0, img.width - minCrop);
+    t = t.clamp(0.0, img.height - minCrop);
+    r = r.clamp(l + minCrop, img.width.toDouble());
+    b = b.clamp(t + minCrop, img.height.toDouble());
+
+    // Anlık güncelleme → setState ile gerçek zamanlı render
+    setState(() {
+      _inPlaceCropRect = Rect.fromLTRB(l, t, r, b);
+    });
+  }
+
+  /// Pointer yukarı: sürüklemeyi bitir.
+  void _handleCropPointerUp(PointerEvent event) {
+    if (_activeCropHandle != null || _cropDragLastCanvas != null) {
+      _activeCropHandle = null;
+      _cropDragLastCanvas = null;
+      // setState gerekmez; görsel zaten doğru durumda
+    }
+  }
+
+  // ------------------------------------------------------------------
+
+  Widget _buildInPlaceCropOverlay(model.InknoteModel activeNote) {
+    final img = activeNote.images
+        .where((i) => i.id == _cropImageId)
+        .firstOrNull;
+    if (img == null || _inPlaceCropRect == null) return const SizedBox.shrink();
+
+    return Positioned(
+      left: img.x,
+      top: img.y,
+      // IgnorePointer: overlay sadece görsel. Tüm etkileşim Listener üzerinden.
+      // GestureDetector çakışmasını tamamen önler.
+      child: IgnorePointer(
+        child: Transform.rotate(
+          angle: img.rotation,
+          alignment: Alignment.center,
+          child: InPlaceCropOverlay(
+            imageSize: Size(img.width, img.height),
+            cropRect: _inPlaceCropRect!,
+            onCropChanged: (_) {}, // no-op: parent Listener üzerinden günceller
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _confirmInPlaceCrop(model.InknoteModel activeNote) async {
+    final img = activeNote.images
+        .where((i) => i.id == _cropImageId)
+        .firstOrNull;
+    if (img == null || _inPlaceCropRect == null) {
+      _cancelInPlaceCrop();
+      return;
+    }
+
+    final cropRect = _inPlaceCropRect!;
+    setState(() {
+      _cropImageId = null;
+      _inPlaceCropRect = null;
+      _activeCropHandle = null;
+      _cropDragLastCanvas = null;
+    });
+
+    try {
+      final newPath = await ImageManipulationHelper.cropImageFile(
+        img.path,
+        cropRect,
+        Size(img.width, img.height),
+      );
+      // Kırpma sonrası resmin tuval konumunu güncelle (sol/üst kenardan kırpıldıysa kayma)
+      img.x +=
+          cropRect.left * math.cos(img.rotation) -
+          cropRect.top * math.sin(img.rotation);
+      img.y +=
+          cropRect.left * math.sin(img.rotation) +
+          cropRect.top * math.cos(img.rotation);
+      img.path = newPath;
+      img.width = cropRect.width;
+      img.height = cropRect.height;
+      setState(() {});
+      ref.read(notesProvider.notifier).updateNote(activeNote);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Kırpma hatası: $e')));
+      }
+    }
+  }
+
+  void _cancelInPlaceCrop() {
+    setState(() {
+      _cropImageId = null;
+      _inPlaceCropRect = null;
+      _activeCropHandle = null;
+      _cropDragLastCanvas = null;
+    });
+  }
+
+  /// Verilen canvas koordinatına clipboard'daki görseli yapıştırır.
+  void _pasteAtCanvasPos(Offset canvasPos, model.InknoteModel activeNote) {
+    final pasted = ImageManipulationHelper.pasteImage(canvasPos);
+    if (pasted == null) return;
+    setState(() {
+      activeNote.images.add(pasted);
+      _selectedImageId = pasted.id;
+      _isManipulatingImage = true;
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+    widget.onImageSelected?.call(pasted);
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Görsel yapıştırıldı'),
+          duration: Duration(seconds: 1),
+        ),
+      );
+    }
+  }
+
+  /// Toolbar paste butonu için: clipboard'dan yapıştır (yukarı sağ bölgeye)
+  void _pasteFromClipboard(model.InknoteModel activeNote) {
+    final m = _transformationController.value;
+    final scale = m.entry(0, 0).clamp(0.1, 20.0);
+    final tx = m.entry(0, 3);
+    final ty = m.entry(1, 3);
+    final cx = (-tx + 200) / scale; // Soldan biraz içeride
+    final cy = (-ty + 200) / scale; // Üstten biraz içeride
+    _pasteAtCanvasPos(Offset(cx, cy), activeNote);
+  }
+
+  void _removeImage(model.ImageData image, model.InknoteModel activeNote) {
+    setState(() {
+      activeNote.images.removeWhere((i) => i.id == image.id);
+      if (_selectedImageId == image.id) {
+        _selectedImageId = null;
+        _isManipulatingImage = false;
+      }
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+    widget.onImageSelected?.call(null);
+  }
+
   void _onPointerDown(PointerEvent event, model.InknoteModel activeNote) {
     if (_multiTouchGesture) return;
     if (!_shouldDraw(event)) return;
@@ -1495,7 +1937,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     if (renderBox == null) return;
     final offset = renderBox.globalToLocal(event.position);
     final pressure = _normalizePressure(event);
-    final clampedX = offset.dx.clamp(0.0, 800.0);
+    final clampedX = offset.dx;
     final clampedY = offset.dy;
 
     // Determine color and size based on active mode
@@ -1546,7 +1988,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     if (renderBox == null) return;
     final offset = renderBox.globalToLocal(event.position);
     final pressure = _normalizePressure(event);
-    final clampedX = offset.dx.clamp(0.0, 800.0);
+    final clampedX = offset.dx;
     final clampedY = offset.dy;
 
     setState(() {
@@ -1612,12 +2054,17 @@ class StrokePainter extends CustomPainter {
   final Color backgroundColor;
   final bool hasPdf;
 
+  /// Küçük resim (thumbnail) modunda metnin görünür boyutu için çarpan.
+  /// Canvas: 1.0 (model değeri kullanılır). Thumbnail: 3.0 (canvas ile eşleşir).
+  final double textScale;
+
   StrokePainter({
     required this.strokes,
     this.texts,
     this.currentStroke,
     this.backgroundColor = Colors.white,
     this.hasPdf = false,
+    this.textScale = 1.0,
   });
 
   @override
@@ -1657,7 +2104,9 @@ class StrokePainter extends CustomPainter {
       style: TextStyle(
         fontFamily: 'Calibri',
         fontWeight: textData.isBold ? FontWeight.bold : FontWeight.normal,
-        fontSize: textData.fontSize,
+        // textScale=1.0 → canvas render (model boyutu).
+        // textScale=3.0 → thumbnail render (canvas ile eşdeğer görsel boyut).
+        fontSize: textData.fontSize * textScale,
         color: finalColor,
       ),
     );
@@ -1667,6 +2116,9 @@ class StrokePainter extends CustomPainter {
       textDirection: TextDirection.ltr,
     );
 
+    // maxWidth: tuvale bağlı — thumbnail'de 280, canvas'ta 800
+    // _paintText size parametresini almıyor; sabit 800 yerine yeterince büyük değer
+    // (metni gereksiz yerde sarmadan sarar). FittedBox zaten sınırın dışını kırpar.
     textPainter.layout(
       maxWidth: 800 - textData.x - 16 > 0 ? 800 - textData.x - 16 : 800,
     );

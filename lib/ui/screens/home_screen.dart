@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -48,6 +49,63 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   void dispose() {
     _searchController.dispose();
     super.dispose();
+  }
+
+  /// Seçili notlar için tek bir "Paylaş" menüsü: PDF veya not (metin) olarak.
+  Future<void> _showShareSheet(List<model.InknoteModel> notes) async {
+    if (notes.isEmpty) return;
+
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) {
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    notes.length == 1
+                        ? 'Paylaş'
+                        : '${notes.length} notu paylaş',
+                    style: Theme.of(sheetContext).textTheme.titleMedium,
+                  ),
+                ),
+              ),
+              ListTile(
+                leading: const Icon(
+                  Icons.picture_as_pdf_outlined,
+                  color: Colors.redAccent,
+                ),
+                title: const Text('PDF olarak paylaş'),
+                onTap: () => Navigator.pop(sheetContext, 'pdf'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.text_snippet_outlined),
+                title: const Text('Not olarak paylaş'),
+                subtitle: const Text('Metin olarak'),
+                onTap: () => Navigator.pop(sheetContext, 'text'),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+
+    if (choice == null || !mounted) return;
+
+    for (final note in notes) {
+      if (!mounted) break;
+      if (choice == 'pdf') {
+        await InknoteModelPdfExporter.showExportDialog(context, note);
+      } else {
+        await InknoteModelPdfExporter.exportNoteToText(note);
+      }
+    }
+    if (mounted) setState(() => _selectedNotes.clear());
   }
 
   @override
@@ -116,28 +174,16 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               ),
               actions: [
                 IconButton(
-                  icon: const Icon(Icons.picture_as_pdf),
-                  tooltip: 'Toplu PDF Paylaş',
-                  onPressed: () async {
-                    for (final id in _selectedNotes) {
-                      final note = allNotes.firstWhere((n) => n.id == id);
-                      await InknoteModelPdfExporter.showExportDialog(
-                        context,
-                        note,
-                      );
-                    }
-                    setState(() => _selectedNotes.clear());
-                  },
-                ),
-                IconButton(
-                  icon: const Icon(Icons.text_snippet),
-                  tooltip: 'Toplu Metin Paylaş',
-                  onPressed: () async {
-                    for (final id in _selectedNotes) {
-                      final note = allNotes.firstWhere((n) => n.id == id);
-                      await InknoteModelPdfExporter.exportNoteToText(note);
-                    }
-                    setState(() => _selectedNotes.clear());
+                  icon: Transform.rotate(
+                    angle: math.pi, // 180° tersine — paylaş yönü
+                    child: const Icon(Icons.reply),
+                  ),
+                  tooltip: 'Paylaş',
+                  onPressed: () {
+                    final selected = allNotes
+                        .where((n) => _selectedNotes.contains(n.id))
+                        .toList();
+                    _showShareSheet(selected);
                   },
                 ),
                 IconButton(
@@ -160,7 +206,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   tooltip: 'Cloud Sync',
                   onPressed: syncState.state == SyncState.syncing
                       ? null
-                      : () => ref.read(syncStateProvider.notifier).sync(),
+                      : () => ref
+                            .read(syncStateProvider.notifier)
+                            .sync(full: true),
                 ),
                 PopupMenuButton<String>(
                   icon: const Icon(Icons.add),
@@ -504,10 +552,11 @@ class _NoteCardState extends State<_NoteCard> {
                       child: IgnorePointer(
                         child: LayoutBuilder(
                           builder: (context, constraints) {
-                            final canvasWidth =
-                                MediaQuery.of(context).size.width > 800
-                                ? 800.0
-                                : MediaQuery.of(context).size.width;
+                            // Önizleme için küçük sanal tuval (280px).
+                            // Asıl tuval 800px'dir; 280px kullanmak içeriği
+                            // yaklaştırır (zoom in), böylece metin ve çizimler
+                            // küçük kartta Samsung Notes gibi belirgin görünür.
+                            const thumbCanvas = 280.0;
 
                             // PDF thumbnail preview
                             if (note.pdfPath != null && _pdfThumbnail != null) {
@@ -515,8 +564,8 @@ class _NoteCardState extends State<_NoteCard> {
                                 fit: BoxFit.cover,
                                 alignment: Alignment.topCenter,
                                 child: SizedBox(
-                                  width: canvasWidth,
-                                  height: canvasWidth,
+                                  width: thumbCanvas,
+                                  height: thumbCanvas,
                                   child: Stack(
                                     children: [
                                       // PDF background
@@ -537,6 +586,7 @@ class _NoteCardState extends State<_NoteCard> {
                                               currentStroke: null,
                                               backgroundColor: Colors.white,
                                               hasPdf: true,
+                                              textScale: 3.0,
                                             ),
                                           ),
                                         ),
@@ -581,8 +631,8 @@ class _NoteCardState extends State<_NoteCard> {
                                 fit: BoxFit.cover,
                                 alignment: Alignment.topCenter,
                                 child: SizedBox(
-                                  width: canvasWidth,
-                                  height: canvasWidth,
+                                  width: thumbCanvas,
+                                  height: thumbCanvas,
                                   child: Stack(
                                     children: [
                                       Positioned.fill(
@@ -603,6 +653,7 @@ class _NoteCardState extends State<_NoteCard> {
                                               backgroundColor:
                                                   Colors.transparent,
                                               hasPdf: true,
+                                              textScale: 3.0,
                                             ),
                                           ),
                                         ),
@@ -617,9 +668,8 @@ class _NoteCardState extends State<_NoteCard> {
                               fit: BoxFit.cover,
                               alignment: Alignment.topCenter,
                               child: SizedBox(
-                                width: canvasWidth,
-                                height:
-                                    canvasWidth, // Square aspect ratio for the top portion
+                                width: thumbCanvas,
+                                height: thumbCanvas,
                                 child: CustomPaint(
                                   painter: StrokePainter(
                                     strokes: note.strokes,
@@ -629,6 +679,7 @@ class _NoteCardState extends State<_NoteCard> {
                                         theme.brightness == Brightness.dark
                                         ? Colors.black
                                         : Colors.white,
+                                    textScale: 3.0,
                                   ),
                                 ),
                               ),

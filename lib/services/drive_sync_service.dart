@@ -1,6 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
+import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:googleapis/drive/v3.dart' as drive;
 import 'package:googleapis_auth/auth_io.dart';
@@ -10,6 +13,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../data/models/inknote_model.dart';
+import 'inknote_manager.dart';
 
 class GoogleAuthClient extends http.BaseClient {
   final Future<Map<String, String>> Function() _headersProvider;
@@ -31,49 +35,260 @@ class GoogleAuthClient extends http.BaseClient {
   }
 }
 
+/// Bir senkronizasyon turunun sonucu. Yalnızca UI'ın yeniden yüklemesi
+/// gereken notları içerir.
+class SyncResult {
+  /// Uzaktan indirilen / güncellenen not id'leri.
+  final Set<String> changed;
+
+  /// Başka bir cihazda kalıcı silindiği için yerelden kaldırılan not id'leri.
+  final Set<String> removed;
+
+  /// Drive'a gönderilen not sayısı.
+  final int pushed;
+
+  const SyncResult({
+    this.changed = const <String>{},
+    this.removed = const <String>{},
+    this.pushed = 0,
+  });
+
+  bool get hasRemoteChanges => changed.isNotEmpty || removed.isNotEmpty;
+}
+
+/// Kalıcı silinecek bir not ve Drive'dan da kaldırılacak asset dosyaları.
+class NoteDeletion {
+  final String noteId;
+  final List<String> assetNames;
+
+  const NoteDeletion(this.noteId, [this.assetNames = const <String>[]]);
+}
+
+/// Yerel senkronizasyon durumu (drive_sync_metadata.json).
+class _SyncMeta {
+  /// Drive Changes API başlangıç belirteci.
+  String? changeToken;
+
+  /// noteId -> Drive dosya id'si
+  Map<String, String> noteFileIds = {};
+
+  /// noteId -> son başarılı senkronizasyondaki içerik MD5'i
+  Map<String, String> noteMd5 = {};
+
+  /// asset dosya adı -> Drive dosya id'si
+  Map<String, String> assetFileIds = {};
+
+  /// Drive'a gönderilmesi gereken (yerelde değişmiş) notlar.
+  Set<String> dirty = {};
+
+  /// Drive'dan silinmesi gereken notlar (noteId -> asset adları).
+  Map<String, List<String>> pendingDeletions = {};
+
+  /// Eski (v1) biçimden okunan, daha önce eşitlenmiş not id'leri.
+  Set<String> legacySynced = {};
+
+  Map<String, dynamic> toJson() => {
+    'v': 2,
+    'changeToken': changeToken,
+    'noteFileIds': noteFileIds,
+    'noteMd5': noteMd5,
+    'assetFileIds': assetFileIds,
+    'dirty': dirty.toList(),
+    'pendingDeletions': pendingDeletions,
+  };
+
+  static _SyncMeta fromJson(Map<String, dynamic> json) {
+    final meta = _SyncMeta();
+    if (json['v'] == 2) {
+      meta.changeToken = json['changeToken'] as String?;
+      meta.noteFileIds = Map<String, String>.from(
+        (json['noteFileIds'] as Map?) ?? const {},
+      );
+      meta.noteMd5 = Map<String, String>.from(
+        (json['noteMd5'] as Map?) ?? const {},
+      );
+      meta.assetFileIds = Map<String, String>.from(
+        (json['assetFileIds'] as Map?) ?? const {},
+      );
+      meta.dirty = Set<String>.from((json['dirty'] as List?) ?? const []);
+      final pending = json['pendingDeletions'];
+      if (pending is Map) {
+        pending.forEach((key, value) {
+          meta.pendingDeletions[key as String] = List<String>.from(
+            (value as List?) ?? const [],
+          );
+        });
+      }
+    } else {
+      // v1: { syncedFiles: ["123.inknote"], pendingDeletions: ["123"] }
+      final synced = (json['syncedFiles'] as List?) ?? const [];
+      for (final name in synced) {
+        final s = name as String;
+        meta.legacySynced.add(
+          s.endsWith('.inknote') ? s.substring(0, s.length - 8) : s,
+        );
+      }
+      final pending = json['pendingDeletions'];
+      if (pending is List) {
+        for (final id in pending) {
+          meta.pendingDeletions[id as String] = <String>[];
+        }
+      }
+    }
+    return meta;
+  }
+}
+
+/// Aynı anda yalnızca bir senkronizasyon işlemi çalışsın diye kuyruklar.
+class _Mutex {
+  Future<void> _tail = Future<void>.value();
+
+  Future<T> run<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    final previous = _tail;
+    _tail = completer.future.then<void>((_) {}, onError: (_) {});
+    previous.then((_) async {
+      try {
+        completer.complete(await action());
+      } catch (e, st) {
+        completer.completeError(e, st);
+      }
+    });
+    return completer.future;
+  }
+}
+
+/// Google Drive senkronizasyonu.
+///
+/// Çalışma şekli:
+///  * Yerelde değişen notlar "dirty" işaretlenir ve tek tek Drive'a yüklenir.
+///  * Diğer cihazlardaki değişiklikler, Drive **Changes API** ile yalnızca
+///    "son sorgudan beri ne değişti" bilgisi çekilerek alınır. Bir sorgu
+///    tek istektir ve değişiklik yoksa çok küçük bir yanıt döner; bu yüzden
+///    birkaç saniyede bir sorgulamak API kotasını zorlamaz.
+///  * Not içindeki resim / PDF dosyaları (note_assets) ayrı Drive dosyaları
+///    olarak bir kez yüklenir ve diğer cihaz not gelirken indirir.
+///  * Çakışma: iki tarafta da değişiklik varsa notun `updatedAt` değeri yeni
+///    olan kazanır.
 class DriveSyncService {
+  static const String _folderName = 'Inkflow Notes';
+  static const String _noteExt = '.inknote';
+  static const String _assetPrefix = 'asset_';
+  static const List<String> _scopes = [
+    drive.DriveApi.driveAppdataScope,
+    drive.DriveApi.driveFileScope,
+  ];
+
   http.Client? _httpClient;
   drive.DriveApi? _driveApi;
   String? _appFolderId;
-  final gsi.GoogleSignIn _googleSignIn = gsi.GoogleSignIn(
-    scopes: [drive.DriveApi.driveAppdataScope, drive.DriveApi.driveFileScope],
-  );
+  final gsi.GoogleSignIn _googleSignIn = gsi.GoogleSignIn(scopes: _scopes);
+  gsi.GoogleSignInAccount? _androidAccount;
+  String? _windowsRefreshToken;
 
-  Set<String> _syncedFiles = {};
-  Set<String> _pendingDeletions = {};
-  bool _metadataLoaded = false;
+  final _Mutex _mutex = _Mutex();
+  final math.Random _rng = math.Random();
+
+  _SyncMeta _meta = _SyncMeta();
+  bool _metaLoaded = false;
+  Future<void> _saveChain = Future<void>.value();
+
+  /// markDirty çağrıları için sayaç: yükleme sırasında not tekrar değişirse
+  /// "dirty" işaretinin yanlışlıkla silinmesini önler.
+  final Map<String, int> _dirtyStamp = {};
+  int _stampCounter = 0;
+
+  final Set<String> _changedAcc = {};
+  final Set<String> _removedAcc = {};
 
   bool get isSignedIn => _httpClient != null;
+
+  drive.DriveApi get _api => _driveApi!;
+
+  // ------------------------------------------------------------------
+  // Yerel yardımcılar
+  // ------------------------------------------------------------------
 
   Future<File> _getMetadataFile() async {
     final appDir = await getApplicationDocumentsDirectory();
     return File(p.join(appDir.path, 'drive_sync_metadata.json'));
   }
 
-  Future<void> _loadMetadata() async {
-    if (_metadataLoaded) return;
+  Future<Directory> _notesDir() async {
+    final appDir = await getApplicationDocumentsDirectory();
+    final dir = Directory(p.join(appDir.path, 'inknotes'));
+    if (!await dir.exists()) await dir.create(recursive: true);
+    return dir;
+  }
+
+  Future<Directory> _assetsDir() async {
+    final dir = Directory(await InknoteManager.assetsDirPath());
+    if (!await dir.exists()) await dir.create(recursive: true);
+    return dir;
+  }
+
+  Future<void>? _metaLoadFuture;
+
+  /// Durum dosyası bir kez ve tek okumayla yüklenir (eşzamanlı çağrılar aynı
+  /// yüklemeyi bekler; aksi halde geç biten okuma yeni değişiklikleri ezerdi).
+  Future<void> _loadMeta() => _metaLoadFuture ??= _readMeta();
+
+  Future<void> _readMeta() async {
+    if (_metaLoaded) return;
     try {
       final file = await _getMetadataFile();
       if (await file.exists()) {
-        final content = await file.readAsString();
-        final data = jsonDecode(content) as Map<String, dynamic>;
-        _syncedFiles = Set<String>.from(data['syncedFiles'] ?? []);
-        _pendingDeletions = Set<String>.from(data['pendingDeletions'] ?? []);
+        final data = jsonDecode(await file.readAsString());
+        if (data is Map<String, dynamic>) {
+          _meta = _SyncMeta.fromJson(data);
+        }
       }
-    } catch (_) {}
-    _metadataLoaded = true;
+    } catch (_) {
+      _meta = _SyncMeta();
+    }
+    _metaLoaded = true;
   }
 
-  Future<void> _saveMetadata() async {
+  Future<void> _saveMeta() {
+    final data = jsonEncode(_meta.toJson()); // anlık görüntü
+    _saveChain = _saveChain.then((_) async {
+      try {
+        final file = await _getMetadataFile();
+        await file.writeAsString(data, flush: true);
+      } catch (_) {}
+    });
+    return _saveChain;
+  }
+
+  Future<String> _md5Of(File file) async {
+    final digest = await md5.bind(file.openRead()).first;
+    return digest.toString();
+  }
+
+  Future<void> _replaceFile(File tmp, File dest) async {
     try {
-      final file = await _getMetadataFile();
-      final data = {
-        'syncedFiles': _syncedFiles.toList(),
-        'pendingDeletions': _pendingDeletions.toList(),
-      };
-      await file.writeAsString(jsonEncode(data));
+      await tmp.rename(dest.path);
+    } catch (_) {
+      await tmp.copy(dest.path);
+      try {
+        await tmp.delete();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _deleteQuietly(File file) async {
+    try {
+      if (await file.exists()) await file.delete();
     } catch (_) {}
   }
+
+  /// Drive sorgu (q) metni için kaçış.
+  String _q(String value) =>
+      value.replaceAll(r'\', r'\\').replaceAll("'", r"\'");
+
+  // ------------------------------------------------------------------
+  // Kimlik doğrulama
+  // ------------------------------------------------------------------
 
   Future<bool> get hasStoredToken async {
     if (!Platform.isWindows) {
@@ -123,12 +338,40 @@ class DriveSyncService {
       }
 
       final signedInAccount = account;
+      _androidAccount = signedInAccount;
       _httpClient = GoogleAuthClient(() => signedInAccount.authHeaders);
     }
 
     if (_httpClient != null) {
       _driveApi = drive.DriveApi(_httpClient!);
-      await _initializeFolder();
+      try {
+        await _initializeFolder();
+      } catch (_) {
+        // Klasör bulunamadıysa oturumu geçersiz say; sonraki denemede yeniden dener.
+        _httpClient?.close();
+        _httpClient = null;
+        _driveApi = null;
+        _appFolderId = null;
+        rethrow;
+      }
+    }
+  }
+
+  Future<void> _saveWindowsToken(AccessCredentials credentials) async {
+    try {
+      final appDir = await getApplicationDocumentsDirectory();
+      final tokenFile = File(p.join(appDir.path, 'google_token.json'));
+      final refresh = credentials.refreshToken ?? _windowsRefreshToken;
+      _windowsRefreshToken = refresh;
+      await tokenFile.writeAsString(
+        jsonEncode({
+          'access_token': credentials.accessToken.data,
+          'refresh_token': refresh,
+          'expiry': credentials.accessToken.expiry.toIso8601String(),
+        }),
+      );
+    } catch (_) {
+      // Ignore save error
     }
   }
 
@@ -138,19 +381,26 @@ class DriveSyncService {
   ) async {
     final appDir = await getApplicationDocumentsDirectory();
     final tokenFile = File(p.join(appDir.path, 'google_token.json'));
+    final authClientId = ClientId(clientId, clientSecret);
 
     if (await tokenFile.exists()) {
       try {
         final tokenStr = await tokenFile.readAsString();
         final tokenData = jsonDecode(tokenStr);
         final expiry = DateTime.parse(tokenData['expiry']);
+        _windowsRefreshToken = tokenData['refresh_token'] as String?;
         final credentials = AccessCredentials(
           AccessToken('Bearer', tokenData['access_token'], expiry),
           tokenData['refresh_token'],
-          [drive.DriveApi.driveAppdataScope, drive.DriveApi.driveFileScope],
+          _scopes,
         );
-        final authClientId = ClientId(clientId, clientSecret);
-        return autoRefreshingClient(authClientId, credentials, http.Client());
+        final client = autoRefreshingClient(
+          authClientId,
+          credentials,
+          http.Client(),
+        );
+        client.credentialUpdates.listen(_saveWindowsToken);
+        return client;
       } catch (e) {
         // Token corrupted or invalid, proceed to login
       }
@@ -166,6 +416,9 @@ class DriveSyncService {
       'scope':
           'https://www.googleapis.com/auth/drive.appdata https://www.googleapis.com/auth/drive.file',
       'access_type': 'offline',
+      // Her girişte refresh_token dönmesi için gerekli; aksi halde token
+      // 1 saat sonra yenilenemez ve Windows tarafı sessizce senkronu bırakır.
+      'prompt': 'consent',
     });
 
     if (await canLaunchUrl(authUrl)) {
@@ -208,6 +461,7 @@ class DriveSyncService {
 
     final tokenData = jsonDecode(tokenResponse.body);
     final accessToken = tokenData['access_token'];
+    _windowsRefreshToken = tokenData['refresh_token'] as String?;
 
     // expiry is usually 3600 seconds
     final expiry = DateTime.now().toUtc().add(
@@ -216,7 +470,7 @@ class DriveSyncService {
     final credentials = AccessCredentials(
       AccessToken('Bearer', accessToken, expiry),
       tokenData['refresh_token'],
-      [drive.DriveApi.driveAppdataScope, drive.DriveApi.driveFileScope],
+      _scopes,
     );
 
     try {
@@ -230,8 +484,13 @@ class DriveSyncService {
       // Ignore save error
     }
 
-    final authClientId = ClientId(clientId, clientSecret);
-    return autoRefreshingClient(authClientId, credentials, http.Client());
+    final client = autoRefreshingClient(
+      authClientId,
+      credentials,
+      http.Client(),
+    );
+    client.credentialUpdates.listen(_saveWindowsToken);
+    return client;
   }
 
   Future<void> signOut() async {
@@ -249,9 +508,14 @@ class DriveSyncService {
     _httpClient = null;
     _driveApi = null;
     _appFolderId = null;
-    _syncedFiles.clear();
-    _pendingDeletions.clear();
-    _metadataLoaded = false;
+    _androidAccount = null;
+    _windowsRefreshToken = null;
+    _meta = _SyncMeta();
+    _metaLoaded = false;
+    _metaLoadFuture = null;
+    _dirtyStamp.clear();
+    _changedAcc.clear();
+    _removedAcc.clear();
     try {
       final metaFile = await _getMetadataFile();
       if (await metaFile.exists()) await metaFile.delete();
@@ -262,235 +526,861 @@ class DriveSyncService {
     if (_driveApi == null) return;
 
     final query =
-        "mimeType='application/vnd.google-apps.folder' and name='Inkflow Notes' and trashed=false";
-    final fileList = await _driveApi!.files.list(q: query, spaces: 'drive');
+        "mimeType='application/vnd.google-apps.folder' and name='$_folderName' and trashed=false";
+    final fileList = await _withRetry(
+      () => _api.files.list(
+        q: query,
+        spaces: 'drive',
+        orderBy: 'createdTime',
+        $fields: 'files(id,name)',
+      ),
+    );
 
     if (fileList.files != null && fileList.files!.isNotEmpty) {
+      // Birden fazla varsa (iki cihaz aynı anda oluşturduysa) en eskisi seçilir;
+      // iki cihaz da aynı klasörü seçer.
       _appFolderId = fileList.files!.first.id;
     } else {
       final folder = drive.File()
-        ..name = 'Inkflow Notes'
+        ..name = _folderName
         ..mimeType = 'application/vnd.google-apps.folder';
 
-      final createdFolder = await _driveApi!.files.create(folder);
+      final createdFolder = await _withRetry(
+        () => _api.files.create(folder, $fields: 'id'),
+      );
       _appFolderId = createdFolder.id;
     }
   }
 
-  /// Notu yerel senkronizasyon listesinden ve Google Drive'dan kalıcı olarak siler
-  Future<void> deleteNote(String noteId) async {
-    await _loadMetadata();
-    final fileName = '$noteId.inknote';
-    _syncedFiles.remove(fileName);
-    _pendingDeletions.add(noteId);
-    await _saveMetadata();
+  // ------------------------------------------------------------------
+  // Hata yönetimi / yeniden deneme
+  // ------------------------------------------------------------------
 
-    if (_driveApi != null && _appFolderId != null) {
-      try {
-        await _deleteRemoteFilesByNoteId(noteId);
-        _pendingDeletions.remove(noteId);
-        await _saveMetadata();
-      } catch (e) {
-        // Ağ hatası veya oturum sorunu durumunda bir sonraki syncNotes döngüsünde silinecektir
+  bool _isTransient(Object e) {
+    if (e is drive.DetailedApiRequestError) {
+      final status = e.status ?? 0;
+      if (status == 429 || status >= 500) return true;
+      if (status == 403) {
+        final message = (e.message ?? '').toLowerCase();
+        return message.contains('rate limit');
       }
+      return false;
     }
+    return e is SocketException ||
+        e is TimeoutException ||
+        e is HandshakeException ||
+        e is http.ClientException;
   }
 
-  Future<void> _deleteRemoteFilesByNoteId(String noteId) async {
-    if (_driveApi == null || _appFolderId == null) return;
-    final fileName = '$noteId.inknote';
-    final query =
-        "'$_appFolderId' in parents and name='$fileName' and trashed=false";
-    final fileList = await _driveApi!.files.list(
-      q: query,
-      spaces: 'drive',
-      $fields: 'files(id, name)',
-    );
-    final remoteFiles = fileList.files ?? [];
-    for (final remoteFile in remoteFiles) {
-      if (remoteFile.id != null) {
-        await _withRetry(() async {
-          await _driveApi!.files.delete(remoteFile.id!);
-        });
-      }
-    }
+  Future<void> _onUnauthorized() async {
+    if (Platform.isWindows) return; // autoRefreshingClient yeniler
+    try {
+      final account = _googleSignIn.currentUser ?? _androidAccount;
+      await account?.clearAuthCache();
+    } catch (_) {}
   }
 
-  /// Senkronizasyon Döngüsü
-  Future<void> syncNotes(List<InknoteModel> localNotes) async {
-    if (_driveApi == null || _appFolderId == null) {
-      throw Exception("Lütfen önce Google Drive'a giriş yapın.");
-    }
-
-    await _loadMetadata();
-
-    final appDir = await getApplicationDocumentsDirectory();
-    final inknoteDir = Directory(p.join(appDir.path, 'inknotes'));
-    if (!await inknoteDir.exists()) {
-      await inknoteDir.create(recursive: true);
-    }
-
-    // 0. Bekleyen silmeleri gerçekleştir (offline iken silinen notlar)
-    final pendingDeletionsCopy = Set<String>.from(_pendingDeletions);
-    for (final noteId in pendingDeletionsCopy) {
-      try {
-        await _deleteRemoteFilesByNoteId(noteId);
-        _pendingDeletions.remove(noteId);
-      } catch (_) {
-        // Sonraki denemeye bırak
-      }
-    }
-    await _saveMetadata();
-
-    // 1. Uzaktaki dosyaları çek
-    final query = "'$_appFolderId' in parents and trashed=false";
-    final fileList = await _driveApi!.files.list(
-      q: query,
-      spaces: 'drive',
-      $fields: 'files(id, name, modifiedTime)',
-    );
-    final remoteFiles = fileList.files ?? [];
-
-    // Yerel dosyaları haritalandır
-    final localFilesMap = <String, File>{};
-    for (final entity in inknoteDir.listSync()) {
-      if (entity is File && entity.path.endsWith('.inknote')) {
-        localFilesMap[p.basename(entity.path)] = entity;
-      }
-    }
-
-    // 2. Karşılaştır ve İndir
-    for (final remoteFile in remoteFiles) {
-      final fileName = remoteFile.name;
-      if (fileName == null) continue;
-
-      final noteId = fileName.endsWith('.inknote')
-          ? fileName.substring(0, fileName.length - '.inknote'.length)
-          : fileName;
-
-      // Eğer bu dosya yerelde kalıcı olarak silinmişse Drive'dan da sil ve indirme!
-      if (_pendingDeletions.contains(noteId)) {
-        try {
-          if (remoteFile.id != null) {
-            await _driveApi!.files.delete(remoteFile.id!);
-          }
-        } catch (_) {}
-        continue;
-      }
-
-      final localFile = localFilesMap[fileName];
-      bool shouldDownload = false;
-
-      if (localFile == null) {
-        shouldDownload = true;
-      } else {
-        final remoteModTime = remoteFile.modifiedTime;
-        final localModTime = localFile.lastModifiedSync();
-        if (remoteModTime != null &&
-            remoteModTime.difference(localModTime.toUtc()).inSeconds > 5) {
-          shouldDownload = true;
-        }
-      }
-
-      if (shouldDownload) {
-        await _downloadFile(remoteFile.id!, fileName, inknoteDir.path);
-      }
-      _syncedFiles.add(fileName);
-    }
-
-    // 3. Karşılaştır ve Yükle / Başka cihazda silinmiş olanları yerelden kaldır
-    for (final localEntry in localFilesMap.entries) {
-      final fileName = localEntry.key;
-      final localFile = localEntry.value;
-
-      final remoteMatch = remoteFiles.where((f) => f.name == fileName).toList();
-
-      if (remoteMatch.isEmpty) {
-        if (_syncedFiles.contains(fileName)) {
-          // Bu dosya daha önce Drive ile eşitlenmişti ancak artık Drive'da yok!
-          // Başka bir cihazdan veya web'den kalıcı silinmiş demektir, yerelden de siliyoruz.
-          try {
-            await localFile.delete();
-          } catch (_) {}
-          _syncedFiles.remove(fileName);
-        } else {
-          // Yerelde yeni oluşturulmuş not, Drive'a yükle.
-          await _uploadFile(localFile, null);
-          _syncedFiles.add(fileName);
-        }
-      } else {
-        final remoteFile = remoteMatch.first;
-        final existingRemoteId = remoteFile.id;
-        final remoteModTime = remoteFile.modifiedTime;
-        final localModTime = localFile.lastModifiedSync().toUtc();
-
-        if (remoteModTime != null &&
-            localModTime.difference(remoteModTime).inSeconds > 5) {
-          await _uploadFile(localFile, existingRemoteId);
-        }
-        _syncedFiles.add(fileName);
-      }
-    }
-
-    await _saveMetadata();
-  }
-
+  /// Geçici hatalarda (429, 5xx, ağ, kota sınırı) üstel bekleme ile tekrar
+  /// dener. 401'de (süresi dolmuş Android token'ı) önbelleği temizleyip bir
+  /// kez daha dener.
   Future<T> _withRetry<T>(
     Future<T> Function() action, {
-    int maxRetries = 3,
+    int maxAttempts = 4,
   }) async {
-    int attempts = 0;
-    while (attempts < maxRetries) {
+    var attempt = 0;
+    var reauthenticated = false;
+    while (true) {
       try {
         return await action();
       } catch (e) {
-        attempts++;
-        if (attempts >= maxRetries) {
-          rethrow;
+        attempt++;
+        if (e is drive.DetailedApiRequestError &&
+            e.status == 401 &&
+            !reauthenticated) {
+          reauthenticated = true;
+          await _onUnauthorized();
+          continue;
         }
-        await Future.delayed(Duration(seconds: 1 << attempts));
+        if (attempt >= maxAttempts || !_isTransient(e)) rethrow;
+        final waitMs = (500 * (1 << (attempt - 1))) + _rng.nextInt(300);
+        await Future<void>.delayed(Duration(milliseconds: waitMs));
       }
     }
-    throw Exception('Max retries reached');
   }
 
-  Future<void> _uploadFile(File file, String? existingFileId) async {
-    await _withRetry(() async {
-      final fileName = p.basename(file.path);
-      final media = drive.Media(file.openRead(), file.lengthSync());
+  /// [items] üzerinde en fazla [limit] görevi aynı anda çalıştırır. Bir görev
+  /// hata verirse diğerleri tamamlanır, ilk hata sonda yeniden fırlatılır.
+  Future<void> _forEachLimited<T>(
+    List<T> items,
+    int limit,
+    Future<void> Function(T item) task,
+  ) async {
+    if (items.isEmpty) return;
+    var index = 0;
+    Object? firstError;
+    StackTrace? firstStack;
 
-      if (existingFileId != null) {
-        await _driveApi!.files.update(
-          drive.File(),
-          existingFileId,
-          uploadMedia: media,
-        );
+    Future<void> worker() async {
+      while (index < items.length) {
+        final item = items[index++];
+        try {
+          await task(item);
+        } catch (e, st) {
+          firstError ??= e;
+          firstStack ??= st;
+        }
+      }
+    }
+
+    final workerCount = math.min(limit, items.length);
+    await Future.wait(List.generate(workerCount, (_) => worker()));
+    if (firstError != null) {
+      Error.throwWithStackTrace(firstError!, firstStack ?? StackTrace.current);
+    }
+  }
+
+  drive.UploadOptions _uploadOptions(int length) {
+    return length > 4 * 1024 * 1024
+        ? drive.ResumableUploadOptions()
+        : drive.UploadOptions.defaultOptions;
+  }
+
+  // ------------------------------------------------------------------
+  // Genel API
+  // ------------------------------------------------------------------
+
+  /// Bir notu "Drive'a gönderilmeli" olarak işaretler. Oturum açık olmasa da
+  /// çalışır; değişiklik bir sonraki senkronizasyonda gönderilir.
+  Future<void> markDirty(String noteId) async {
+    await _loadMeta();
+    _dirtyStamp[noteId] = ++_stampCounter;
+    if (_meta.dirty.add(noteId)) {
+      await _saveMeta();
+    }
+  }
+
+  /// Tek bir senkronizasyon turu: bekleyen silmeleri uygular, uzaktaki
+  /// değişiklikleri alır, yerel değişiklikleri gönderir.
+  ///
+  /// [full] true ise (veya ilk çalıştırmada) tüm klasör listelenip yerelle
+  /// karşılaştırılır; sonrasında yalnızca Changes API kullanılır.
+  Future<SyncResult> sync({bool full = false}) {
+    return _mutex.run(() => _syncLocked(forceFull: full));
+  }
+
+  /// Notları Drive'dan kalıcı siler. Silmeler en fazla 3 paralel istekle
+  /// yapılır ve [onProgress] ile ilerleme bildirilir. Oturum yoksa / ağ
+  /// hatası olursa silme kaydı saklanır ve sonraki senkronizasyonda tamamlanır.
+  Future<void> deleteNotes(
+    List<NoteDeletion> items, {
+    void Function(int done, int total)? onProgress,
+  }) {
+    return _mutex.run(() async {
+      await _loadMeta();
+      final total = items.length;
+      if (total == 0) return;
+
+      // Drive ile hiç eşitlenmemişse uzakta silinecek bir şey yoktur.
+      final neverSynced =
+          _meta.changeToken == null &&
+          _meta.noteFileIds.isEmpty &&
+          _meta.legacySynced.isEmpty;
+
+      for (final item in items) {
+        _meta.dirty.remove(item.noteId);
+        _meta.noteMd5.remove(item.noteId);
+        if (!neverSynced) {
+          _meta.pendingDeletions[item.noteId] = item.assetNames;
+        }
+      }
+      await _saveMeta();
+
+      if (neverSynced || _driveApi == null || _appFolderId == null) {
+        onProgress?.call(total, total);
+        return;
+      }
+
+      var done = 0;
+      onProgress?.call(0, total);
+      await _forEachLimited<NoteDeletion>(items, 3, (item) async {
+        try {
+          await _deleteRemoteNote(item);
+          _meta.pendingDeletions.remove(item.noteId);
+        } catch (e) {
+          debugPrint('Drive silme hatası (${item.noteId}): $e');
+        }
+        done++;
+        onProgress?.call(done, total);
+      });
+      await _saveMeta();
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Senkronizasyon turu
+  // ------------------------------------------------------------------
+
+  Future<SyncResult> _syncLocked({required bool forceFull}) async {
+    if (_driveApi == null || _appFolderId == null) {
+      throw Exception("Lütfen önce Google Drive'a giriş yapın.");
+    }
+    await _loadMeta();
+
+    await _flushPendingDeletions();
+
+    if (forceFull || _meta.changeToken == null) {
+      await _fullReconcile();
+    } else {
+      try {
+        await _pullChanges();
+      } on drive.DetailedApiRequestError catch (e) {
+        // Belirteç geçersiz / süresi dolmuşsa tam eşitlemeye dön.
+        if (e.status == 400 || e.status == 404 || e.status == 410) {
+          _meta.changeToken = null;
+          await _fullReconcile();
+        } else {
+          rethrow;
+        }
+      }
+    }
+
+    final pushed = await _pushDirty();
+    await _saveMeta();
+
+    final result = SyncResult(
+      changed: Set<String>.from(_changedAcc),
+      removed: Set<String>.from(_removedAcc),
+      pushed: pushed,
+    );
+    _changedAcc.clear();
+    _removedAcc.clear();
+    return result;
+  }
+
+  // ------------------------------------------------------------------
+  // Uzaktaki değişiklikleri alma (Changes API)
+  // ------------------------------------------------------------------
+
+  Future<void> _pullChanges() async {
+    var token = _meta.changeToken!;
+    String? newToken;
+    final latest = <String, drive.Change>{};
+
+    while (true) {
+      final currentToken = token;
+      final res = await _withRetry(
+        () => _api.changes.list(
+          currentToken,
+          pageSize: 200,
+          includeRemoved: true,
+          spaces: 'drive',
+          $fields:
+              'nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,parents,md5Checksum,trashed))',
+        ),
+      );
+      for (final change in res.changes ?? const <drive.Change>[]) {
+        final id = change.fileId;
+        if (id != null) latest[id] = change;
+      }
+      if (res.nextPageToken != null) {
+        token = res.nextPageToken!;
       } else {
-        final driveFile = drive.File()
-          ..name = fileName
-          ..parents = [_appFolderId!];
-        await _driveApi!.files.create(driveFile, uploadMedia: media);
+        newToken = res.newStartPageToken;
+        break;
+      }
+    }
+
+    if (latest.isNotEmpty) {
+      await _applyChanges(latest.values.toList());
+    }
+    if (newToken != null) {
+      _meta.changeToken = newToken;
+    }
+    await _saveMeta();
+  }
+
+  String? _noteIdForFileId(String fileId) {
+    for (final entry in _meta.noteFileIds.entries) {
+      if (entry.value == fileId) return entry.key;
+    }
+    return null;
+  }
+
+  String? _assetNameForFileId(String fileId) {
+    for (final entry in _meta.assetFileIds.entries) {
+      if (entry.value == fileId) return entry.key;
+    }
+    return null;
+  }
+
+  Future<void> _applyChanges(List<drive.Change> changes) async {
+    final folderId = _appFolderId!;
+    final noteChanges = <drive.Change>[];
+    final newAssets = <String>[];
+
+    // Önce asset kayıtları ve silinmeler ayrıştırılır.
+    for (final change in changes) {
+      final fileId = change.fileId!;
+      final file = change.file;
+      final gone = change.removed == true || file?.trashed == true;
+
+      if (gone) {
+        final assetName = _assetNameForFileId(fileId);
+        if (assetName != null) {
+          _meta.assetFileIds.remove(assetName);
+          continue;
+        }
+        if (_noteIdForFileId(fileId) != null) noteChanges.add(change);
+        continue;
+      }
+
+      if (file == null) continue;
+      if (!(file.parents ?? const <String>[]).contains(folderId)) continue;
+      final name = file.name ?? '';
+      if (name.startsWith(_assetPrefix)) {
+        final assetName = name.substring(_assetPrefix.length);
+        _meta.assetFileIds[assetName] = fileId;
+        newAssets.add(assetName);
+      } else if (name.endsWith(_noteExt)) {
+        noteChanges.add(change);
+      }
+    }
+
+    // Yeni resim/PDF dosyaları (yerelde yoksa) not olaylarından önce indirilir.
+    final assetsDir = await _assetsDir();
+    for (final assetName in newAssets) {
+      if (await File(p.join(assetsDir.path, assetName)).exists()) continue;
+      await _downloadAsset(assetName, _meta.assetFileIds[assetName]!);
+    }
+
+    for (final change in noteChanges) {
+      await _applyNoteChange(change);
+    }
+  }
+
+  Future<void> _applyNoteChange(drive.Change change) async {
+    final fileId = change.fileId!;
+    final file = change.file;
+    final gone = change.removed == true || file?.trashed == true;
+
+    if (gone) {
+      final noteId = _noteIdForFileId(fileId);
+      if (noteId == null) return;
+      _meta.noteFileIds.remove(noteId);
+      _meta.noteMd5.remove(noteId);
+      // Yerelde gönderilmemiş değişiklik varsa not korunur ve yeniden yüklenir.
+      if (_meta.dirty.contains(noteId)) return;
+      await _removeLocalNote(noteId);
+      _removedAcc.add(noteId);
+      _changedAcc.remove(noteId);
+      return;
+    }
+
+    final name = file!.name!;
+    final noteId = name.substring(0, name.length - _noteExt.length);
+
+    // Bu cihazda kalıcı silinmiş not: indirme, Drive'dan da kaldır.
+    if (_meta.pendingDeletions.containsKey(noteId)) {
+      try {
+        await _deleteRemoteFile(fileId);
+      } catch (_) {}
+      return;
+    }
+
+    _meta.noteFileIds[noteId] = fileId;
+    final remoteMd5 = file.md5Checksum;
+    // Kendi yüklememizin yankısı veya zaten eşit içerik.
+    if (remoteMd5 != null && _meta.noteMd5[noteId] == remoteMd5) return;
+
+    await _reconcileNote(noteId, fileId, remoteMd5);
+  }
+
+  /// Uzak ve yerel kopya farklıysa hangisinin kazanacağına karar verir.
+  Future<void> _reconcileNote(
+    String noteId,
+    String fileId,
+    String? remoteMd5,
+  ) async {
+    final dir = await _notesDir();
+    final local = File(p.join(dir.path, '$noteId$_noteExt'));
+    final stamp = _dirtyStamp[noteId] ?? 0;
+
+    if (!await local.exists()) {
+      await _downloadAndInstall(noteId, fileId);
+      return;
+    }
+
+    final localMd5 = await _md5Of(local);
+    if (remoteMd5 != null && localMd5 == remoteMd5) {
+      _meta.noteMd5[noteId] = remoteMd5;
+      _meta.dirty.remove(noteId);
+      return;
+    }
+
+    final synced = _meta.noteMd5[noteId];
+    final localChanged =
+        _meta.dirty.contains(noteId) || (synced != null && synced != localMd5);
+
+    if (!localChanged && synced != null) {
+      // Yalnızca uzak tarafta değişmiş.
+      await _downloadAndInstall(noteId, fileId, stamp: stamp);
+      return;
+    }
+
+    // İki tarafta da değişiklik var (veya geçmiş bilinmiyor): updatedAt yeni
+    // olan kazanır.
+    final tmp = await _downloadToTemp(noteId, fileId);
+    InknoteModel? remoteNote;
+    InknoteModel? localNote;
+    try {
+      remoteNote = await InknoteManager.unpackInknote(tmp);
+    } catch (_) {}
+    try {
+      localNote = await InknoteManager.unpackInknote(local);
+    } catch (_) {}
+
+    final takeRemote =
+        remoteNote != null &&
+        (localNote == null || remoteNote.updatedAt.isAfter(localNote.updatedAt));
+
+    if (takeRemote) {
+      await _installDownloaded(noteId, tmp, stamp: stamp);
+    } else {
+      await _deleteQuietly(tmp);
+      if (localNote != null) {
+        // Yerel kopya yeni: Drive'a gönderilecek.
+        _meta.dirty.add(noteId);
+        _dirtyStamp[noteId] = ++_stampCounter;
+      }
+    }
+  }
+
+  Future<File> _downloadToTemp(String noteId, String fileId) async {
+    final dir = await _notesDir();
+    final tmp = File(p.join(dir.path, '$noteId$_noteExt.tmp'));
+    await _withRetry(() => _downloadTo(fileId, tmp));
+    return tmp;
+  }
+
+  Future<void> _downloadAndInstall(
+    String noteId,
+    String fileId, {
+    int? stamp,
+  }) async {
+    final startStamp = stamp ?? (_dirtyStamp[noteId] ?? 0);
+    final tmp = await _downloadToTemp(noteId, fileId);
+    await _installDownloaded(noteId, tmp, stamp: startStamp);
+  }
+
+  /// İndirilen geçici dosyayı doğrular, gerekli resim/PDF dosyalarını indirir
+  /// ve not dosyasını atomik olarak yerine koyar.
+  Future<void> _installDownloaded(
+    String noteId,
+    File tmp, {
+    required int stamp,
+  }) async {
+    Set<String> assetNames;
+    try {
+      assetNames = await InknoteManager.readAssetNames(tmp);
+    } catch (e) {
+      // Bozuk arşiv: bu sürümü atla, yerel kopya bozulmasın.
+      debugPrint('Drive notu okunamadı ($noteId): $e');
+      await _deleteQuietly(tmp);
+      return;
+    }
+
+    await _ensureAssets(assetNames);
+
+    // İndirme sırasında not yerelde de değiştiyse (kullanıcı çizdi) yerel
+    // değişiklik ezilmesin; not "dirty" kalır ve Drive'a gönderilir.
+    if ((_dirtyStamp[noteId] ?? 0) != stamp) {
+      await _deleteQuietly(tmp);
+      return;
+    }
+
+    final md5Value = await _md5Of(tmp);
+    final dir = await _notesDir();
+    final dest = File(p.join(dir.path, '$noteId$_noteExt'));
+    await _replaceFile(tmp, dest);
+
+    _meta.noteMd5[noteId] = md5Value;
+    _meta.dirty.remove(noteId);
+    _changedAcc.add(noteId);
+    _removedAcc.remove(noteId);
+  }
+
+  Future<void> _downloadTo(String fileId, File target) async {
+    final media =
+        await _api.files.get(
+              fileId,
+              downloadOptions: drive.DownloadOptions.fullMedia,
+            )
+            as drive.Media;
+    final sink = target.openWrite();
+    await media.stream.pipe(sink);
+  }
+
+  Future<void> _removeLocalNote(String noteId) async {
+    final dir = await _notesDir();
+    await _deleteQuietly(File(p.join(dir.path, '$noteId$_noteExt')));
+  }
+
+  // ------------------------------------------------------------------
+  // Resim / PDF (asset) dosyaları
+  // ------------------------------------------------------------------
+
+  Future<String?> _findFileId(String name) async {
+    final query =
+        "'$_appFolderId' in parents and name='${_q(name)}' and trashed=false";
+    final res = await _withRetry(
+      () => _api.files.list(
+        q: query,
+        spaces: 'drive',
+        pageSize: 1,
+        $fields: 'files(id)',
+      ),
+    );
+    final files = res.files;
+    if (files == null || files.isEmpty) return null;
+    return files.first.id;
+  }
+
+  /// Yerelde olmayan asset'leri indirir.
+  Future<void> _ensureAssets(Set<String> names) async {
+    if (names.isEmpty) return;
+    final dir = await _assetsDir();
+    for (final name in names) {
+      final target = File(p.join(dir.path, name));
+      if (await target.exists()) continue;
+
+      final String? found =
+          _meta.assetFileIds[name] ?? await _findFileId('$_assetPrefix$name');
+      if (found == null) continue; // Henüz yüklenmemiş olabilir.
+      _meta.assetFileIds[name] = found;
+      await _downloadAsset(name, found);
+    }
+  }
+
+  Future<void> _downloadAsset(String name, String fileId) async {
+    final dir = await _assetsDir();
+    final target = File(p.join(dir.path, name));
+    final tmp = File('${target.path}.tmp');
+    try {
+      await _withRetry(() => _downloadTo(fileId, tmp));
+      await _replaceFile(tmp, target);
+    } catch (e) {
+      await _deleteQuietly(tmp);
+      rethrow;
+    }
+  }
+
+  /// Tam eşitlemede: uzaktaki asset'lerden yerelde olmayanları indirir,
+  /// yerel notların kullandığı ama Drive'da olmayanları yükler. (Asset
+  /// senkronu olmayan eski sürümde oluşturulmuş notlar için de geçerlidir.)
+  Future<void> _syncAssetsFull(Iterable<String> localNoteIds) async {
+    final assetsDir = await _assetsDir();
+
+    final toDownload = <String>[];
+    for (final name in _meta.assetFileIds.keys) {
+      if (!await File(p.join(assetsDir.path, name)).exists()) {
+        toDownload.add(name);
+      }
+    }
+    await _forEachLimited<String>(toDownload, 3, (name) async {
+      final fileId = _meta.assetFileIds[name];
+      if (fileId != null) await _downloadAsset(name, fileId);
+    });
+
+    final notesDir = await _notesDir();
+    final toUpload = <String>{};
+    await _forEachLimited<String>(localNoteIds.toList(), 4, (id) async {
+      final file = File(p.join(notesDir.path, '$id$_noteExt'));
+      if (!await file.exists()) return;
+      try {
+        for (final name in await InknoteManager.readAssetNames(file)) {
+          if (!_meta.assetFileIds.containsKey(name)) toUpload.add(name);
+        }
+      } catch (_) {
+        // Bozuk not: atla.
+      }
+    });
+    await _forEachLimited<String>(toUpload.toList(), 3, _uploadAsset);
+  }
+
+  Future<void> _uploadAsset(String name) async {
+    final dir = await _assetsDir();
+    final file = File(p.join(dir.path, name));
+    if (!await file.exists()) return;
+    final length = await file.length();
+
+    final res = await _withRetry(() async {
+      final meta = drive.File()
+        ..name = '$_assetPrefix$name'
+        ..parents = [_appFolderId!];
+      return _api.files.create(
+        meta,
+        uploadMedia: drive.Media(file.openRead(), length),
+        uploadOptions: _uploadOptions(length),
+        $fields: 'id',
+      );
+    });
+    if (res.id != null) _meta.assetFileIds[name] = res.id!;
+  }
+
+  // ------------------------------------------------------------------
+  // Yerel değişiklikleri gönderme
+  // ------------------------------------------------------------------
+
+  Future<int> _pushDirty() async {
+    final ids = _meta.dirty.toList();
+    if (ids.isEmpty) return 0;
+
+    final dir = await _notesDir();
+    var pushed = 0;
+
+    await _forEachLimited<String>(ids, 3, (id) async {
+      final stamp = _dirtyStamp[id] ?? 0;
+      final file = File(p.join(dir.path, '$id$_noteExt'));
+
+      if (_meta.pendingDeletions.containsKey(id) || !await file.exists()) {
+        _meta.dirty.remove(id);
+        return;
+      }
+
+      // Notun başvurduğu resim / PDF dosyaları önce yüklenir.
+      Set<String> assetNames;
+      try {
+        assetNames = await InknoteManager.readAssetNames(file);
+      } catch (e) {
+        // Bozuk yerel dosya gönderilemez; sonsuz döngüye girmesin.
+        debugPrint('Yerel not okunamadı, gönderilmedi ($id): $e');
+        _meta.dirty.remove(id);
+        return;
+      }
+      for (final name in assetNames) {
+        if (!_meta.assetFileIds.containsKey(name)) {
+          await _uploadAsset(name);
+        }
+      }
+
+      final localMd5 = await _md5Of(file);
+      final uploaded = await _uploadNoteFile(id, file);
+      if (uploaded.id != null) _meta.noteFileIds[id] = uploaded.id!;
+      _meta.noteMd5[id] = uploaded.md5Checksum ?? localMd5;
+
+      // Yükleme sırasında not tekrar değiştiyse "dirty" kalır.
+      if ((_dirtyStamp[id] ?? 0) == stamp) {
+        _meta.dirty.remove(id);
+      }
+      pushed++;
+    });
+
+    return pushed;
+  }
+
+  Future<drive.File> _uploadNoteFile(String noteId, File file) {
+    return _withRetry(() async {
+      final length = await file.length();
+      final existingId = _meta.noteFileIds[noteId];
+
+      if (existingId != null) {
+        try {
+          return await _api.files.update(
+            drive.File(),
+            existingId,
+            uploadMedia: drive.Media(file.openRead(), length),
+            uploadOptions: _uploadOptions(length),
+            $fields: 'id,md5Checksum',
+          );
+        } on drive.DetailedApiRequestError catch (e) {
+          if (e.status != 404) rethrow;
+          // Uzakta silinmiş: aşağıda yeniden oluşturulur.
+          _meta.noteFileIds.remove(noteId);
+        }
+      }
+
+      final meta = drive.File()
+        ..name = '$noteId$_noteExt'
+        ..parents = [_appFolderId!];
+      return await _api.files.create(
+        meta,
+        uploadMedia: drive.Media(file.openRead(), length),
+        uploadOptions: _uploadOptions(length),
+        $fields: 'id,md5Checksum',
+      );
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Silme
+  // ------------------------------------------------------------------
+
+  Future<void> _deleteRemoteFile(String fileId) async {
+    try {
+      await _withRetry(() => _api.files.delete(fileId));
+    } on drive.DetailedApiRequestError catch (e) {
+      if (e.status == 404) return; // Zaten silinmiş.
+      rethrow;
+    }
+  }
+
+  Future<void> _deleteRemoteNote(NoteDeletion item) async {
+    String? fileId = _meta.noteFileIds[item.noteId];
+    fileId ??= await _findFileId('${item.noteId}$_noteExt');
+    if (fileId != null) await _deleteRemoteFile(fileId);
+    _meta.noteFileIds.remove(item.noteId);
+
+    for (final assetName in item.assetNames) {
+      final assetId = _meta.assetFileIds[assetName];
+      if (assetId != null) {
+        await _deleteRemoteFile(assetId);
+        _meta.assetFileIds.remove(assetName);
+      }
+    }
+  }
+
+  Future<void> _flushPendingDeletions() async {
+    if (_meta.pendingDeletions.isEmpty) return;
+    final items = [
+      for (final entry in _meta.pendingDeletions.entries)
+        NoteDeletion(entry.key, entry.value),
+    ];
+    await _forEachLimited<NoteDeletion>(items, 3, (item) async {
+      try {
+        await _deleteRemoteNote(item);
+        _meta.pendingDeletions.remove(item.noteId);
+      } catch (e) {
+        debugPrint('Bekleyen silme tamamlanamadı (${item.noteId}): $e');
       }
     });
   }
 
-  Future<void> _downloadFile(
-    String fileId,
-    String fileName,
-    String downloadDir,
-  ) async {
-    await _withRetry(() async {
-      final drive.Media media =
-          await _driveApi!.files.get(
-                fileId,
-                downloadOptions: drive.DownloadOptions.fullMedia,
-              )
-              as drive.Media;
+  // ------------------------------------------------------------------
+  // Tam eşitleme (ilk çalıştırma, elle senkronizasyon, belirteç kaybı)
+  // ------------------------------------------------------------------
 
-      final saveFile = File(p.join(downloadDir, fileName));
-      final sink = saveFile.openWrite();
-      await media.stream.pipe(sink);
-      await sink.close();
-    });
+  Future<void> _fullReconcile() async {
+    final folderId = _appFolderId!;
+
+    // 1. Değişiklik belirteci listelemeden ÖNCE alınır; arada olan değişiklikler
+    //    sonraki Changes sorgusunda yeniden gelir (işlemler tekrar edilebilir).
+    final tokenRes = await _withRetry(() => _api.changes.getStartPageToken());
+    final newToken = tokenRes.startPageToken;
+    if (newToken == null) {
+      // Belirteç olmadan her turda tam eşitleme yapılırdı; hata verip geri çekil.
+      throw Exception('Drive değişiklik belirteci alınamadı.');
+    }
+
+    // 2. Klasördeki tüm dosyalar (sayfalı).
+    final remote = <drive.File>[];
+    String? pageToken;
+    do {
+      final currentPage = pageToken;
+      final res = await _withRetry(
+        () => _api.files.list(
+          q: "'$folderId' in parents and trashed=false",
+          spaces: 'drive',
+          pageSize: 1000,
+          pageToken: currentPage,
+          $fields: 'nextPageToken,files(id,name,md5Checksum)',
+        ),
+      );
+      remote.addAll(res.files ?? const <drive.File>[]);
+      pageToken = res.nextPageToken;
+    } while (pageToken != null);
+
+    final previouslySynced = <String>{
+      ..._meta.noteFileIds.keys,
+      ..._meta.legacySynced,
+    };
+
+    final remoteNotes = <String, drive.File>{};
+    final assetIds = <String, String>{};
+    for (final file in remote) {
+      final name = file.name;
+      final id = file.id;
+      if (name == null || id == null) continue;
+      if (name.startsWith(_assetPrefix)) {
+        assetIds[name.substring(_assetPrefix.length)] = id;
+      } else if (name.endsWith(_noteExt)) {
+        remoteNotes[name.substring(0, name.length - _noteExt.length)] = file;
+      }
+    }
+    _meta.assetFileIds = assetIds;
+    _meta.noteFileIds = {
+      for (final entry in remoteNotes.entries) entry.key: entry.value.id!,
+    };
+
+    // 3. Yerel not dosyaları.
+    final dir = await _notesDir();
+    final localIds = <String>{};
+    for (final entity in dir.listSync()) {
+      if (entity is File && entity.path.endsWith(_noteExt)) {
+        localIds.add(p.basenameWithoutExtension(entity.path));
+      }
+    }
+
+    // 4. Uzakta olmayan ama daha önce eşitlenmiş yerel notlar başka cihazda
+    //    silinmiş demektir. Toplu silmeye karşı güvenlik: şüpheli durumda
+    //    yerel notlar silinmez, Drive'a geri yüklenir.
+    final missingRemotely = localIds
+        .where(
+          (id) =>
+              !remoteNotes.containsKey(id) &&
+              previouslySynced.contains(id) &&
+              !_meta.dirty.contains(id),
+        )
+        .toList();
+    final suspicious =
+        remoteNotes.isEmpty ||
+        (missingRemotely.length > 3 &&
+            missingRemotely.length * 2 > previouslySynced.length);
+
+    final missingSet = missingRemotely.toSet();
+    for (final id in localIds) {
+      if (remoteNotes.containsKey(id)) continue;
+      if (missingSet.contains(id) && !suspicious) {
+        await _removeLocalNote(id);
+        _meta.noteMd5.remove(id);
+        _removedAcc.add(id);
+      } else {
+        _meta.dirty.add(id);
+        _dirtyStamp[id] = ++_stampCounter;
+      }
+    }
+
+    // 5. Uzakta olan notlar: eşitle / indir.
+    final remoteEntries = remoteNotes.entries
+        .where((e) => !_meta.pendingDeletions.containsKey(e.key))
+        .toList();
+    _meta.noteFileIds.removeWhere(
+      (id, _) => _meta.pendingDeletions.containsKey(id),
+    );
+
+    await _forEachLimited<MapEntry<String, drive.File>>(
+      remoteEntries,
+      3,
+      (entry) async {
+        final noteId = entry.key;
+        final file = entry.value;
+        if (!localIds.contains(noteId)) {
+          await _downloadAndInstall(noteId, file.id!);
+        } else {
+          await _reconcileNote(noteId, file.id!, file.md5Checksum);
+        }
+      },
+    );
+
+    // 6. Resim / PDF dosyaları.
+    await _syncAssetsFull(
+      localIds.where((id) => !_removedAcc.contains(id)),
+    );
+
+    _meta.noteMd5.removeWhere(
+      (id, _) => !remoteNotes.containsKey(id) && !localIds.contains(id),
+    );
+    _meta.changeToken = newToken;
+    _meta.legacySynced = {};
+    await _saveMeta();
   }
 }
