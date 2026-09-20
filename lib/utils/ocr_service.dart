@@ -3,6 +3,7 @@ import 'dart:io' show Platform;
 import 'package:flutter/material.dart' hide Ink;
 import 'package:google_mlkit_digital_ink_recognition/google_mlkit_digital_ink_recognition.dart';
 import '../../data/models/inknote_model.dart' as model;
+import 'windows_ocr_helper.dart';
 
 const _ocrLanguages = ['tr', 'en-US'];
 
@@ -181,6 +182,12 @@ class OcrService {
   /// Example result: "Merhaba TC-LOK\n[alts: Merhaba|Merhaba|TC-L0K|TC-LOK]"
   Future<String> recognizeStrokes(List<model.Stroke> strokes) async {
     if (strokes.isEmpty) return '';
+
+    // Windows platformu: dart:ui PNG render → PowerShell Windows.Media.Ocr
+    if (Platform.isWindows) {
+      return await WindowsOcrHelper.recognizeStrokes(strokes);
+    }
+
     try {
       await downloadModelsIfNeeded();
 
