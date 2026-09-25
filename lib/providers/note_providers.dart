@@ -63,6 +63,29 @@ class NotesNotifier extends Notifier<List<InknoteModel>> {
     final allNotes = await repository.getAllNotes();
     // Çöp kutusundaki notlar ana listede gösterilmez.
     state = allNotes.where((n) => !n.isDeleted).toList();
+
+    // 30 günden eski çöp notlarını temizle
+    _cleanUpTrash(allNotes.where((n) => n.isDeleted).toList());
+  }
+
+  Future<void> _cleanUpTrash(List<InknoteModel> trashed) async {
+    final now = DateTime.now();
+    final toDelete = <String>[];
+    for (final note in trashed) {
+      if (note.deletedAt != null) {
+        if (now.difference(note.deletedAt!).inDays >= 30) {
+          toDelete.add(note.id);
+        }
+      } else {
+        if (now.difference(note.updatedAt).inDays >= 30) {
+          toDelete.add(note.id);
+        }
+      }
+    }
+
+    if (toDelete.isNotEmpty) {
+      await permanentlyDeleteMany(toDelete);
+    }
   }
 
   /// Notu diske yazar, Drive için "değişti" olarak işaretler ve hızlı bir
@@ -192,7 +215,9 @@ class NotesNotifier extends Notifier<List<InknoteModel>> {
   }
 
   /// Çöp kutusundaki tüm notları kalıcı olarak siler (yerelden ve Google Drive'dan).
-  Future<void> emptyTrash({void Function(int done, int total)? onProgress}) async {
+  Future<void> emptyTrash({
+    void Function(int done, int total)? onProgress,
+  }) async {
     final trashedValue = ref.exists(trashedNotesProvider)
         ? ref.read(trashedNotesProvider).value
         : null;
@@ -229,10 +254,7 @@ class NotesNotifier extends Notifier<List<InknoteModel>> {
     final trashedValue = ref.exists(trashedNotesProvider)
         ? ref.read(trashedNotesProvider).value
         : null;
-    var universe = <InknoteModel>[
-      ...state,
-      if (trashedValue != null) ...trashedValue,
-    ];
+    var universe = <InknoteModel>[...state, ...?trashedValue];
     final byId = <String, InknoteModel>{};
     for (final n in universe) {
       byId.putIfAbsent(n.id, () => n);
@@ -411,8 +433,7 @@ class SyncStateNotifier extends Notifier<SyncStateData>
       } else {
         base = _deepIdleInterval;
       }
-    } else if (Platform.isWindows &&
-        _lifecycle != AppLifecycleState.detached) {
+    } else if (Platform.isWindows && _lifecycle != AppLifecycleState.detached) {
       // Windows'ta pencere odağı kaybedince de (başka pencerede çalışırken)
       // arka planda daha seyrek eşitlemeye devam edilir.
       base = _unfocusedInterval;

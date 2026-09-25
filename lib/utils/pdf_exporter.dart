@@ -3,6 +3,7 @@ import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:share_plus/share_plus.dart';
 import 'package:path_provider/path_provider.dart';
 import '../../data/models/inknote_model.dart' as model;
@@ -58,7 +59,7 @@ class InknoteModelPdfExporter {
     }
   }
 
-  static Future<void> exportNoteToPdf(
+  static Future<Uint8List> generatePdfBytes(
     model.InknoteModel note, {
     bool showPageNumbers = true,
   }) async {
@@ -233,7 +234,14 @@ class InknoteModelPdfExporter {
       );
     }
 
-    final bytes = await pdf.save();
+    return await pdf.save();
+  }
+
+  static Future<void> exportNoteToPdf(
+    model.InknoteModel note, {
+    bool showPageNumbers = true,
+  }) async {
+    final bytes = await generatePdfBytes(note, showPageNumbers: showPageNumbers);
     final dir = await getTemporaryDirectory();
     final file = File('${dir.path}/${note.title.replaceAll(' ', '_')}.pdf');
     await file.writeAsBytes(bytes);
@@ -347,4 +355,34 @@ class InknoteModelPdfExporter {
 
     await Share.share(buffer.toString(), subject: note.title);
   }
+
+  static Future<void> exportNoteToImage(model.InknoteModel note) async {
+    final bytes = await generatePdfBytes(note, showPageNumbers: false);
+    final pdfDoc = await pdfx.PdfDocument.openData(bytes);
+    final pageCount = pdfDoc.pagesCount;
+    
+    final dir = await getTemporaryDirectory();
+    final List<XFile> files = [];
+
+    for (int i = 1; i <= pageCount; i++) {
+      final page = await pdfDoc.getPage(i);
+      final pageImage = await page.render(
+        width: page.width * 2, // High resolution
+        height: page.height * 2,
+        format: pdfx.PdfPageImageFormat.jpeg,
+      );
+      if (pageImage != null) {
+        final fileName = '${note.title.replaceAll(' ', '_')}_sayfa_$i.jpg';
+        final file = File('${dir.path}/$fileName');
+        await file.writeAsBytes(pageImage.bytes);
+        files.add(XFile(file.path));
+      }
+      await page.close();
+    }
+    
+    if (files.isNotEmpty && (Platform.isAndroid || Platform.isIOS || Platform.isWindows)) {
+      await Share.shareXFiles(files, text: 'Check out this note: ${note.title}');
+    }
+  }
 }
+

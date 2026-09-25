@@ -89,6 +89,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 subtitle: const Text('Metin olarak'),
                 onTap: () => Navigator.pop(sheetContext, 'text'),
               ),
+              ListTile(
+                leading: const Icon(Icons.image_outlined, color: Colors.blueAccent),
+                title: const Text('Resim olarak paylaş'),
+                onTap: () => Navigator.pop(sheetContext, 'image'),
+              ),
             ],
           ),
         );
@@ -101,8 +106,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       if (!mounted) break;
       if (choice == 'pdf') {
         await InknoteModelPdfExporter.showExportDialog(context, note);
-      } else {
+      } else if (choice == 'text') {
         await InknoteModelPdfExporter.exportNoteToText(note);
+      } else if (choice == 'image') {
+        await InknoteModelPdfExporter.exportNoteToImage(note);
       }
     }
     if (mounted) setState(() => _selectedNotes.clear());

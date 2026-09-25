@@ -272,8 +272,14 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     final isTouchDrawingEnabled = settings.isTouchDrawingEnabled;
     final canvasBackgroundColor =
         widget.overrideBackgroundColor ?? settings.backgroundColor;
-
     return Column(
+      // Varsayılan (center) çapraz eksen hizalaması, Expanded'in çocuğuna
+      // GEVŞEK bir genişlik kısıtı verir. İçindeki Stack'in tüm çocukları
+      // Positioned olduğundan (doğal boyut belirleyen bir çocuk yok), Stack
+      // kendini genişlik=0 olarak boyutlandırır — bu da hem tuvalin
+      // görünmemesine hem de dokunuşların hiç ulaşmamasına yol açıyordu.
+      // stretch, Expanded'e tam genişlik (sıkı kısıt) vererek bunu düzeltir.
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (!widget.isMinimal) ...[
           _buildToolbar(activeNote, canvasBackgroundColor),
@@ -319,6 +325,18 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                 child: ClipRect(
                   child: LayoutBuilder(
                     builder: (context, constraints) {
+                      // Navigator geçiş animasyonu sırasında LayoutBuilder bir
+                      // kare için 0 genişlik/yükseklik bildirebilir. Bu karede
+                      // devam edilirse minScale=0 hesaplanır ve aşağıdaki
+                      // "ilk zoom" bloğu _transformationController'a KALICI
+                      // olarak sıfır ölçekli bir matris yazar (_isZoomInitialized
+                      // bir daha güncellenmediği için) — tüm tuval o notta bir
+                      // daha asla görünmez hale gelir. Bu geçersiz kareyi atla.
+                      if (constraints.maxWidth <= 0 ||
+                          constraints.maxHeight <= 0) {
+                        return const SizedBox.shrink();
+                      }
+
                       _viewportHeight = constraints.maxHeight;
                       final double viewportWidth = constraints.maxWidth;
                       // Base paper width: 800px always (desktop stretches to fill when wider)
@@ -554,12 +572,16 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                     HitTestBehavior.translucent,
                                                 onLongPress: () {
                                                   if (!ImageManipulationHelper
-                                                      .hasClipboardImage)
+                                                      .hasClipboardImage) {
                                                     return;
-                                                  if (_selectedImageId != null)
+                                                  }
+                                                  if (_selectedImageId !=
+                                                      null) {
                                                     return;
-                                                  if (_cropImageId != null)
+                                                  }
+                                                  if (_cropImageId != null) {
                                                     return;
+                                                  }
                                                   if (_isDrawing) {
                                                     setState(() {
                                                       _currentStroke = null;
@@ -878,6 +900,14 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                 ),
                               ),
                             ),
+
+                          // Aktif metin düzenleyici: ekran uzayında, InteractiveViewer
+                          // transformunun dışında (bkz. _buildActiveTextEditorOverlay).
+                          _buildActiveTextEditorOverlay(
+                            activeNote,
+                            canvasBackgroundColor,
+                            _hasPdf,
+                          ),
                         ],
                       );
                     },
@@ -946,76 +976,11 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                     ),
                   ),
                   child: isEditing
-                      ? TapRegion(
-                          onTapOutside: (_) {
-                            try {
-                              final currentText = activeNote.texts.firstWhere(
-                                (t) => t.id == _activeEditingTextId,
-                              );
-                              if (_textController.text.trim().isEmpty) {
-                                activeNote.texts.remove(currentText);
-                              } else {
-                                currentText.text = _textController.text;
-                              }
-                              setState(() {
-                                _activeEditingTextId = null;
-                                activeNote.updatedAt = DateTime.now();
-                              });
-                              ref
-                                  .read(notesProvider.notifier)
-                                  .updateNote(activeNote);
-                            } catch (_) {}
-                          },
-                          child: TextField(
-                            controller: _textController,
-                            focusNode: _textFocusNode,
-                            autofocus: true,
-                            maxLines: null,
-                            keyboardType: TextInputType.multiline,
-                            style: TextStyle(
-                              fontFamily: 'Calibri',
-                              fontWeight: textData.isBold
-                                  ? FontWeight.bold
-                                  : FontWeight.normal,
-                              fontSize: _getVisualFontSize(textData.fontSize),
-                              color:
-                                  (!hasPdf &&
-                                      canvasBackgroundColor == Colors.black &&
-                                      textData.colorValue ==
-                                          Colors.black.toARGB32())
-                                  ? Colors.white
-                                  : Color(textData.colorValue),
-                            ),
-                            decoration: const InputDecoration(
-                              border: InputBorder.none,
-                              isDense: true,
-                              contentPadding: EdgeInsets.zero,
-                            ),
-                            onChanged: (value) {
-                              setState(() {
-                                textData.text = value;
-                                activeNote.updatedAt = DateTime.now();
-                              });
-                              ref
-                                  .read(notesProvider.notifier)
-                                  .updateNote(activeNote);
-                            },
-                            onSubmitted: (value) {
-                              setState(() {
-                                if (value.trim().isEmpty) {
-                                  activeNote.texts.remove(textData);
-                                } else {
-                                  textData.text = value;
-                                }
-                                _activeEditingTextId = null;
-                                activeNote.updatedAt = DateTime.now();
-                              });
-                              ref
-                                  .read(notesProvider.notifier)
-                                  .updateNote(activeNote);
-                            },
-                          ),
-                        )
+                      // Düzenleme sırasında gerçek TextField, InteractiveViewer'ın
+                      // transform edilen alt ağacının DIŞINDA, ekran koordinatlarında
+                      // _buildActiveTextEditorOverlay tarafından çizilir (bkz. o metod).
+                      // Burada sadece boşluk bırakmamak için gizli tutuyoruz.
+                      ? const SizedBox.shrink()
                       : Text(
                           textData.text,
                           style: TextStyle(
@@ -1040,6 +1005,161 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
         }).toList(),
       ),
     );
+  }
+
+  /// Aktif düzenlenen metin kutusu için TextField'ı, InteractiveViewer'ın
+  /// zoom/pan transformunun DIŞINDA, ekran koordinatlarında çizer.
+  ///
+  /// Neden: TextField, InteractiveViewer'ın transform edilen alt ağacında
+  /// yaşarsa, Flutter'ın kes/kopyala/yapıştır araç çubuğu ve seçim
+  /// tutamaçlarının konum/boyut hesaplaması (RenderEditable.getTransformTo)
+  /// ambient ölçekle çakışıyor — Android'de küçük/bozuk görünen ve
+  /// tıklamaların isabet etmediği araç çubuğunun kök nedeni budur.
+  /// Metni ekran uzayına taşımak bu hesaplamayı normale döndürür.
+  Widget _buildActiveTextEditorOverlay(
+    model.InknoteModel activeNote,
+    Color canvasBackgroundColor,
+    bool hasPdf,
+  ) {
+    if (_activeEditingTextId == null) return const SizedBox.shrink();
+
+    final matches = activeNote.texts.where((t) => t.id == _activeEditingTextId);
+    if (matches.isEmpty) return const SizedBox.shrink();
+    final textData = matches.first;
+
+    return AnimatedBuilder(
+      animation: _transformationController,
+      builder: (context, _) {
+        final Matrix4 m = _transformationController.value;
+        final double scale = m.entry(0, 0);
+        final Offset screenPos = MatrixUtils.transformPoint(
+          m,
+          Offset(textData.x, textData.y),
+        );
+
+        return Positioned(
+          left: screenPos.dx,
+          top: screenPos.dy,
+          child: Transform.scale(
+            scale: scale,
+            alignment: Alignment.topLeft,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                minWidth: 60,
+                maxWidth: 800.0 - textData.x - 16 > 0
+                    ? 800.0 - textData.x - 16
+                    : 800.0,
+              ),
+              child: TapRegion(
+                onTapOutside: (_) {
+                  // Seçim araç çubuğu (Kes/Kopyala/Yapıştır) ayrı bir Overlay
+                  // katmanında render edilir ve bu TapRegion'ın "dışında"
+                  // sayılır. Odak hâlâ TextField'daysa (toolbar butonu focus
+                  // çalmaz) bu bir gerçek "dışarı tıklama" değildir — kapatma.
+                  if (!_textFocusNode.hasFocus) return;
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (!mounted || _textFocusNode.hasFocus) return;
+                    _commitActiveTextEdit(activeNote);
+                  });
+                },
+                child: Container(
+                  padding: const EdgeInsets.all(4),
+                  decoration: BoxDecoration(
+                    color: canvasBackgroundColor.withValues(alpha: 0.001),
+                    border: Border.all(
+                      color: Theme.of(
+                        context,
+                      ).colorScheme.primary.withValues(alpha: 0.5),
+                      width: 1,
+                    ),
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: TextField(
+                    controller: _textController,
+                    focusNode: _textFocusNode,
+                    autofocus: true,
+                    maxLines: null,
+                    keyboardType: TextInputType.multiline,
+                    contextMenuBuilder: (context, editableTextState) {
+                      // Varsayılan araç çubuğu, elle tutulur tuvalde okunması
+                      // zor kalıyor; metin ölçeğini büyüterek Kes/Kopyala/
+                      // Yapıştır butonlarını daha kullanıcı dostu boyuta getir.
+                      return Theme(
+                        data: Theme.of(context).copyWith(
+                          textButtonTheme: TextButtonThemeData(
+                            style: TextButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 24.0,
+                                vertical: 16.0,
+                              ),
+                              minimumSize: const Size(64, 64),
+                              tapTargetSize: MaterialTapTargetSize.padded,
+                            ),
+                          ),
+                        ),
+                        child: MediaQuery(
+                          data: MediaQuery.of(context).copyWith(
+                            textScaler: const TextScaler.linear(1.8),
+                          ),
+                          child: AdaptiveTextSelectionToolbar.editableText(
+                            editableTextState: editableTextState,
+                          ),
+                        ),
+                      );
+                    },
+                    style: TextStyle(
+                      fontFamily: 'Calibri',
+                      fontWeight: textData.isBold
+                          ? FontWeight.bold
+                          : FontWeight.normal,
+                      fontSize: _getVisualFontSize(textData.fontSize),
+                      color:
+                          (!hasPdf &&
+                              canvasBackgroundColor == Colors.black &&
+                              textData.colorValue == Colors.black.toARGB32())
+                          ? Colors.white
+                          : Color(textData.colorValue),
+                    ),
+                    decoration: const InputDecoration(
+                      border: InputBorder.none,
+                      isDense: true,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                    onChanged: (value) {
+                      setState(() {
+                        textData.text = value;
+                        activeNote.updatedAt = DateTime.now();
+                      });
+                      ref.read(notesProvider.notifier).updateNote(activeNote);
+                    },
+                    onSubmitted: (_) => _commitActiveTextEdit(activeNote),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  void _commitActiveTextEdit(model.InknoteModel activeNote) {
+    if (_activeEditingTextId == null) return;
+    try {
+      final currentText = activeNote.texts.firstWhere(
+        (t) => t.id == _activeEditingTextId,
+      );
+      if (_textController.text.trim().isEmpty) {
+        activeNote.texts.remove(currentText);
+      } else {
+        currentText.text = _textController.text;
+      }
+      setState(() {
+        _activeEditingTextId = null;
+        activeNote.updatedAt = DateTime.now();
+      });
+      ref.read(notesProvider.notifier).updateNote(activeNote);
+    } catch (_) {}
   }
 
   /// Modelde gerçek font boyutu 12 pt (Calibri 12) olarak saklanır.
@@ -1217,11 +1337,17 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                   ? theme.colorScheme.primary
                   : theme.colorScheme.onSurfaceVariant,
               tooltip: 'Metin Aracı (Text)',
-              onPressed: () => setState(() {
-                _isTextMode = !_isTextMode;
-                _isEraserMode = false;
-                _isHighlighterMode = false;
-              }),
+              onPressed: () {
+                if (_isTextMode) {
+                  _commitActiveTextEdit(activeNote);
+                  _textFocusNode.unfocus();
+                }
+                setState(() {
+                  _isTextMode = !_isTextMode;
+                  _isEraserMode = false;
+                  _isHighlighterMode = false;
+                });
+              },
             ),
 
             // Bold Toggle

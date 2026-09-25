@@ -2,11 +2,9 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../widgets/canvas_widget.dart';
-import '../widgets/image_transform_box.dart';
 import '../../providers/note_providers.dart';
 import '../../utils/pdf_exporter.dart';
 import '../../utils/file_storage_helper.dart';
-import '../../utils/image_manipulation_helper.dart';
 import '../../data/models/inknote_model.dart' as model;
 import 'package:file_picker/file_picker.dart' as file_picker;
 
@@ -43,11 +41,7 @@ class _CanvasScreenState extends ConsumerState<CanvasScreen> {
       },
       child: Scaffold(
         appBar: _buildNormalAppBar(context, note),
-        body: SafeArea(
-          child: CanvasWidget(
-
-          ),
-        ),
+        body: SafeArea(child: CanvasWidget()),
       ),
     );
   }
@@ -197,6 +191,8 @@ class _CanvasScreenState extends ConsumerState<CanvasScreen> {
               await InknoteModelPdfExporter.showExportDialog(context, note);
             } else if (value == 'text') {
               await InknoteModelPdfExporter.exportNoteToText(note);
+            } else if (value == 'image') {
+              await InknoteModelPdfExporter.exportNoteToImage(note);
             }
           },
           itemBuilder: (BuildContext context) => <PopupMenuEntry<String>>[
@@ -220,10 +216,19 @@ class _CanvasScreenState extends ConsumerState<CanvasScreen> {
                 ],
               ),
             ),
+            const PopupMenuItem<String>(
+              value: 'image',
+              child: Row(
+                children: [
+                  Icon(Icons.image_outlined),
+                  SizedBox(width: 8),
+                  Text('Resim Olarak Paylaş'),
+                ],
+              ),
+            ),
           ],
         ),
       ],
     );
   }
-
 }
