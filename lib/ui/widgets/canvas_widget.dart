@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:async';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -41,6 +42,19 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
 
   String _pullStatus = "none";
   double _viewportHeight = 1000.0;
+  
+  // Optimizasyon: Çizim sırasında tüm widget ağacını (özellikle PDF arka planını)
+  // yeniden oluşturmamak (rebuild) için sadece çizim katmanını tetikleyecek notifier.
+  final ValueNotifier<int> _strokeUpdateNotifier = ValueNotifier(0);
+
+  // Pointer event throttling: Tek elle ve kalem istediğinde işleme girmek
+  // bunun yerine sampling ile sıklığını ayarla. 60 FPS'te her 2-3 event işle.
+  int _lastProcessedPointerMoveTime = 0;
+  static const int _pointerMoveThrottleMs = 8; // ~120 FPS desteği
+
+  // Çizim optimizasyonu: çok yakın noktaları filtrelemek için minimum mesafe
+  Offset? _lastRecordedPoint;
+  static const double _minPointDistance = 0.5; // 0.5px'ten daha yakın noktaları atla
 
   // Toolbar State
   bool _isTextMode = false;
@@ -78,6 +92,9 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
   List<Uint8List?> _pdfPages = [];
   bool _hasPdf = false;
   int _pdfPageCount = 1;
+  PdfDocument? _pdfDocument;
+  final Set<int> _loadingPages = {};
+  Timer? _scrollDebounceTimer;
 
   String? _currentImagePath;
   bool _hasImage = false;
@@ -103,48 +120,151 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
   void initState() {
     super.initState();
     _penChannel.setMethodCallHandler(_handlePenChannel);
+    _transformationController.addListener(_onScrollChanged);
+  }
+
+  void _onScrollChanged() {
+    if (!_hasPdf || _pdfDocument == null) return;
+    
+    // Debounce the load requests to prevent choking UI thread during fast scrolls
+    _scrollDebounceTimer?.cancel();
+    _scrollDebounceTimer = Timer(const Duration(milliseconds: 100), () {
+      if (mounted) _checkAndLoadVisiblePages();
+    });
   }
 
   void _initPdfController(String pdfPath) {
     if (!_hasPdf) {
       _hasPdf = true;
-      _pdfPages = [];
-      PdfDocument.openFile(pdfPath)
-          .then((doc) async {
-            if (mounted) {
-              setState(() {
-                _pdfPageCount = doc.pagesCount;
-                _pdfPages = List.filled(doc.pagesCount, null);
-              });
-            }
-            for (int i = 1; i <= doc.pagesCount; i++) {
-              try {
-                final page = await doc.getPage(i);
-                final pageImage = await page.render(
-                  width: page.width,
-                  height: page.height,
-                  format: PdfPageImageFormat.jpeg,
-                );
-                if (mounted && pageImage != null) {
-                  setState(() {
-                    _pdfPages[i - 1] = pageImage.bytes;
-                  });
-                }
-                await page.close();
-              } catch (e) {
-                print("Error rendering page $i: $e");
-              }
-            }
-            if (mounted) {
-              WidgetsBinding.instance.addPostFrameCallback((_) {
-                final width = MediaQuery.of(context).size.width;
-                final scale = width / 800.0;
-                _transformationController.value = Matrix4.identity()
-                  ..scale(scale);
-              });
-            }
-          })
-          .catchError((_) {});
+      PdfDocument.openFile(pdfPath).then((doc) {
+        if (mounted) {
+          setState(() {
+            _pdfDocument = doc;
+            _pdfPageCount = doc.pagesCount;
+            _pdfPages = List.filled(doc.pagesCount, null);
+          });
+          
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            final width = MediaQuery.of(context).size.width;
+            final scale = width / 800.0;
+            _transformationController.value = Matrix4.identity()..scale(scale);
+            _checkAndLoadVisiblePages();
+          });
+        }
+      }).catchError((_) {});
+    }
+  }
+
+  void _checkAndLoadVisiblePages() {
+    if (_pdfDocument == null) return;
+
+    final Matrix4 m = _transformationController.value;
+    final double scale = m.entry(0, 0);
+    final double ty = m.entry(1, 3);
+    final double currentOffset = -ty;
+
+    final double scaledPageHeight = 1131.0 * scale;
+    if (scaledPageHeight <= 0) return;
+
+    final int firstVisible = (currentOffset / scaledPageHeight).floor();
+    final int lastVisible = ((currentOffset + _viewportHeight) / scaledPageHeight).ceil();
+
+    // Preload +/- 1 page (reduced from 2 for better performance)
+    // Visible pages yüksek öncelikle, ötesi daha sonra yüklenir
+    final int startPage = math.max(0, firstVisible - 1);
+    final int endPage = math.min(_pdfPageCount - 1, lastVisible + 1);
+
+    // Görünür sayfaları önce yükle (firstVisible to lastVisible)
+    final List<int> visiblePages = [];
+    final List<int> preloadPages = [];
+
+    for (int i = startPage; i <= endPage; i++) {
+      if (_pdfPages[i] == null && !_loadingPages.contains(i)) {
+        if (i >= firstVisible && i <= lastVisible) {
+          visiblePages.add(i); // Visible first
+        } else {
+          preloadPages.add(i); // Then preload adjacent
+        }
+      }
+    }
+
+    // Görünür sayfaları hemen yükle, ötesini daha sonra
+    final pagesToLoadNow = visiblePages;
+    final pagesToLoadLater = preloadPages;
+
+    // Bellek yönetimi: daha eski sayfaları unload et
+    bool didUnload = false;
+    for (int i = 0; i < _pdfPageCount; i++) {
+      if ((i < startPage - 2 || i > endPage + 2) && _pdfPages[i] != null) {
+        _pdfPages[i] = null; // Unload to save memory
+        didUnload = true;
+      }
+    }
+
+    if (pagesToLoadNow.isNotEmpty) {
+      _enqueuePagesToLoad(pagesToLoadNow);
+    }
+
+    // Preload later pages with lower priority
+    if (pagesToLoadLater.isNotEmpty) {
+      Future.delayed(Duration(milliseconds: 200), () {
+        if (mounted) {
+          _enqueuePagesToLoad(pagesToLoadLater);
+        }
+      });
+    }
+
+    if (didUnload && mounted) {
+      setState(() {});
+    }
+  }
+
+  void _enqueuePagesToLoad(List<int> pages) async {
+    for (int i in pages) {
+      _loadingPages.add(i);
+    }
+
+    // Sayfaları paralel olarak yükle ama maksimum 2 eş zamanlı render
+    // (CPU/GPU üzerinde aşırı yük binmemesi için)
+    const maxConcurrent = 2;
+    for (int i = 0; i < pages.length; i += maxConcurrent) {
+      final batch = pages.sublist(
+        i,
+        math.min(i + maxConcurrent, pages.length),
+      );
+
+      await Future.wait(batch.map((pageIdx) async {
+        if (!mounted) return;
+        if (_pdfPages[pageIdx] != null) {
+          _loadingPages.remove(pageIdx);
+          return;
+        }
+
+        try {
+          final page = await _pdfDocument!.getPage(pageIdx + 1);
+          // Optimize: JPEG çözünürlüğünü azalt mobile/tablet için
+          // Desktop: full resolution, Mobile: %80 of page size
+          final scale = MediaQuery.of(context).size.width / 800.0;
+          final renderWidth = (page.width * scale).toInt();
+          final renderHeight = (page.height * scale).toInt();
+
+          final pageImage = await page.render(
+            width: renderWidth,
+            height: renderHeight,
+            format: PdfPageImageFormat.jpeg,
+          );
+
+          if (mounted && pageImage != null) {
+            setState(() {
+              _pdfPages[pageIdx] = pageImage.bytes;
+            });
+          }
+          await page.close();
+        } catch (e) {
+          print("Error rendering page $pageIdx: $e");
+        }
+        _loadingPages.remove(pageIdx);
+      }));
     }
   }
 
@@ -201,6 +321,8 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
       }
     }
     _textFocusNode.dispose();
+    _scrollDebounceTimer?.cancel();
+    _transformationController.removeListener(_onScrollChanged);
     _transformationController.dispose();
     _penChannel.setMethodCallHandler(null);
     super.dispose();
@@ -472,27 +594,41 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                         clipBehavior: Clip.none,
                                         children: [
                                           // 0. PDF Background Layer
+                                          // RepaintBoundary: PDF layer'ı çizim layer'ından
+                                          // ayrıştırarak çizim sırasında yeniden render edilmesini engelle
                                           if (_hasPdf && _pdfPages.isNotEmpty)
                                             Positioned.fill(
-                                              child: IgnorePointer(
-                                                child: Column(
-                                                  children: _pdfPages
-                                                      .map(
-                                                        (bytes) => Expanded(
-                                                          child: SizedBox(
-                                                            width:
-                                                                double.infinity,
-                                                            child: bytes != null
-                                                                ? Image.memory(
-                                                                    bytes,
-                                                                    fit: BoxFit
-                                                                        .fill,
-                                                                  )
-                                                                : const SizedBox(),
+                                              child: RepaintBoundary(
+                                                child: IgnorePointer(
+                                                  child: Column(
+                                                    children: _pdfPages
+                                                        .asMap()
+                                                        .entries
+                                                        .map(
+                                                          (entry) => Expanded(
+                                                            child: SizedBox(
+                                                              width: double.infinity,
+                                                              child: entry.value != null
+                                                                  ? Image.memory(
+                                                                      entry.value!,
+                                                                      fit: BoxFit.fill,
+                                                                      gaplessPlayback: true,
+                                                                      filterQuality: FilterQuality.medium,
+                                                                    )
+                                                                  : Container(
+                                                                      color: Colors.white,
+                                                                      child: Center(
+                                                                        child: CircularProgressIndicator(
+                                                                          color: Colors.grey.withValues(alpha: 0.3),
+                                                                          strokeWidth: 2,
+                                                                        ),
+                                                                      ),
+                                                                    ),
+                                                            ),
                                                           ),
-                                                        ),
-                                                      )
-                                                      .toList(),
+                                                        )
+                                                        .toList(),
+                                                  ),
                                                 ),
                                               ),
                                             ),
@@ -664,6 +800,8 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                     );
                                                   },
                                                   onPointerMove: (event) {
+                                                    // Fast path: Ignore non-drawing events early
+                                                    if (_multiTouchGesture) return;
                                                     if (_cropImageId != null) {
                                                       _handleCropPointerMove(
                                                         event,
@@ -675,9 +813,6 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                       event,
                                                       activeNote,
                                                     )) {
-                                                      return;
-                                                    }
-                                                    if (_multiTouchGesture) {
                                                       return;
                                                     }
                                                     if (!_shouldDraw(event)) {
@@ -782,16 +917,18 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                     color: Colors.transparent,
                                                     width: double.infinity,
                                                     height: double.infinity,
-                                                    child: CustomPaint(
-                                                      painter: StrokePainter(
-                                                        strokes:
-                                                            activeNote.strokes,
-                                                        currentStroke:
-                                                            _currentStroke,
-                                                        backgroundColor:
-                                                            canvasBackgroundColor,
-                                                        hasPdf: _hasPdf,
-                                                      ),
+                                                    child: ValueListenableBuilder<int>(
+                                                      valueListenable: _strokeUpdateNotifier,
+                                                      builder: (context, _, __) {
+                                                        return CustomPaint(
+                                                          painter: StrokePainter(
+                                                            strokes: activeNote.strokes,
+                                                            currentStroke: _currentStroke,
+                                                            backgroundColor: canvasBackgroundColor,
+                                                            hasPdf: _hasPdf,
+                                                          ),
+                                                        );
+                                                      },
                                                     ),
                                                   ),
                                                 ),
@@ -907,6 +1044,133 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                             activeNote,
                             canvasBackgroundColor,
                             _hasPdf,
+                          ),
+
+                          // Özel Kaydırma Çubuğu (Custom Scrollbar)
+                          AnimatedBuilder(
+                            animation: _transformationController,
+                            builder: (context, child) {
+                              final Matrix4 m = _transformationController.value;
+                              final double scale = m.entry(0, 0);
+                              final double ty = m.entry(1, 3);
+                              final double scaledHeight = canvasHeight * scale;
+                              
+                              if (scaledHeight <= _viewportHeight) {
+                                return const SizedBox.shrink();
+                              }
+                              
+                              final double maxOffset = scaledHeight - _viewportHeight;
+                              double currentOffset = -ty;
+                              if (currentOffset < 0) currentOffset = 0;
+                              if (currentOffset > maxOffset) currentOffset = maxOffset;
+                              
+                              // Google Drive style fixed height thumb
+                              final double thumbHeight = 48.0;
+                              final double maxThumbTop = _viewportHeight - thumbHeight;
+                              final double scrollRatio = maxOffset == 0 ? 0 : currentOffset / maxOffset;
+                              final double thumbTop = scrollRatio * maxThumbTop;
+                              
+                              int totalPages = _hasPdf ? _pdfPageCount : activeNote.pageCount;
+                              if (totalPages < 1) totalPages = 1;
+                              double pageHeight = (canvasHeight * scale) / totalPages;
+                              int currentPage = ((currentOffset + (_viewportHeight / 3)) / pageHeight).floor() + 1;
+                              if (currentPage < 1) currentPage = 1;
+                              if (currentPage > totalPages) currentPage = totalPages;
+                              
+                              return Positioned(
+                                right: 0,
+                                top: 0,
+                                bottom: 0,
+                                width: 120, // Badge + thumb için geniş alan
+                                child: Stack(
+                                  children: [
+                                    // Dokunma (Touch) Alanı
+                                    Positioned(
+                                      right: 0,
+                                      top: 0,
+                                      bottom: 0,
+                                      width: 40,
+                                      child: GestureDetector(
+                                        behavior: HitTestBehavior.opaque,
+                                        onVerticalDragUpdate: (details) {
+                                          final double newThumbTop = thumbTop + details.delta.dy;
+                                          double newScrollRatio = maxThumbTop > 0 ? newThumbTop / maxThumbTop : 0;
+                                          if (newScrollRatio < 0) newScrollRatio = 0;
+                                          if (newScrollRatio > 1) newScrollRatio = 1;
+                                          
+                                          final double newOffset = newScrollRatio * maxOffset;
+                                          final Matrix4 newMatrix = _transformationController.value.clone();
+                                          newMatrix.setEntry(1, 3, -newOffset);
+                                          _transformationController.value = newMatrix;
+                                        },
+                                        onTapDown: (details) {
+                                          double tapY = details.localPosition.dy;
+                                          double newThumbTop = tapY - (thumbHeight / 2);
+                                          double newScrollRatio = maxThumbTop > 0 ? newThumbTop / maxThumbTop : 0;
+                                          if (newScrollRatio < 0) newScrollRatio = 0;
+                                          if (newScrollRatio > 1) newScrollRatio = 1;
+                                          
+                                          final double newOffset = newScrollRatio * maxOffset;
+                                          final Matrix4 newMatrix = _transformationController.value.clone();
+                                          newMatrix.setEntry(1, 3, -newOffset);
+                                          _transformationController.value = newMatrix;
+                                        },
+                                      ),
+                                    ),
+                                    // Görsel Thumb & Badge (Drive stili)
+                                    Positioned(
+                                      right: 0,
+                                      top: thumbTop,
+                                      child: IgnorePointer(
+                                        child: Row(
+                                          mainAxisAlignment: MainAxisAlignment.end,
+                                          crossAxisAlignment: CrossAxisAlignment.center,
+                                          children: [
+                                            // Sayfa Badge
+                                            Container(
+                                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                              decoration: BoxDecoration(
+                                                color: const Color(0xFF303030).withValues(alpha: 0.9),
+                                                borderRadius: BorderRadius.circular(16),
+                                              ),
+                                              child: Text(
+                                                '$currentPage / $totalPages',
+                                                style: const TextStyle(
+                                                  color: Colors.white,
+                                                  fontSize: 13,
+                                                  fontWeight: FontWeight.w600,
+                                                  letterSpacing: 0.5,
+                                                ),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 8),
+                                            // Thumb (Yarım hap şeklinde)
+                                            Container(
+                                              width: 32,
+                                              height: thumbHeight,
+                                              decoration: BoxDecoration(
+                                                color: const Color(0xFF303030).withValues(alpha: 0.9),
+                                                borderRadius: const BorderRadius.only(
+                                                  topLeft: Radius.circular(24),
+                                                  bottomLeft: Radius.circular(24),
+                                                ),
+                                              ),
+                                              child: const Center(
+                                                child: Icon(
+                                                  Icons.unfold_more,
+                                                  color: Colors.white,
+                                                  size: 20,
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
                           ),
                         ],
                       );
@@ -1206,12 +1470,13 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     return Container(
       color: theme.colorScheme.surface,
       height: 56.0,
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 16.0),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
+      child: Scrollbar(
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 16.0),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
             // Color Picker
             ..._colors.map(
               (color) => GestureDetector(
@@ -1558,6 +1823,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
             const SizedBox(width: 24),
           ],
         ),
+      ),
       ),
     );
   }
@@ -2100,6 +2366,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
         color: finalStrokeColor,
         strokeWidth: strokeSize,
       );
+      _lastRecordedPoint = Offset(clampedX, clampedY); // Noktaları filtrelemek için sıfırla
       // Clear redo history when new stroke starts
       _undoHistory.clear();
     });
@@ -2109,6 +2376,13 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     if (_multiTouchGesture) return;
     if (_currentStroke == null) return;
 
+    // Pointer event throttling: 8ms başına bir kez işle (120 FPS desteği)
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now - _lastProcessedPointerMoveTime < _pointerMoveThrottleMs) {
+      return; // Çok erken event, atla
+    }
+    _lastProcessedPointerMoveTime = now;
+
     final RenderBox? renderBox =
         _canvasKey.currentContext?.findRenderObject() as RenderBox?;
     if (renderBox == null) return;
@@ -2117,12 +2391,23 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     final clampedX = offset.dx;
     final clampedY = offset.dy;
 
-    setState(() {
-      _debugPenState =
-          "Move: buttons=${event.buttons}, kind=${event.kind.name}";
-      _currentStroke!.points.add(model.Point(clampedX, clampedY));
-      _currentStroke!.pressure.add(pressure);
-    });
+    // PDF arka planını yeniden render etmemek için:
+    // _currentStroke verisini güncelle ama setState ÇAĞIRMA.
+    // Sadece çizim katmanını tetikleyen ValueNotifier'ı güncelle.
+
+    // Punto filtreleme: çok yakın noktaları atla (Catmull-Rom smoothing zaten yapılıyor)
+    final currentPoint = Offset(clampedX, clampedY);
+    if (_lastRecordedPoint != null) {
+      final distance = (currentPoint - _lastRecordedPoint!).distance;
+      if (distance < _minPointDistance) {
+        return; // Çok yakın nokta, atla
+      }
+    }
+
+    _lastRecordedPoint = currentPoint;
+    _currentStroke!.points.add(model.Point(clampedX, clampedY));
+    _currentStroke!.pressure.add(pressure);
+    _strokeUpdateNotifier.value++; // Sadece çizim layer'ını tetikle
   }
 
   void _onPointerUp(PointerEvent event, model.InknoteModel activeNote) {
@@ -2184,6 +2469,11 @@ class StrokePainter extends CustomPainter {
   /// Canvas: 1.0 (model değeri kullanılır). Thumbnail: 3.0 (canvas ile eşleşir).
   final double textScale;
 
+  // Önceki durum: smart repaint için stroke sayısı ve currentStroke referansını sakla
+  int _lastStrokeCount = 0;
+  model.Stroke? _lastCurrentStroke;
+  List<model.TextData>? _lastTexts;
+
   StrokePainter({
     required this.strokes,
     this.texts,
@@ -2195,8 +2485,13 @@ class StrokePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    // We must use a saveLayer if we have erasers, so they erase only drawings and not the background grid.
-    canvas.saveLayer(Rect.fromLTWH(0, 0, size.width, size.height), Paint());
+    // Sadece silgi varsa saveLayer kullan (masraflı bir operasyon)
+    final hasEraser = strokes.any((s) => s.color == '#00000000') ||
+        (currentStroke != null && currentStroke!.color == '#00000000');
+
+    if (hasEraser) {
+      canvas.saveLayer(Rect.fromLTWH(0, 0, size.width, size.height), Paint());
+    }
 
     for (final stroke in strokes) {
       _paintStroke(canvas, stroke);
@@ -2212,7 +2507,9 @@ class StrokePainter extends CustomPainter {
       }
     }
 
-    canvas.restore();
+    if (hasEraser) {
+      canvas.restore();
+    }
   }
 
   void _paintText(Canvas canvas, model.TextData textData) {
@@ -2266,13 +2563,17 @@ class StrokePainter extends CustomPainter {
       );
     }
 
+    // Optimize stroke smoothing for performance:
+    // - thinning: 0.7 → point pressure variation for realistic pens
+    // - smoothing: 0.6 → better curve quality with fewer points
+    // - streamline: 0.65 → aggressive point reduction without losing quality
     final stroke = getStroke(
       points,
       options: StrokeOptions(
         size: strokeData.strokeWidth,
         thinning: 0.7,
-        smoothing: 0.5,
-        streamline: 0.5,
+        smoothing: 0.6, // Slightly increased for smoother curves
+        streamline: 0.65, // More aggressive streamline for fewer points
         simulatePressure:
             false, // Turn off simulation, rely on actual pressure from stylus
       ),
@@ -2318,7 +2619,31 @@ class StrokePainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) => true;
+  bool shouldRepaint(covariant StrokePainter oldDelegate) {
+    // Stroke sayısı değişti mi?
+    if (strokes.length != oldDelegate.strokes.length) return true;
+
+    // Çizim halı gelişti mi (yeni noktalar eklendi)?
+    // currentStroke referansı değişmişse veya içeriği değişmişse repaint et.
+    if (currentStroke != oldDelegate.currentStroke) return true;
+    if (currentStroke != null &&
+        oldDelegate.currentStroke != null &&
+        currentStroke!.points.length != oldDelegate.currentStroke!.points.length) {
+      return true;
+    }
+
+    // Metin eklenmiş/silinmiş/değişmiş mi?
+    if (texts?.length != oldDelegate.texts?.length) return true;
+
+    // Arka plan rengi değişti mi?
+    if (backgroundColor != oldDelegate.backgroundColor) return true;
+
+    // PDF durumu değişti mi?
+    if (hasPdf != oldDelegate.hasPdf) return true;
+
+    // Hiçbir şey değişmedi → repaint'e gerek yok
+    return false;
+  }
 }
 
 // Background Grid Painter
