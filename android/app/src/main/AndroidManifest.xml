@@ -10,6 +10,14 @@
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <!-- Android 13+ için bildirim izni -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Sesli not kaydı için mikrofon izni -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Not hatırlatmaları (madde 2): cihaz yeniden başlatıldığında
+         zamanlanmış hatırlatmaların yeniden kurulabilmesi ve tam zamanında
+         (exact alarm) tetiklenebilmesi için gereken izinler
+         (flutter_local_notifications kurulum belgeleri). -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
 
     <application
         android:label="inkflow"
@@ -40,6 +48,21 @@
             </intent-filter>
         </receiver>
 
+        <!-- flutter_local_notifications: zamanlanmış hatırlatmaları (madde 2)
+             gerçekten göstermek ve cihaz yeniden başladığında yeniden
+             kurmak için gereken alıcılar (bkz. paketin README'si). -->
+        <receiver android:exported="false"
+            android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationReceiver" />
+        <receiver android:exported="false"
+            android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationBootReceiver">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON"/>
+            </intent-filter>
+        </receiver>
+
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -60,6 +83,22 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+
+            <!-- Harici uygulamalardan PDF açmak / paylaşmak için gereken intent filtreleri -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="file" />
+                <data android:scheme="content" />
+                <data android:mimeType="application/pdf" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/pdf" />
             </intent-filter>
         </activity>
         <!-- Don't delete the meta-data below.

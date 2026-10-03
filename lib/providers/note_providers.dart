@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:io';
-import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
@@ -9,9 +8,37 @@ import '../data/repositories/note_repository.dart';
 import '../services/drive_sync_service.dart';
 import '../services/inknote_manager.dart';
 import '../utils/ocr_service.dart';
+import '../services/pdf_ocr/drive_ocr_cache_repository.dart';
+import '../services/pdf_ocr/pdf_hash_service.dart';
+import '../services/pdf_ocr/pdf_ocr_pipeline.dart';
+import '../services/audio/audio_recorder_service.dart';
+import '../services/audio/transcription_service.dart';
+import '../services/reminder_service.dart';
 
 final ocrServiceProvider = Provider<OcrService>((ref) {
   final service = OcrService();
+  ref.onDispose(() => service.dispose());
+  return service;
+});
+
+final audioRecorderServiceProvider = Provider<AudioRecorderService>((ref) {
+  final service = AudioRecorderService();
+  ref.onDispose(() => service.dispose());
+  return service;
+});
+
+final transcriptionServiceProvider = Provider<TranscriptionService>((ref) {
+  return TranscriptionService();
+});
+
+final pdfOcrCacheRepositoryProvider = Provider<DriveOcrCacheRepository>((ref) {
+  return DriveOcrCacheRepository(ref.read(driveSyncServiceProvider));
+});
+
+final pdfTextIndexServiceProvider = Provider<PdfTextIndexService>((ref) {
+  final service = PdfTextIndexService(
+    driveCache: ref.read(pdfOcrCacheRepositoryProvider),
+  );
   ref.onDispose(() => service.dispose());
   return service;
 });
@@ -189,6 +216,10 @@ class NotesNotifier extends Notifier<List<InknoteModel>> {
     // Bekleyen debounce kaydı varsa aynı nesne olduğundan zaten güncel.
     _pendingSaves.remove(id);
     _saveTimers.remove(id)?.cancel();
+    // Çöpe taşınan bir not için zamanlanmış hatırlatma tetiklenmemeli.
+    for (final r in target.reminders) {
+      unawaited(ReminderService.instance.cancel(r.notificationId));
+    }
 
     // Çöp kutusuna taşınan not artık ana listede görünmemeli.
     state = state.where((n) => n.id != id).toList();
@@ -292,13 +323,37 @@ class NotesNotifier extends Notifier<List<InknoteModel>> {
           : (InknoteManager.assetNamesOfNote(note)..removeAll(keepAssets));
       assetsToDeleteLocally.addAll(assets);
       deletions.add(NoteDeletion(id, assets.toList()));
+      // Kalıcı silinen notun zamanlanmış hatırlatmaları da iptal edilmeli.
+      if (note != null) {
+        for (final r in note.reminders) {
+          unawaited(ReminderService.instance.cancel(r.notificationId));
+        }
+      }
 
       // Bekleyen debounce kaydı silinen notu diriltmesin.
       _pendingSaves.remove(id);
       _saveTimers.remove(id)?.cancel();
     }
 
-    // 3. Yerel silme: dosyalar paralel, UI hemen güncellenir.
+    // 3. Silinen notların PDF'leri gerçekten yerelden kaldırılıyorsa (başka
+    //    canlı not aynı dosyayı kullanmıyorsa), Drive'daki OCR önbelleği de
+    //    öksüz kalmasın diye içerik hash'i dosya silinmeden önce hesaplanır.
+    final pdfHashesToDeleteFromDrive = <String>[];
+    for (final id in ids) {
+      final pdfPath = byId[id]?.pdfPath;
+      if (pdfPath == null) continue;
+      final assetName = InknoteManager.assetNameOfPath(pdfPath);
+      if (assetName == null || !assetsToDeleteLocally.contains(assetName)) {
+        continue;
+      }
+      try {
+        pdfHashesToDeleteFromDrive.add(await PdfHashService.sha256File(pdfPath));
+      } catch (_) {
+        // Dosya zaten yoksa/okunamıyorsa Drive temizliği atlanır.
+      }
+    }
+
+    // 4. Yerel silme: dosyalar paralel, UI hemen güncellenir.
     final assetsDir = await InknoteManager.assetsDirPath();
     await Future.wait([
       for (final id in ids) repository.deleteNote(id),
@@ -308,8 +363,16 @@ class NotesNotifier extends Notifier<List<InknoteModel>> {
     state = state.where((n) => !idSet.contains(n.id)).toList();
     ref.invalidate(trashedNotesProvider);
 
-    // 4. Google Drive'dan sil (ilerleme bildirilir).
+    // 5. Google Drive'dan sil (ilerleme bildirilir).
     await driveSync.deleteNotes(deletions, onProgress: onProgress);
+
+    // 6. Drive'daki OCR önbelleğini temizle (best-effort).
+    if (pdfHashesToDeleteFromDrive.isNotEmpty) {
+      final ocrCache = ref.read(pdfOcrCacheRepositoryProvider);
+      await Future.wait(
+        pdfHashesToDeleteFromDrive.map(ocrCache.delete),
+      );
+    }
   }
 
   Future<void> _deleteFileQuietly(String path) async {

@@ -56,6 +56,9 @@ class InknoteManager {
     for (final img in note.images) {
       add(img.path);
     }
+    for (final audio in note.audioNotes) {
+      add(audio.path);
+    }
     return names;
   }
 
@@ -77,6 +80,12 @@ class InknoteManager {
         if (item is Map) add(item['path']);
       }
     }
+    final audioNotes = json['audioNotes'];
+    if (audioNotes is List) {
+      for (final item in audioNotes) {
+        if (item is Map) add(item['path']);
+      }
+    }
     return names;
   }
 
@@ -94,6 +103,14 @@ class InknoteManager {
     final images = json['images'];
     if (images is List) {
       for (final item in images) {
+        if (item is Map && item.containsKey('path')) {
+          item['path'] = remap(item['path']);
+        }
+      }
+    }
+    final audioNotes = json['audioNotes'];
+    if (audioNotes is List) {
+      for (final item in audioNotes) {
         if (item is Map && item.containsKey('path')) {
           item['path'] = remap(item['path']);
         }

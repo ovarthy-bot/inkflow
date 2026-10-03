@@ -8,6 +8,9 @@ class InknoteModel {
   List<Stroke> strokes;
   List<TextData> texts;
   List<ImageData> images;
+  List<AudioNoteData> audioNotes;
+  List<ChecklistData> checklists;
+  List<ReminderData> reminders;
   bool isDeleted;
   DateTime? deletedAt;
   String? pdfPath;
@@ -30,6 +33,9 @@ class InknoteModel {
     List<Stroke>? strokes,
     List<TextData>? texts,
     List<ImageData>? images,
+    List<AudioNoteData>? audioNotes,
+    List<ChecklistData>? checklists,
+    List<ReminderData>? reminders,
     this.isDeleted = false,
     this.deletedAt,
     this.pdfPath,
@@ -38,7 +44,10 @@ class InknoteModel {
   }) : tags = tags ?? [],
        strokes = strokes ?? [],
        texts = texts ?? [],
-       images = images ?? [];
+       images = images ?? [],
+       audioNotes = audioNotes ?? [],
+       checklists = checklists ?? [],
+       reminders = reminders ?? [];
 
   bool get isEmptyContent =>
       strokes.isEmpty &&
@@ -46,7 +55,10 @@ class InknoteModel {
       texts.isEmpty &&
       pdfPath == null &&
       imagePath == null &&
-      images.isEmpty;
+      images.isEmpty &&
+      audioNotes.isEmpty &&
+      checklists.isEmpty &&
+      reminders.isEmpty;
 
   Map<String, dynamic> toJson() => {
     'id': id,
@@ -58,6 +70,9 @@ class InknoteModel {
     'strokes': strokes.map((s) => s.toJson()).toList(),
     'texts': texts.map((t) => t.toJson()).toList(),
     'images': images.map((i) => i.toJson()).toList(),
+    'audioNotes': audioNotes.map((a) => a.toJson()).toList(),
+    'checklists': checklists.map((c) => c.toJson()).toList(),
+    'reminders': reminders.map((r) => r.toJson()).toList(),
     'isDeleted': isDeleted,
     'deletedAt': deletedAt?.toIso8601String(),
     'pdfPath': pdfPath,
@@ -86,6 +101,21 @@ class InknoteModel {
       images:
           (json['images'] as List<dynamic>?)
               ?.map((i) => ImageData.fromJson(i as Map<String, dynamic>))
+              .toList() ??
+          [],
+      audioNotes:
+          (json['audioNotes'] as List<dynamic>?)
+              ?.map((a) => AudioNoteData.fromJson(a as Map<String, dynamic>))
+              .toList() ??
+          [],
+      checklists:
+          (json['checklists'] as List<dynamic>?)
+              ?.map((c) => ChecklistData.fromJson(c as Map<String, dynamic>))
+              .toList() ??
+          [],
+      reminders:
+          (json['reminders'] as List<dynamic>?)
+              ?.map((r) => ReminderData.fromJson(r as Map<String, dynamic>))
               .toList() ??
           [],
       isDeleted: json['isDeleted'] ?? false,
@@ -154,6 +184,79 @@ class ImageData {
   );
 }
 
+class TranscriptSegment {
+  double start; // seconds
+  double end; // seconds
+  String text;
+
+  TranscriptSegment({
+    required this.start,
+    required this.end,
+    required this.text,
+  });
+
+  Map<String, dynamic> toJson() => {'start': start, 'end': end, 'text': text};
+
+  factory TranscriptSegment.fromJson(Map<String, dynamic> json) =>
+      TranscriptSegment(
+        start: (json['start'] as num).toDouble(),
+        end: (json['end'] as num).toDouble(),
+        text: json['text'] ?? '',
+      );
+}
+
+class AudioNoteData {
+  String id;
+  String path;
+  int durationMs;
+  DateTime createdAt;
+  String? language;
+  String? transcriptText;
+  List<TranscriptSegment> transcriptSegments;
+
+  AudioNoteData({
+    required this.id,
+    required this.path,
+    required this.durationMs,
+    required this.createdAt,
+    this.language,
+    this.transcriptText,
+    List<TranscriptSegment>? transcriptSegments,
+  }) : transcriptSegments = transcriptSegments ?? [];
+
+  bool get hasTranscript =>
+      transcriptSegments.isNotEmpty ||
+      (transcriptText != null && transcriptText!.isNotEmpty);
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'path': path,
+    'durationMs': durationMs,
+    'createdAt': createdAt.toIso8601String(),
+    'language': language,
+    'transcriptText': transcriptText,
+    'transcriptSegments': transcriptSegments.map((s) => s.toJson()).toList(),
+  };
+
+  factory AudioNoteData.fromJson(Map<String, dynamic> json) => AudioNoteData(
+    id: json['id'],
+    path: json['path'],
+    durationMs: (json['durationMs'] as num?)?.toInt() ?? 0,
+    createdAt: json['createdAt'] != null
+        ? DateTime.parse(json['createdAt'])
+        : DateTime.now(),
+    language: json['language'],
+    transcriptText: json['transcriptText'],
+    transcriptSegments:
+        (json['transcriptSegments'] as List<dynamic>?)
+            ?.map(
+              (s) => TranscriptSegment.fromJson(s as Map<String, dynamic>),
+            )
+            .toList() ??
+        [],
+  );
+}
+
 class Stroke {
   List<Point> points;
   List<double> pressure;
@@ -196,42 +299,226 @@ class Point {
       Point((json['x'] as num).toDouble(), (json['y'] as num).toDouble());
 }
 
+/// A sub-range of a [TextData.text] rendered in a color different from the
+/// block's base [TextData.colorValue] — lets the user recolor just the
+/// selected words instead of the whole text box. Ranges are kept
+/// non-overlapping (see [TextData.setColorForRange]); offsets are UTF-16
+/// code-unit indices, matching [TextSelection] and [String.substring].
+class TextColorRange {
+  int start;
+  int end;
+  int colorValue;
+
+  TextColorRange({
+    required this.start,
+    required this.end,
+    required this.colorValue,
+  });
+
+  Map<String, dynamic> toJson() => {
+    'start': start,
+    'end': end,
+    'colorValue': colorValue,
+  };
+
+  factory TextColorRange.fromJson(Map<String, dynamic> json) =>
+      TextColorRange(
+        start: json['start'] as int,
+        end: json['end'] as int,
+        colorValue: json['colorValue'] as int,
+      );
+}
+
 class TextData {
   String id;
   String text;
   double x;
   double y;
+  // Legacy: box width/left position from before text blocks became fixed,
+  // full-page-width inline blocks (see CanvasWidget's `_kTextBoxWidth`/
+  // `_kPageContentLeft`, which the renderer now uses instead). Kept only so
+  // notes saved by older app versions still deserialize.
+  double width;
+  // Minimum height; 0.0 means "no explicit minimum — just fit the content",
+  // which also matches every note saved before this field existed. The
+  // actually-rendered height is always max(height, content-required-height).
+  double height;
   int colorValue;
   double fontSize;
   bool isBold;
+  // Selected-text coloring (see TextColorRange doc): ranges override
+  // [colorValue] for the substring they cover; everything else renders in
+  // [colorValue] as before. Empty for every block that was never recolored.
+  List<TextColorRange> colorRanges;
+
+  static const double defaultWidth = 220.0;
 
   TextData({
     required this.id,
     required this.text,
     required this.x,
     required this.y,
+    this.width = defaultWidth,
+    this.height = 0.0,
     required this.colorValue,
     required this.fontSize,
     this.isBold = false,
-  });
+    List<TextColorRange>? colorRanges,
+  }) : colorRanges = colorRanges ?? [];
+
+  /// Recolors [start, end) to [newColorValue], splitting/trimming any
+  /// existing ranges that overlap it so ranges never overlap afterwards.
+  void setColorForRange(int start, int end, int newColorValue) {
+    final len = text.length;
+    final s = start.clamp(0, len);
+    final e = end.clamp(0, len);
+    if (s >= e) return;
+    final kept = <TextColorRange>[];
+    for (final r in colorRanges) {
+      if (r.end <= s || r.start >= e) {
+        kept.add(r);
+        continue;
+      }
+      if (r.start < s) {
+        kept.add(TextColorRange(start: r.start, end: s, colorValue: r.colorValue));
+      }
+      if (r.end > e) {
+        kept.add(TextColorRange(start: e, end: r.end, colorValue: r.colorValue));
+      }
+    }
+    kept.add(TextColorRange(start: s, end: e, colorValue: newColorValue));
+    kept.sort((a, b) => a.start.compareTo(b.start));
+    colorRanges = kept;
+  }
 
   Map<String, dynamic> toJson() => {
     'id': id,
     'text': text,
     'x': x,
     'y': y,
+    'width': width,
+    'height': height,
     'colorValue': colorValue,
     'fontSize': fontSize,
     'isBold': isBold,
+    'colorRanges': colorRanges.map((r) => r.toJson()).toList(),
   };
 
-  factory TextData.fromJson(Map<String, dynamic> json) => TextData(
+  factory TextData.fromJson(Map<String, dynamic> json) {
+    final x = (json['x'] as num).toDouble();
+    // Notes saved before width/height existed: backfill using the exact
+    // formula the old renderer used (page width 800 - x - 16 margin), so
+    // upgraded notes keep wrapping identically instead of suddenly reflowing.
+    final legacyWidth = (800.0 - x - 16.0).clamp(60.0, 800.0);
+    return TextData(
+      id: json['id'],
+      text: json['text'],
+      x: x,
+      y: (json['y'] as num).toDouble(),
+      width: (json['width'] as num?)?.toDouble() ?? legacyWidth,
+      height: (json['height'] as num?)?.toDouble() ?? 0.0,
+      colorValue: json['colorValue'],
+      fontSize: (json['fontSize'] as num).toDouble(),
+      isBold: json['isBold'] ?? false,
+      colorRanges: (json['colorRanges'] as List<dynamic>?)
+          ?.map((r) => TextColorRange.fromJson(r as Map<String, dynamic>))
+          .toList(),
+    );
+  }
+}
+
+class ChecklistRow {
+  String id;
+  String text;
+  bool checked;
+
+  ChecklistRow({required this.id, required this.text, this.checked = false});
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'text': text,
+    'checked': checked,
+  };
+
+  factory ChecklistRow.fromJson(Map<String, dynamic> json) => ChecklistRow(
     id: json['id'],
-    text: json['text'],
+    text: json['text'] ?? '',
+    checked: json['checked'] ?? false,
+  );
+}
+
+/// Tek bir "yapılacaklar" bloğu: sayfada tek bir nesne olarak taşınır;
+/// içindeki satırlar (checkbox + metin) blok içinde ayrı ayrı eklenir,
+/// silinir, düzenlenir ve işaretlenir.
+class ChecklistData {
+  String id;
+  double x;
+  double y;
+  double width;
+  int colorValue;
+  List<ChecklistRow> rows;
+
+  ChecklistData({
+    required this.id,
+    required this.x,
+    required this.y,
+    this.width = 260.0,
+    this.colorValue = 0xFF000000,
+    List<ChecklistRow>? rows,
+  }) : rows = rows ?? [];
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'x': x,
+    'y': y,
+    'width': width,
+    'colorValue': colorValue,
+    'rows': rows.map((r) => r.toJson()).toList(),
+  };
+
+  factory ChecklistData.fromJson(Map<String, dynamic> json) => ChecklistData(
+    id: json['id'],
     x: (json['x'] as num).toDouble(),
     y: (json['y'] as num).toDouble(),
-    colorValue: json['colorValue'],
-    fontSize: (json['fontSize'] as num).toDouble(),
-    isBold: json['isBold'] ?? false,
+    width: (json['width'] as num?)?.toDouble() ?? 260.0,
+    colorValue: json['colorValue'] ?? 0xFF000000,
+    rows:
+        (json['rows'] as List<dynamic>?)
+            ?.map((r) => ChecklistRow.fromJson(r as Map<String, dynamic>))
+            .toList() ??
+        [],
+  );
+}
+
+/// Bir nota bağlı tek bir hatırlatma. [notificationId], işletim sistemi
+/// bildirim planlayıcısında (flutter_local_notifications) bu hatırlatmayı
+/// tanımlayan sabit tam sayıdır — güncelleme/iptal için kullanılır.
+class ReminderData {
+  String id;
+  DateTime triggerAt;
+  DateTime createdAt;
+  int notificationId;
+
+  ReminderData({
+    required this.id,
+    required this.triggerAt,
+    required this.createdAt,
+    required this.notificationId,
+  });
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'triggerAt': triggerAt.toIso8601String(),
+    'createdAt': createdAt.toIso8601String(),
+    'notificationId': notificationId,
+  };
+
+  factory ReminderData.fromJson(Map<String, dynamic> json) => ReminderData(
+    id: json['id'],
+    triggerAt: DateTime.parse(json['triggerAt']),
+    createdAt: json['createdAt'] != null
+        ? DateTime.parse(json['createdAt'])
+        : DateTime.now(),
+    notificationId: (json['notificationId'] as num).toInt(),
   );
 }

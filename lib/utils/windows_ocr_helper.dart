@@ -20,7 +20,7 @@ try {
     # WinRT tiplerini yükle
     [void][Windows.Media.Ocr.OcrEngine, Windows.Media.Ocr, ContentType=WindowsRuntime]
     [void][Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
-    [void][Windows.Media.Imaging.BitmapDecoder, Windows.Media.Imaging, ContentType=WindowsRuntime]
+    [void][Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
     [void][Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
     [void][Windows.Globalization.Language, Windows.Globalization, ContentType=WindowsRuntime]
 
@@ -34,7 +34,8 @@ try {
             Select-Object -First 1)
         $generic  = $method.MakeGenericMethod($ResultType)
         $netTask  = $generic.Invoke($null, @($Task))
-        $netTask.Wait(-1) | Out-Null
+        $netTask.Wait(20000) | Out-Null
+        if (-not $netTask.IsCompleted) { throw [System.TimeoutException]::new('OCR wait timeout') }
         $netTask.Result
     }
 
@@ -51,8 +52,8 @@ try {
                              ([Windows.Storage.StorageFile])
             $stream  = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) `
                              ([Windows.Storage.Streams.IRandomAccessStream])
-            $decoder = Await ([Windows.Media.Imaging.BitmapDecoder]::CreateAsync($stream)) `
-                             ([Windows.Media.Imaging.BitmapDecoder])
+            $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) `
+                             ([Windows.Graphics.Imaging.BitmapDecoder])
             $bitmap  = Await ($decoder.GetSoftwareBitmapAsync()) `
                              ([Windows.Graphics.Imaging.SoftwareBitmap])
             $ocr     = Await ($engine.RecognizeAsync($bitmap)) `

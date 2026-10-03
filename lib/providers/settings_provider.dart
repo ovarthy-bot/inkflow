@@ -7,12 +7,16 @@ class AppSettings {
   final Color backgroundColor;
   final bool isTouchDrawingEnabled;
   final bool autoLaunchOnSPenRemove;
+  /// VARDİYA RAPORU modu (Ayarlar): açıkken kelime öneri çubuğu gösterilir ve
+  /// yazılan harfler anında büyük harfe çevrilir.
+  final bool isVardiyaRaporuEnabled;
 
   AppSettings({
     this.themeMode = ThemeMode.system,
     this.backgroundColor = Colors.black, // AMOLED Siyah varsayılan
     this.isTouchDrawingEnabled = false,
     this.autoLaunchOnSPenRemove = true,
+    this.isVardiyaRaporuEnabled = false,
   });
 
   AppSettings copyWith({
@@ -20,12 +24,14 @@ class AppSettings {
     Color? backgroundColor,
     bool? isTouchDrawingEnabled,
     bool? autoLaunchOnSPenRemove,
+    bool? isVardiyaRaporuEnabled,
   }) {
     return AppSettings(
       themeMode: themeMode ?? this.themeMode,
       backgroundColor: backgroundColor ?? this.backgroundColor,
       isTouchDrawingEnabled: isTouchDrawingEnabled ?? this.isTouchDrawingEnabled,
       autoLaunchOnSPenRemove: autoLaunchOnSPenRemove ?? this.autoLaunchOnSPenRemove,
+      isVardiyaRaporuEnabled: isVardiyaRaporuEnabled ?? this.isVardiyaRaporuEnabled,
     );
   }
 }
@@ -44,12 +50,14 @@ class SettingsNotifier extends Notifier<AppSettings> {
     final colorValue = prefs.getInt('backgroundColor') ?? Colors.black.toARGB32();
     final touchDrawing = prefs.getBool('isTouchDrawingEnabled') ?? false;
     final autoLaunch = prefs.getBool('autoLaunchOnSPenRemove') ?? true;
+    final vardiyaRaporu = prefs.getBool('isVardiyaRaporuEnabled') ?? false;
 
     state = AppSettings(
       themeMode: ThemeMode.values[themeIndex],
       backgroundColor: Color(colorValue),
       isTouchDrawingEnabled: touchDrawing,
       autoLaunchOnSPenRemove: autoLaunch,
+      isVardiyaRaporuEnabled: vardiyaRaporu,
     );
   }
 
@@ -75,6 +83,12 @@ class SettingsNotifier extends Notifier<AppSettings> {
     state = state.copyWith(autoLaunchOnSPenRemove: enabled);
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool('autoLaunchOnSPenRemove', enabled);
+  }
+
+  Future<void> updateVardiyaRaporuEnabled(bool enabled) async {
+    state = state.copyWith(isVardiyaRaporuEnabled: enabled);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('isVardiyaRaporuEnabled', enabled);
   }
 }
 

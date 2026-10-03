@@ -2,11 +2,14 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../widgets/canvas_widget.dart';
+import '../widgets/voice/voice_notes_section.dart';
 import '../../providers/note_providers.dart';
 import '../../utils/pdf_exporter.dart';
 import '../../utils/file_storage_helper.dart';
+import '../../utils/text_selection_toolbar_helper.dart';
 import '../../data/models/inknote_model.dart' as model;
 import 'package:file_picker/file_picker.dart' as file_picker;
+import '../widgets/reminder_sheet.dart';
 
 class CanvasScreen extends ConsumerStatefulWidget {
   final model.InknoteModel note;
@@ -18,9 +21,59 @@ class CanvasScreen extends ConsumerStatefulWidget {
 }
 
 class _CanvasScreenState extends ConsumerState<CanvasScreen> {
+  // Kalıcı controller/focus: başlık her tuş vuruşunda notesProvider'ı
+  // güncellediği ve bu widget notesProvider'ı izlediği için, controller
+  // build() içinde satır-içi oluşturulsaydı HER tuş vuruşunda YENİDEN
+  // yaratılırdı. Bu da EditableText'in altındaki TextInputConnection'ı her
+  // seferinde sıfırlardı (composing/selection durumu kaybolur) — bazı
+  // klavyelerde (ör. Samsung) bunun sonucu, Backspace'in bir sonraki
+  // senkronizasyona kadar (bir Enter/newline ile) tepki vermemesidir.
+  // Controller artık State'te YAŞAR, sadece dış bir kaynaktan (ör. senkron)
+  // title değiştiğinde ve alan aktif olarak odakta DEĞİLKEN senkronize edilir
+  // — böylece kullanıcı yazarken imleç sıçramaz/IME durumu bozulmaz.
+  late final TextEditingController _titleController;
+  final FocusNode _titleFocusNode = FocusNode();
+
+  @override
+  void initState() {
+    super.initState();
+    _titleController = TextEditingController(text: widget.note.title)
+      ..selection = TextSelection.collapsed(offset: widget.note.title.length);
+  }
+
+  @override
+  void dispose() {
+    _titleController.dispose();
+    _titleFocusNode.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
-    final note = widget.note;
+    final baseNote = widget.note;
+    // notesProvider'daki güncel not: audioNotes gibi CanvasWidget dışında
+    // (bu ekranın kendi ağacında) yapılan mutasyonların anında görünmesi
+    // için activeNoteProvider yerine bunu izliyoruz. activeNoteProvider aynı
+    // referansla setNote() çağrıldığında (var olan tüm İçe Aktar akışlarında
+    // olduğu gibi) değişiklik bildirmiyor; notesProvider ise updateNote()
+    // her seferinde yeni bir liste ataması yaptığından güvenilir şekilde
+    // bildirim yapıyor.
+    final notes = ref.watch(notesProvider);
+    final note = notes.firstWhere(
+      (n) => n.id == baseNote.id,
+      orElse: () => baseNote,
+    );
+
+    // Title dışarıdan (senkron, başka bir ekran) değiştiyse controller'ı
+    // güncelle — ama SADECE alan odakta değilken, yoksa kullanıcı yazarken
+    // imleç başa sıçrar/IME durumu bozulur. Kendi onChanged'ımızın tetiklediği
+    // güncellemede controller.text zaten note.title'la aynıdır, no-op.
+    if (!_titleFocusNode.hasFocus && _titleController.text != note.title) {
+      _titleController.value = TextEditingValue(
+        text: note.title,
+        selection: TextSelection.collapsed(offset: note.title.length),
+      );
+    }
 
     // Set active note on build so CanvasWidget uses it
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -41,23 +94,47 @@ class _CanvasScreenState extends ConsumerState<CanvasScreen> {
       },
       child: Scaffold(
         appBar: _buildNormalAppBar(context, note),
-        body: SafeArea(child: CanvasWidget()),
+        body: SafeArea(
+          child: Column(
+            children: [
+              VoiceNotesSection(note: note),
+              const Expanded(child: CanvasWidget()),
+            ],
+          ),
+        ),
       ),
     );
   }
 
   AppBar _buildNormalAppBar(BuildContext context, model.InknoteModel note) {
     return AppBar(
+      // Varsayılan 56dp tek satırlık başlık, uzun başlıklar sarmalandığında
+      // (aşağıdaki maxLines:2) ikinci satırı kırpar. Sarmalanan başlığa yer
+      // açmak için standart yüksekliğe bir satır payı eklenir.
+      toolbarHeight: kToolbarHeight + 28,
       title: TextField(
-        controller: TextEditingController(text: note.title)
-          ..selection = TextSelection.collapsed(offset: note.title.length),
+        controller: _titleController,
+        focusNode: _titleFocusNode,
+        // Samsung Notes tarzı: uzun başlık yan tarafa taşmak/kırpılmak
+        // yerine ikinci satıra sarmalanır.
+        maxLines: 2,
+        minLines: 1,
+        textInputAction: TextInputAction.done,
+        // Bkz. CanvasWidget'taki metin kutusu TextField'ı: bazı Android
+        // klavyeleri sözlükte olmayan kelimeleri düzeltmeye çalışırken
+        // Backspace'i composing bölgesinde yutabiliyor.
+        autocorrect: false,
+        enableSuggestions: false,
+        contextMenuBuilder: buildEnlargedTextSelectionToolbar,
         decoration: const InputDecoration(
           border: InputBorder.none,
           hintText: 'Note Title',
+          isDense: true,
         ),
         style: Theme.of(
           context,
         ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold),
+        onSubmitted: (_) => _titleFocusNode.unfocus(),
         onChanged: (value) {
           note.title = value;
           note.updatedAt = DateTime.now();
@@ -149,6 +226,15 @@ class _CanvasScreenState extends ConsumerState<CanvasScreen> {
               ),
             ),
           ],
+        ),
+        IconButton(
+          icon: Icon(
+            note.reminders.isEmpty
+                ? Icons.notifications_none
+                : Icons.notifications_active,
+          ),
+          tooltip: 'Hatırlatmaya Ekle',
+          onPressed: () => showReminderSheet(context, note),
         ),
         IconButton(
           icon: const Icon(Icons.delete_outline),

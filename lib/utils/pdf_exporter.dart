@@ -6,8 +6,13 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'package:share_plus/share_plus.dart';
 import 'package:path_provider/path_provider.dart';
-import '../../data/models/inknote_model.dart' as model;
+import '../data/models/inknote_model.dart' as model;
 import 'package:pdfx/pdfx.dart' as pdfx;
+
+/// Checklist satır yüksekliği — canvas_widget.dart'taki
+/// `_kChecklistRowHeight` ile aynı olmalı (header kaldırıldığı için 0 kabul
+/// edilir), aksi halde dışa aktarılan satırlar ekrandakiyle örtüşmez.
+const double _kExportChecklistRowHeight = 56.0;
 
 class InknoteModelPdfExporter {
   static Future<void> showExportDialog(
@@ -180,9 +185,9 @@ class InknoteModelPdfExporter {
                               top: localY,
                               child: pw.Container(
                                 width:
-                                    (800 - textData.x - 16 > 0
-                                        ? 800 - textData.x - 16
-                                        : 800) *
+                                    (textData.width > 0
+                                        ? textData.width
+                                        : 800 - textData.x - 16) *
                                     scale,
                                 child: pw.Text(
                                   textData.text,
@@ -200,6 +205,63 @@ class InknoteModelPdfExporter {
                                 ),
                               ),
                             );
+                          }),
+
+                          // Yapılacaklar listeleri (checklists)
+                          ...note.checklists.expand((c) {
+                            final blockTop = (c.y * scale) - pageOffsetY;
+                            return c.rows.asMap().entries.map((entry) {
+                              final row = entry.value;
+                              final rowTop =
+                                  blockTop +
+                                  entry.key *
+                                      _kExportChecklistRowHeight *
+                                      scale;
+                              return pw.Positioned(
+                                left: c.x * scale,
+                                top: rowTop,
+                                child: pw.SizedBox(
+                                  width: c.width * scale,
+                                  height: _kExportChecklistRowHeight * scale,
+                                  child: pw.Row(
+                                    crossAxisAlignment:
+                                        pw.CrossAxisAlignment.center,
+                                    children: [
+                                      pw.Container(
+                                        width: 14,
+                                        height: 14,
+                                        margin: const pw.EdgeInsets.only(
+                                          right: 10,
+                                        ),
+                                        decoration: pw.BoxDecoration(
+                                          border: pw.Border.all(
+                                            color: PdfColors.black,
+                                            width: 1,
+                                          ),
+                                          color: row.checked
+                                              ? PdfColors.black
+                                              : null,
+                                        ),
+                                      ),
+                                      pw.Expanded(
+                                        child: pw.Text(
+                                          row.text,
+                                          style: pw.TextStyle(
+                                            fontSize: 12.0,
+                                            decoration: row.checked
+                                                ? pw.TextDecoration.lineThrough
+                                                : pw.TextDecoration.none,
+                                            color: row.checked
+                                                ? PdfColors.grey600
+                                                : PdfColors.black,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              );
+                            });
                           }),
 
                           // Sayfa numarası. (Eskiden koşul her zaman false
@@ -338,18 +400,31 @@ class InknoteModelPdfExporter {
     buffer.writeln(note.title);
     buffer.writeln('---');
 
-    // Sort texts by Y to read top to bottom
-    final sortedTexts = List<model.TextData>.from(note.texts)
-      ..sort((a, b) {
-        if ((a.y - b.y).abs() > 20) {
-          return a.y.compareTo(b.y);
-        }
-        return a.x.compareTo(b.x);
-      });
+    // Metin kutuları ve yapılacaklar listesi satırlarını tek bir listede
+    // birleştirip Y konumuna göre sıralıyoruz ki sayfadaki okuma sırası
+    // korunsun (checklist'ler aksi halde dışa aktarılan metinde hiç yer
+    // almıyordu).
+    final entries = <({double y, double x, String text})>[
+      ...note.texts.map((t) => (y: t.y, x: t.x, text: t.text)),
+      ...note.checklists.expand(
+        (c) => c.rows.asMap().entries.map(
+          (entry) => (
+            y: c.y + entry.key * _kExportChecklistRowHeight,
+            x: c.x,
+            text: '${entry.value.checked ? '[x]' : '[ ]'} ${entry.value.text}',
+          ),
+        ),
+      ),
+    ]..sort((a, b) {
+      if ((a.y - b.y).abs() > 20) {
+        return a.y.compareTo(b.y);
+      }
+      return a.x.compareTo(b.x);
+    });
 
-    for (final textData in sortedTexts) {
-      if (textData.text.trim().isNotEmpty) {
-        buffer.writeln(textData.text);
+    for (final entry in entries) {
+      if (entry.text.trim().isNotEmpty) {
+        buffer.writeln(entry.text);
       }
     }
 

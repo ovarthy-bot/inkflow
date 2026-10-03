@@ -203,6 +203,9 @@ class DriveSyncService {
 
   bool get isSignedIn => _httpClient != null;
 
+  /// OCR cache repository'nin Drive API'ye erişmesi için read-only getter.
+  drive.DriveApi? get driveApi => _driveApi;
+
   drive.DriveApi get _api => _driveApi!;
 
   // ------------------------------------------------------------------
@@ -346,7 +349,14 @@ class DriveSyncService {
       _driveApi = drive.DriveApi(_httpClient!);
       try {
         await _initializeFolder();
-      } catch (_) {
+      } catch (e) {
+        if (e.toString().contains('invalid_grant')) {
+          await signOut();
+          if (!silent) {
+            throw Exception('Oturum süresi dolmuş. Lütfen tekrar Cloud Sync tuşuna basarak giriş yapın.');
+          }
+          return;
+        }
         // Klasör bulunamadıysa oturumu geçersiz say; sonraki denemede yeniden dener.
         _httpClient?.close();
         _httpClient = null;
@@ -721,8 +731,14 @@ class DriveSyncService {
   // ------------------------------------------------------------------
 
   Future<SyncResult> _syncLocked({required bool forceFull}) async {
-    if (_driveApi == null || _appFolderId == null) {
+    if (_driveApi == null) {
       throw Exception("Lütfen önce Google Drive'a giriş yapın.");
+    }
+    if (_appFolderId == null) {
+      await _initializeFolder();
+      if (_appFolderId == null) {
+        throw Exception("Drive klasörü bulunamadı. Lütfen internet bağlantınızı kontrol edip tekrar deneyin.");
+      }
     }
     await _loadMeta();
 

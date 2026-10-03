@@ -1,7 +1,0 @@
-Analyzing test_5.dart...
-
-  error - test_5.dart:4:13 - The class 'GoogleSignIn' doesn't have an unnamed constructor. Try using one of the named constructors defined in 'GoogleSignIn'. - new_with_undefined_constructor_default
-  error - test_5.dart:5:5 - The method 'signIn' isn't defined for the type 'GoogleSignIn'. Try correcting the name to the name of an existing method, or defining a method named 'signIn'. - undefined_method
-warning - test_5.dart:2:8 - Unused import: 'package:path/path.dart'. Try removing the import directive. - unused_import
-
-3 issues found.

@@ -62,28 +62,30 @@ class SidebarWidget extends ConsumerWidget {
           
           // Notes List
           Expanded(
-            child: ListView.separated(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              itemCount: sortedNotes.length,
-              separatorBuilder: (context, index) => const SizedBox(height: 8),
-              itemBuilder: (context, index) {
-                final note = sortedNotes[index];
-                final isActive = activeNote?.id == note.id;
-
-                return _NoteCard(
-                  note: note,
-                  isActive: isActive,
-                  onTap: () {
-                    ref.read(activeNoteProvider.notifier).setNote(note);
-                  },
-                  onDelete: () {
-                    ref.read(notesProvider.notifier).deleteNote(note.id);
-                    if (isActive) {
-                      ref.read(activeNoteProvider.notifier).setNote(null);
-                    }
-                  },
-                );
-              },
+            child: Scrollbar(
+              child: ListView.separated(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                itemCount: sortedNotes.length,
+                separatorBuilder: (context, index) => const SizedBox(height: 8),
+                itemBuilder: (context, index) {
+                  final note = sortedNotes[index];
+                  final isActive = activeNote?.id == note.id;
+  
+                  return _NoteCard(
+                    note: note,
+                    isActive: isActive,
+                    onTap: () {
+                      ref.read(activeNoteProvider.notifier).setNote(note);
+                    },
+                    onDelete: () {
+                      ref.read(notesProvider.notifier).deleteNote(note.id);
+                      if (isActive) {
+                        ref.read(activeNoteProvider.notifier).setNote(null);
+                      }
+                    },
+                  );
+                },
+              ),
             ),
           ),
         ],

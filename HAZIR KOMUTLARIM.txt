@@ -1,0 +1,8 @@
+flutter build windows --release
+flutter build apk --release
+
+flutter run -d Windows
+flutter run -d R5CX10WKH5J
+
+
+flutter install -d R5CX10WKH5J

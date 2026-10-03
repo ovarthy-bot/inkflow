@@ -11,9 +11,12 @@ import 'settings_screen.dart';
 import 'trash_screen.dart';
 import '../../utils/pdf_exporter.dart';
 import '../../utils/file_storage_helper.dart';
+import '../../utils/text_selection_toolbar_helper.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:pdfx/pdfx.dart' as pdfx;
+import '../../services/pdf_text_index_service.dart';
+import '../../services/pdf_ocr/drive_ocr_cache_repository.dart';
 
 class HomeScreen extends ConsumerStatefulWidget {
   const HomeScreen({super.key});
@@ -31,6 +34,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   void initState() {
     super.initState();
     _checkPermissions();
+    // PdfTextIndexService bir singleton olduğundan (Riverpod tarafından
+    // yönetilmiyor), OCR/metin önbelleğinin Drive'la senkron çalışabilmesi
+    // için not senkronizasyonuyla aynı DriveSyncService örneği burada bir
+    // kez enjekte edilir. HomeScreen her zaman uygulamanın kök ekranı
+    // olduğundan (bkz. main.dart `home: const HomeScreen()`), bu, herhangi
+    // bir PDF açılmadan önce garanti şekilde çalışır.
+    PdfTextIndexService.instance.configureDriveCache(
+      DriveOcrCacheRepository(ref.read(driveSyncServiceProvider)),
+    );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       ref.read(syncStateProvider.notifier).sync(silent: true);
     });
@@ -42,6 +54,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       Permission.notification,
       Permission.storage,
       Permission.photos,
+      Permission.microphone,
     ].request();
   }
 
@@ -49,6 +62,35 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   void dispose() {
     _searchController.dispose();
     super.dispose();
+  }
+
+  /// PDF içe aktarımı tetiklenir tetiklenmez sorulan onay: kullanıcı OCR
+  /// taramasını atlayabilir, dosya yine de standart şekilde içe aktarılır.
+  Future<bool> _confirmOcrScan() async {
+    final result = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: const Text('OCR Taraması yapılsın mı?'),
+          content: const Text(
+            'Evet seçilirse PDF içindeki metinler taranıp aranabilir hale getirilir. '
+            'Bu işlem sayfa sayısına göre zaman alabilir.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Hayır'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('Evet'),
+            ),
+          ],
+        );
+      },
+    );
+    return result ?? false;
   }
 
   /// Seçili notlar için tek bir "Paylaş" menüsü: PDF veya not (metin) olarak.
@@ -222,18 +264,42 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   tooltip: 'İçe Aktar',
                   onSelected: (value) async {
                     if (value == 'pdf') {
-                      final file = await FilePicker.pickFile(
-                        type: FileType.custom,
-                        allowedExtensions: ['pdf'],
-                      );
+                      PlatformFile? file;
+                      try {
+                        file = await FilePicker.pickFile(
+                          type: FileType.custom,
+                          allowedExtensions: ['pdf'],
+                        );
+                      } catch (e) {
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text('Dosya seçilemedi: $e')),
+                          );
+                        }
+                        return;
+                      }
 
-                      if (file != null && file.path != null) {
+                      if (file == null || file.path == null) {
+                        // Kullanıcı dosya seçimini iptal etti.
+                        return;
+                      }
+
+                      final bool wantsOcr = await _confirmOcrScan();
+                      if (!mounted) return;
+
+                      try {
                         final noteId = DateTime.now().millisecondsSinceEpoch
                             .toString();
                         final savedPath = await copyFileToAppStorage(
                           file.path!,
                           noteId,
                         );
+
+                        if (!wantsOcr) {
+                          PdfTextIndexService.instance
+                              .disableAutoOcrFor(savedPath);
+                        }
+
                         final newNote = model.InknoteModel(
                           id: noteId,
                           title: file.name,
@@ -249,6 +315,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                             context,
                             MaterialPageRoute(
                               builder: (context) => CanvasScreen(note: newNote),
+                            ),
+                          );
+                        }
+                      } catch (e) {
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text('PDF içe aktarılamadı: $e'),
+                              backgroundColor: Colors.red,
                             ),
                           );
                         }
@@ -363,49 +438,51 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             ),
       body: filteredNotes.isEmpty
           ? const Center(child: Text('Not bulunamadı. Yeni bir not oluşturun!'))
-          : GridView.builder(
-              padding: const EdgeInsets.all(16),
-              gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                maxCrossAxisExtent: 200,
-                childAspectRatio: 0.7, // A4 roughly
-                crossAxisSpacing: 16,
-                mainAxisSpacing: 16,
-              ),
-              itemCount: filteredNotes.length,
-              itemBuilder: (context, index) {
-                final note = filteredNotes[index];
-                final isSelected = _selectedNotes.contains(note.id);
-                return _NoteCard(
-                  note: note,
-                  isSelected: isSelected,
-                  onTap: () {
-                    if (_selectedNotes.isNotEmpty) {
-                      setState(() {
-                        if (isSelected) {
-                          _selectedNotes.remove(note.id);
-                        } else {
+          : Scrollbar(
+              child: GridView.builder(
+                padding: const EdgeInsets.all(16),
+                gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                  maxCrossAxisExtent: 200,
+                  childAspectRatio: 0.7, // A4 roughly
+                  crossAxisSpacing: 16,
+                  mainAxisSpacing: 16,
+                ),
+                itemCount: filteredNotes.length,
+                itemBuilder: (context, index) {
+                  final note = filteredNotes[index];
+                  final isSelected = _selectedNotes.contains(note.id);
+                  return _NoteCard(
+                    note: note,
+                    isSelected: isSelected,
+                    onTap: () {
+                      if (_selectedNotes.isNotEmpty) {
+                        setState(() {
+                          if (isSelected) {
+                            _selectedNotes.remove(note.id);
+                          } else {
+                            _selectedNotes.add(note.id);
+                          }
+                        });
+                      } else {
+                        ref.read(activeNoteProvider.notifier).setNote(note);
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (context) => CanvasScreen(note: note),
+                          ),
+                        );
+                      }
+                    },
+                    onLongPress: () {
+                      if (_selectedNotes.isEmpty) {
+                        setState(() {
                           _selectedNotes.add(note.id);
-                        }
-                      });
-                    } else {
-                      ref.read(activeNoteProvider.notifier).setNote(note);
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (context) => CanvasScreen(note: note),
-                        ),
-                      );
-                    }
-                  },
-                  onLongPress: () {
-                    if (_selectedNotes.isEmpty) {
-                      setState(() {
-                        _selectedNotes.add(note.id);
-                      });
-                    }
-                  },
-                );
-              },
+                        });
+                      }
+                    },
+                  );
+                },
+              ),
             ),
       floatingActionButton: FloatingActionButton(
         onPressed: () {
@@ -441,6 +518,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       ),
       child: TextField(
         controller: _searchController,
+        contextMenuBuilder: buildEnlargedTextSelectionToolbar,
         decoration: InputDecoration(
           hintText: 'Notlarda ara (Metin ve El Yazısı)...',
           prefixIcon: const Icon(Icons.search),

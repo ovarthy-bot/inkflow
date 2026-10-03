@@ -254,16 +254,17 @@ class _TrashScreenState extends ConsumerState<TrashScreen> {
             );
           }
 
-          return GridView.builder(
-            padding: const EdgeInsets.all(16),
-            gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-              maxCrossAxisExtent: 200,
-              childAspectRatio: 0.62,
-              crossAxisSpacing: 16,
-              mainAxisSpacing: 16,
-            ),
-            itemCount: trashedNotes.length,
-            itemBuilder: (context, index) {
+          return Scrollbar(
+            child: GridView.builder(
+              padding: const EdgeInsets.all(16),
+              gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                maxCrossAxisExtent: 200,
+                childAspectRatio: 0.62,
+                crossAxisSpacing: 16,
+                mainAxisSpacing: 16,
+              ),
+              itemCount: trashedNotes.length,
+              itemBuilder: (context, index) {
               final note = trashedNotes[index];
               final isSelected = _selectedNoteIds.contains(note.id);
 
@@ -352,7 +353,8 @@ class _TrashScreenState extends ConsumerState<TrashScreen> {
                   ],
                 ),
               );
-            },
+              },
+            ),
           );
         },
       ),

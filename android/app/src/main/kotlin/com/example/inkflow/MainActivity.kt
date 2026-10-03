@@ -3,6 +3,8 @@ package com.example.inkflow
 import android.Manifest
 import android.app.KeyguardManager
 import android.app.NotificationManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -23,8 +25,10 @@ import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
     private val CHANNEL = "inkflow/spen_events"
+    private val CLIPBOARD_CHANNEL = "inkflow/clipboard"
     private val TAG = "MainActivity"
     private var methodChannel: MethodChannel? = null
+    private var clipboardChannel: MethodChannel? = null
     private var pendingSPenLaunch = false
 
     companion object {
@@ -170,6 +174,32 @@ class MainActivity : FlutterActivity() {
                     scheduleScreenOff(this@MainActivity)
                     finishAndRemoveTask()
                     result.success(null)
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        // Pano: Flutter'ın Clipboard API'si yalnızca düz metin yazar; renk ve
+        // biçimi korumak için metni HTML ile birlikte ClipData'ya koyuyoruz.
+        clipboardChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CLIPBOARD_CHANNEL)
+        clipboardChannel?.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "setRichText" -> {
+                    val text = call.argument<String>("text") ?: ""
+                    val html = call.argument<String>("html")
+                    try {
+                        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        val clip = if (html.isNullOrEmpty()) {
+                            ClipData.newPlainText("InkFlow", text)
+                        } else {
+                            ClipData.newHtmlText("InkFlow", text, html)
+                        }
+                        clipboard.setPrimaryClip(clip)
+                        result.success(null)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "setRichText failed: ${e.message}")
+                        result.error("clipboard_failed", e.message, null)
+                    }
                 }
                 else -> result.notImplemented()
             }

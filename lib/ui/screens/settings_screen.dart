@@ -117,8 +117,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with WidgetsBin
       appBar: AppBar(
         title: const Text('Ayarlar'),
       ),
-      body: ListView(
-        children: [
+      body: Scrollbar(
+        child: ListView(
+          children: [
           ListTile(
             title: const Text('Tema Görünümü'),
             subtitle: const Text('Aydınlık, Karanlık veya Sistem Varsayılanı'),
@@ -268,7 +269,23 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with WidgetsBin
               onTap: _overlayGranted == true ? null : _requestOverlayPermission,
             ),
           ],
+          const Divider(),
+          // VARDİYA RAPORU modu (varsayılan pasif): kelime öneri çubuğu ve büyük harf yazımı
+          SwitchListTile(
+            title: const Text('VARDİYA RAPORU'),
+            subtitle: Text(
+              settings.isVardiyaRaporuEnabled
+                  ? 'Aktif — kelime önerileri gösterilir, yazılan harfler büyük yazılır'
+                  : 'Pasif — kelime önerileri kapalı, harfler olduğu gibi yazılır',
+            ),
+            value: settings.isVardiyaRaporuEnabled,
+            onChanged: (bool value) {
+              notifier.updateVardiyaRaporuEnabled(value);
+            },
+            activeThumbColor: theme.colorScheme.primary,
+          ),
         ],
+        ),
       ),
     );
   }

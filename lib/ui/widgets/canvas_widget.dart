@@ -1,17 +1,194 @@
 import 'dart:io';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:perfect_freehand/perfect_freehand.dart';
 import 'package:flutter/services.dart';
 import '../../providers/note_providers.dart';
 import '../../providers/settings_provider.dart';
+import '../../utils/turkish_upper_case_formatter.dart';
+import '../../providers/canvas_history_provider.dart';
 import '../../data/models/inknote_model.dart' as model;
 import 'package:pdfx/pdfx.dart';
+
 import 'package:flutter/gestures.dart';
 import 'image_transform_box.dart';
+import 'text_object_transform_box.dart';
 import '../../utils/image_manipulation_helper.dart';
+import '../../utils/file_storage_helper.dart';
+import '../../services/pdf_text_index_service.dart';
+import '../../services/ocr_eta_estimator.dart';
+import '../../utils/text_selection_toolbar_helper.dart';
+import 'voice/inline_voice_recorder_panel.dart';
+import '../../providers/suggestion_provider.dart';
+import '../../services/canvas_clipboard_service.dart';
+import '../../services/suggestion/turkish_text.dart';
+
+class SearchResultItem {
+  final bool isPdf;
+  final int pageIndex; // 0-based
+  final Rect bounds; // Canvas coordinates (paperWidth x 1131.0 per page)
+  final String text;
+  final String? textId;
+
+  SearchResultItem({
+    required this.isPdf,
+    required this.pageIndex,
+    required this.bounds,
+    required this.text,
+    this.textId,
+  });
+}
+
+/// Sayfa OCR indekslenirken sağ üst köşede gösterilen yüzdelik ilerleme
+/// rozeti. `total == 0` iken (sayfa sayısı henüz bilinmiyor/extraction
+/// aşaması) belirsiz (indeterminate) döner.
+class _OcrProgressBadge extends StatelessWidget {
+  final int done;
+  final int total;
+  final Duration? remaining;
+
+  const _OcrProgressBadge({
+    required this.done,
+    required this.total,
+    this.remaining,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final double? progress = total > 0 ? done / total : null;
+    final int percent = total > 0
+        ? ((done / total) * 100).clamp(0, 100).round()
+        : 0;
+    final theme = Theme.of(context);
+    final String label = total > 0
+        ? 'OCR yapılıyor  %$percent'
+        : 'OCR yapılıyor...';
+    final String? etaLabel = remaining != null
+        ? 'Kalan süre: ${OcrEtaEstimator.format(remaining!)}'
+        : null;
+    return Material(
+      elevation: 4,
+      borderRadius: BorderRadius.circular(24),
+      color: theme.colorScheme.surfaceContainerHighest,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox(
+              width: 22,
+              height: 22,
+              child: Stack(
+                alignment: Alignment.center,
+                children: [
+                  CircularProgressIndicator(
+                    value: progress,
+                    strokeWidth: 2.5,
+                    color: theme.colorScheme.primary,
+                  ),
+                  if (total > 0)
+                    Text(
+                      '$percent',
+                      style: TextStyle(
+                        fontSize: 7,
+                        fontWeight: FontWeight.bold,
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  label,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+                if (etaLabel != null)
+                  Text(
+                    etaLabel,
+                    style: TextStyle(
+                      fontSize: 10,
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// PDF sayfaları için canvas'ta kullanılan sabit sayfa boyutu.
+/// PdfTextIndexService'ten dönen bloklar bu hedef uzaya ölçeklenir.
+const double _kPdfCanvasPageWidth = 800.0;
+const double _kPdfCanvasPageHeight = 1131.0;
+
+/// Yeni metin kutusu veya checklist bloğu için satır ızgarası: Y bu aralığa
+/// snap edilir, X her zaman [_kPageContentLeft]'e sabitlenir (bkz.
+/// _snapToLineStart, _createNewText, _createNewChecklist). Her iki blok türü
+/// de artık sabit konumlu/tam genişlikli — kullanıcı tarafından sürüklenip
+/// taşınamaz veya yeniden boyutlandırılamaz.
+const double _kLineHeight = 48.0;
+const double _kPageContentLeft = 24.0;
+
+/// Sabit tipografi: Calibri 12pt. Windows'ta gerçek sistem fontu
+/// kullanılabilir; Android'de bu font yok ve Skia'nın belirsiz yedek fontu
+/// yerine, ölçü/satır-yüksekliği bakımından Calibri'ye eşdeğer, paketlenmiş
+/// açık kaynaklı "Carlito" fontu kullanılır (bkz. pubspec.yaml).
+final String kNoteFontFamily = Platform.isAndroid ? 'Carlito' : 'Calibri';
+
+/// Checklist bloğunun düzen sabitleri — hem yerleşim/çakışma ölçümünde
+/// (`_measureChecklistBounds`) hem gerçek widget'ta (`_ChecklistBlockOverlay`)
+/// aynı değerler kullanılır ki ölçülen alan gerçek render ile örtüşsün.
+const double _kChecklistHeaderHeight =
+    0.0; // Header kaldırıldı - inline tasarım
+const double _kChecklistRowHeight =
+    56.0; // Standart metin aracı font boyutuna göre büyütüldü (bkz. _getVisualFontSize)
+// Samsung Notes tarzı: listenin sonunda görünür bir "ekle" butonu yok, bunun
+// yerine normal bir satırla aynı yükseklikte boş/dokunulabilir bir alan var.
+const double _kChecklistFooterHeight = _kChecklistRowHeight;
+const double _kChecklistVerticalPadding = 0.0;
+const double _kChecklistDefaultWidth = 780.0; // Neredeyse tam sayfa genişliği
+
+/// Metin kutusu sabit genişliği — checklist bloğuyla aynı "inline, tam
+/// genişlik" tasarımı (bkz. yukarıdaki not): her metin kutusu her zaman
+/// [_kPageContentLeft]'te başlar ve bu genişliktedir, kullanıcı tarafından
+/// yeniden boyutlandırılamaz.
+const double _kTextBoxWidth = _kChecklistDefaultWidth;
+
+// Text editor metrics are intentionally shared by measurement, rendering and
+// editing. Keeping these values in one place prevents the classic second-line
+// clipping caused by TextPainter/TextField using different line metrics.
+const double _kTextHorizontalPadding = 4.0;
+const double _kTextVerticalPadding = 8.0;
+
+/// Kelime önerisi çubuğunun içeriği: hangi düzenleyici ([controller]), hangi
+/// yarım kelime ([prefix]) ve hangi öneriler ([words]) gösterilecek.
+class _WordSuggestions {
+  const _WordSuggestions({
+    required this.controller,
+    required this.prefix,
+    required this.words,
+  });
+
+  final TextEditingController controller;
+  final WordPrefix prefix;
+  final List<String> words;
+}
+const double _kTextLineHeightMultiplier = 1.20;
 
 class CanvasWidget extends ConsumerStatefulWidget {
   final bool isMinimal;
@@ -31,7 +208,8 @@ class CanvasWidget extends ConsumerStatefulWidget {
   ConsumerState<CanvasWidget> createState() => _CanvasWidgetState();
 }
 
-class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
+class _CanvasWidgetState extends ConsumerState<CanvasWidget>
+    with WidgetsBindingObserver {
   model.Stroke? _currentStroke;
   final GlobalKey _canvasKey = GlobalKey();
 
@@ -42,31 +220,68 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
 
   String _pullStatus = "none";
   double _viewportHeight = 1000.0;
-  
-  // Optimizasyon: Çizim sırasında tüm widget ağacını (özellikle PDF arka planını)
-  // yeniden oluşturmamak (rebuild) için sadece çizim katmanını tetikleyecek notifier.
-  final ValueNotifier<int> _strokeUpdateNotifier = ValueNotifier(0);
-
-  // Pointer event throttling: Tek elle ve kalem istediğinde işleme girmek
-  // bunun yerine sampling ile sıklığını ayarla. 60 FPS'te her 2-3 event işle.
-  int _lastProcessedPointerMoveTime = 0;
-  static const int _pointerMoveThrottleMs = 8; // ~120 FPS desteği
-
-  // Çizim optimizasyonu: çok yakın noktaları filtrelemek için minimum mesafe
-  Offset? _lastRecordedPoint;
-  static const double _minPointDistance = 0.5; // 0.5px'ten daha yakın noktaları atla
+  double _viewportWidth = 800.0;
 
   // Toolbar State
   bool _isTextMode = false;
   bool _isTextBold = false;
+  // Checklist aracı da metin aracıyla aynı şekilde çalışır: aktifken sayfada
+  // dokunulan satıra yeni bir checklist bloğu açar (bkz. _isTextMode ile
+  // aynı desen, pointerDown handler'daki kullanım).
+  bool _isChecklistMode = false;
+
+  // Blok-düzeyinde çoklu seçim ("Tümünü Seç"): metin kutuları ve checklist
+  // blokları, tek tek düzenleme yerine toplu taşıma/silme için seçilebilir.
+  // Boş olmayan bir küme = seçim modu aktif.
+  final Set<String> _selectedTextIds = {};
+  final Set<String> _selectedChecklistIds = {};
+  bool get _isBulkSelecting =>
+      _selectedTextIds.isNotEmpty || _selectedChecklistIds.isNotEmpty;
   String? _activeEditingTextId;
+  // Az önce oluşturulan, henüz ilk kez içerik girilmemiş metin kutusunun id'si.
+  // İlk commit'te normal "edit" action'ı push ETMEMEK, boş bırakılıp vazgeçilirse
+  // ise create action'ını history'den iptal etmek için kullanılır.
+  String? _newlyCreatedTextId;
   final TextEditingController _textController = TextEditingController();
   final FocusNode _textFocusNode = FocusNode();
+
+  // Checklist State — metin kutusuyla aynı "taze oluşturma / ekran-uzayında
+  // düzenleme" desenini paylaşır (bkz. yukarıdaki _newlyCreatedTextId notu).
+  String? _activeEditingChecklistId; // Hangi blok
+  String? _activeEditingRowId; // Blok içindeki hangi satır
+  // Taze oluşturulan (blok içindeki ilk satır DA olabilir), henüz ilk kez
+  // içerik girilmemiş satırın id'si. Hangi tag'in iptal edileceği
+  // (_commitChecklistRowEdit'te) satır sayısına bakılarak belirlenir.
+  String? _newlyCreatedRowId;
+  final TextEditingController _checklistRowController = TextEditingController();
+  final FocusNode _checklistRowFocusNode = FocusNode();
+  // Kelime önerisi çubuğunun durumu (bkz. _refreshWordSuggestions).
+  final ValueNotifier<_WordSuggestions?> _wordSuggestions = ValueNotifier(null);
+  // Her kutunun son öğrenilen metni: yalnızca yeni eklenen kelimeleri saymak için.
+  final Map<String, String> _lastLearnedText = {};
+  Offset? _checklistDragStart;
+  // Madde 11: Checklist butonuna hızlı/çoklu basışı engelleme.
+  // true iken _createNewChecklist erken döner → single-action garantisi.
+  bool _isChecklistCreating = false;
+
   bool _isEraserMode = false;
   bool _isHighlighterMode = false;
   bool _isBarrelEraserActive = false; // Tracks if barrel button is held
   bool _isSecondBtnHighlighter =
       false; // Tracks second pen button for highlighter
+
+  // El Yazısı (madde 5): Metin aracı kapalıyken ve silgi/fosforlu seçili
+  // değilken kalem (serbest çizim) örtük olarak aktiftir. Araçlar birbirini
+  // dışlar: Metin ON => bu false; bu ON => Metin OFF.
+  bool get _isPenMode =>
+      !_isTextMode &&
+      !_isEraserMode &&
+      !_isHighlighterMode &&
+      !_isChecklistMode;
+
+  // Ses kaydı paneli (madde 4): ayrı bir pencere/popup yerine toolbar'ın
+  // hemen altında açılan kompakt bir şerit.
+  bool _showRecorderPanel = false;
 
   String _debugPenState = "Waiting for pen..."; // For debugging Lenovo Pen
 
@@ -80,9 +295,6 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
   ); // Translucent yellow; preserves PDF text
   static const double _highlighterSize = 18.0;
 
-  // Undo/Redo State
-  final List<model.Stroke> _undoHistory = [];
-
   // Colors available in the toolbar
   final List<Color> _colors = [Colors.black, Colors.green, Colors.red];
 
@@ -90,11 +302,34 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
 
   String? _currentPdfPath;
   List<Uint8List?> _pdfPages = [];
+  List<int> _pdfRenderedWidths = [];
+  final Set<int> _loadedPdfPages = <int>{};
   bool _hasPdf = false;
   int _pdfPageCount = 1;
   PdfDocument? _pdfDocument;
   final Set<int> _loadingPages = {};
   Timer? _scrollDebounceTimer;
+  int _pdfGeneration = 0;
+  int _pdfActivePage = 0;
+
+  // Drawing performance: pointer hareketlerinde widget ağacını yeniden build
+  // etmeden sadece CustomPainter'ı invalidate eder.
+  final ValueNotifier<int> _strokeRepaintTick = ValueNotifier<int>(0);
+  final ValueNotifier<int> _viewportRepaintTick = ValueNotifier<int>(0);
+  late final Listenable _drawingRepaint = Listenable.merge([
+    _strokeRepaintTick,
+    _viewportRepaintTick,
+  ]);
+
+  // Finalize edilmiş çizimler sayfa bazında Picture olarak tutulur.
+  // Böylece her pointer event'te perfect_freehand bütün eski stroke'ları
+  // tekrar hesaplamak zorunda kalmaz.
+  final Map<int, ui.Picture> _pageStrokePictures = {};
+  final Map<int, List<model.Stroke>> _strokesByPage = {};
+  List<model.Stroke>? _cachedStrokeSource;
+  int _cachedStrokeCount = -1;
+  Color? _cachedDrawingBackgroundColor;
+  bool? _cachedDrawingHasPdf;
 
   String? _currentImagePath;
   bool _hasImage = false;
@@ -104,7 +339,25 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
   ImageHitTarget? _imageDragTarget;
   String? _imageDragId;
   Offset? _imageDragLast;
+  ({double x, double y, double width, double height, double rotation})?
+  _imageDragStartSnapshot;
   Offset? _lastPointerPos; // LongPress paste için
+
+  // Metin kutusu seçimi — sabit konumlu/tam genişlikli bloklar artık
+  // sürüklenip taşınamaz veya yeniden boyutlandırılamaz (bkz. _kTextBoxWidth);
+  // tek etkileşim dokunmadır: "seçili" (ilk dokunuş) ile "düzenleniyor"
+  // (_activeEditingTextId, ikinci dokunuş, klavye açık) birbirini dışlar.
+  String? _selectedTextObjectId;
+  bool _isManipulatingTextObject = false;
+  bool _textPressActive = false;
+  String? _textDragId;
+  Offset? _textDragLast;
+  // Dokunuşun başladığı nokta ve o an nesne zaten seçili miydi — pointerUp'ta
+  // küçük hareketli bir "dokunuş"u (eşik üstü bir kaymadan, ör. yanlışlıkla
+  // kaydırma) ayırt etmek (ve dokunuşsa: zaten seçiliyse düzenlemeye geçmek,
+  // değilse sadece seçmek) için kullanılır (madde 5).
+  Offset? _textDragDownPos;
+  bool? _textDragWasPreSelected;
 
   // In-place kırpma modu
   String? _cropImageId;
@@ -115,157 +368,688 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
   final TransformationController _transformationController =
       TransformationController();
   bool _isZoomInitialized = false;
+  // Klavye aktif metin/checklist alanını kapatınca geçici olarak yukarı
+  // kaydırılan transform'un eski hâli (madde 7) — klavye kapanınca geri
+  // uygulanır. null = şu anda kaydırma yapılmamış.
+  Matrix4? _preKeyboardShiftTransform;
+
+  bool _isSearchMode = false;
+  String _searchQuery = '';
+  List<SearchResultItem> _searchResults = [];
+  int _currentSearchIndex = -1;
+  // "Aranıyor..." (cache üzerinde filtreleme) ile "OCR yapılıyor..." (index
+  // henüz kurulmamışsa tek seferlik çıkarım) ayrı aşamalardır.
+  bool _isSearching = false;
+  bool _isIndexingOcr = false;
+  String _searchPhase = '';
+  int _searchGeneration = 0;
+  final TextEditingController _searchController = TextEditingController();
+  final FocusNode _searchFocusNode = FocusNode();
+  Timer? _searchDebounce;
+
+  // Dosya açılır açılmaz arka planda başlatılan OCR indeksleme: yüzdelik
+  // ilerleme rozeti gösterir ve tamamlanana kadar arama düğmesini kilitler.
+  bool _ocrIndexing = false;
+  int _ocrDone = 0;
+  int _ocrTotal = 0;
+  String? _ocrIndexingPath;
+  final OcrEtaEstimator _ocrEta = OcrEtaEstimator();
+  Duration? _ocrRemaining;
 
   @override
   void initState() {
     super.initState();
     _penChannel.setMethodCallHandler(_handlePenChannel);
     _transformationController.addListener(_onScrollChanged);
+    _textController.addListener(_onTextSuggestionChanged);
+    _checklistRowController.addListener(_onChecklistSuggestionChanged);
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  String _normalizePdfSearchText(String value) {
+    return value
+        .replaceAll(RegExp(r'[\u200B\u200C\u200D\uFEFF]'), '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .toLowerCase()
+        // Dart's Unicode lowercasing turns Turkish İ into "i + combining dot".
+        // Removing the combining dot makes Turkish/English case-insensitive
+        // PDF searches behave consistently.
+        .replaceAll('\u0131', 'i')
+        .replaceAll('\u0307', '')
+        .trim();
+  }
+
+  Future<void> _performSearch(
+    String query,
+    model.InknoteModel activeNote,
+  ) async {
+    final int myGeneration = ++_searchGeneration;
+    if (!mounted) return;
+    setState(() {
+      _isSearching = true;
+      _isIndexingOcr = false;
+      _searchPhase = 'searching';
+      _searchQuery = query;
+      _searchResults.clear();
+      _currentSearchIndex = -1;
+    });
+
+    try {
+      if (query.trim().isEmpty) return;
+
+      final List<SearchResultItem> results = [];
+      final normalizedQuery = _normalizePdfSearchText(query);
+
+      // 1. Search in floating texts (zaten canvas uzayında, dönüşüm gerekmez)
+      for (var txt in activeNote.texts) {
+        if (_normalizePdfSearchText(txt.text).contains(normalizedQuery)) {
+          final bounds = Rect.fromLTWH(txt.x, txt.y, 200, txt.fontSize * 1.5);
+          final pageIndex = (txt.y / _kPdfCanvasPageHeight).floor();
+          results.add(
+            SearchResultItem(
+              isPdf: false,
+              pageIndex: pageIndex,
+              bounds: bounds,
+              text: txt.text,
+              textId: txt.id,
+            ),
+          );
+        }
+      }
+
+      // 2. PDF içinde ara. Windows/Android aynı yol:
+      //    asla UI isolate'ta Syncfusion findText/extractTextLines çağırma
+      //    (OCR'lı PDF'lerde dakikalarca asılı kalabiliyor).
+      if (_hasPdf && activeNote.pdfPath != null) {
+        final String pdfPath = activeNote.pdfPath!;
+        final bool alreadyIndexed = PdfTextIndexService.instance.hasMemoryIndex(
+          pdfPath,
+        );
+        if (!alreadyIndexed && mounted && myGeneration == _searchGeneration) {
+          setState(() => _searchPhase = 'extracting');
+        }
+
+        final Map<int, Uint8List> pageImages = _snapshotPdfPageImages();
+
+        final blocks = await PdfTextIndexService.instance
+            .getOrBuildIndex(
+              pdfPath: pdfPath,
+              pageCount: _pdfPageCount,
+              renderedPageImages: pageImages.isEmpty ? null : pageImages,
+              onPhase: (phase) {
+                if (!mounted || myGeneration != _searchGeneration) return;
+                setState(() {
+                  _searchPhase = phase;
+                  _isIndexingOcr = phase == 'ocr';
+                });
+              },
+            )
+            .timeout(
+              const Duration(seconds: 90),
+              onTimeout: () {
+                throw TimeoutException('Arama zaman aşımına uğradı');
+              },
+            );
+
+        if (myGeneration != _searchGeneration) return;
+
+        for (final block in blocks) {
+          if (_normalizePdfSearchText(block.text).contains(normalizedQuery)) {
+            results.add(
+              SearchResultItem(
+                isPdf: true,
+                pageIndex: block.pageIndex,
+                bounds: block.toCanvasRect(
+                  _kPdfCanvasPageWidth,
+                  _kPdfCanvasPageHeight,
+                ),
+                text: block.text,
+              ),
+            );
+          }
+        }
+      }
+
+      if (myGeneration != _searchGeneration) return;
+
+      // Sort top-to-bottom
+      results.sort((a, b) {
+        if (a.pageIndex != b.pageIndex) {
+          return a.pageIndex.compareTo(b.pageIndex);
+        }
+        return a.bounds.top.compareTo(b.bounds.top);
+      });
+
+      if (!mounted || myGeneration != _searchGeneration) return;
+      setState(() {
+        _searchResults = results;
+        if (results.isNotEmpty) {
+          _currentSearchIndex = 0;
+          _jumpToSearchResult(_currentSearchIndex);
+        }
+      });
+    } catch (e) {
+      print('Error searching PDF: $e');
+      if (mounted && myGeneration == _searchGeneration) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              e is TimeoutException
+                  ? 'Arama zaman aşımına uğradı. Lütfen tekrar deneyin.'
+                  : 'Arama Hatası: $e',
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted && myGeneration == _searchGeneration) {
+        setState(() {
+          _isSearching = false;
+          _isIndexingOcr = false;
+          if (_searchPhase == 'extracting' ||
+              _searchPhase == 'ocr' ||
+              _searchPhase == 'searching') {
+            _searchPhase = '';
+          }
+        });
+      }
+    }
+  }
+
+  /// PDF açılır açılmaz OCR/metin indeksini arka planda kurar. Aranacak
+  /// bir metin katmanı olmayan (taranmış) PDF'lerde bu, sayfa görüntü OCR'ı
+  /// tetikler ve ilerleme yüzdesi rozet olarak gösterilir; bitene kadar
+  /// arama düğmesi kilitlenir (bkz. [_ocrIndexing]).
+  void _startBackgroundIndexing(String pdfPath, int pageCount) {
+    if (pageCount <= 0) return;
+    if (PdfTextIndexService.instance.hasMemoryIndex(pdfPath)) return;
+    if (PdfTextIndexService.instance.isAutoOcrDisabled(pdfPath)) return;
+    if (_ocrIndexingPath == pdfPath && _ocrIndexing) return;
+
+    _ocrIndexingPath = pdfPath;
+    _ocrEta.start();
+    if (mounted) {
+      setState(() {
+        _ocrIndexing = true;
+        _ocrDone = 0;
+        _ocrTotal = 0;
+        _ocrRemaining = null;
+      });
+    }
+
+    PdfTextIndexService.instance
+        .getOrBuildIndex(
+          pdfPath: pdfPath,
+          pageCount: pageCount,
+          onPhase: (phase) {
+            if (!mounted || _ocrIndexingPath != pdfPath) return;
+            if (phase == 'ready') {
+              setState(() {
+                _ocrIndexing = false;
+                _ocrRemaining = null;
+              });
+              _ocrEta.stop();
+            }
+          },
+          onOcrProgress: (page, total) {
+            if (!mounted || _ocrIndexingPath != pdfPath) return;
+            setState(() {
+              _ocrIndexing = true;
+              _ocrDone = page;
+              _ocrTotal = total;
+              _ocrRemaining = _ocrEta.update(page, total);
+            });
+          },
+        )
+        .whenComplete(() {
+          _ocrEta.stop();
+          if (!mounted || _ocrIndexingPath != pdfPath) return;
+          setState(() {
+            _ocrIndexing = false;
+            _ocrRemaining = null;
+          });
+        });
+  }
+
+  Map<int, Uint8List> _snapshotPdfPageImages() {
+    final Map<int, Uint8List> map = {};
+    for (int i = 0; i < _pdfPages.length; i++) {
+      final bytes = _pdfPages[i];
+      if (bytes != null && bytes.isNotEmpty) {
+        map[i] = Uint8List.fromList(bytes);
+      }
+    }
+    return map;
+  }
+
+  void _closeSearch() {
+    _searchDebounce?.cancel();
+    _searchGeneration++;
+    setState(() {
+      _isSearchMode = false;
+      _isSearching = false;
+      _isIndexingOcr = false;
+      _searchPhase = '';
+      _searchQuery = '';
+      _searchResults.clear();
+      _currentSearchIndex = -1;
+      _searchController.clear();
+    });
+  }
+
+  void _scheduleSearch(String query, model.InknoteModel activeNote) {
+    _searchDebounce?.cancel();
+    _searchDebounce = Timer(const Duration(milliseconds: 400), () {
+      if (!mounted) return;
+      _performSearch(query, activeNote);
+    });
+  }
+
+  void _jumpToSearchResult(int index) {
+    if (index < 0 || index >= _searchResults.length) return;
+    final item = _searchResults[index];
+
+    final double scale = _transformationController.value.entry(0, 0);
+    final double pageTopY = item.pageIndex * 1131.0;
+
+    // Jump to the bounding box Y + some padding
+    final double targetY =
+        pageTopY + item.bounds.top - 50.0; // 50px padding above
+
+    final Matrix4 currentMatrix = _transformationController.value;
+    final Matrix4 newMatrix = Matrix4.identity()
+      ..scale(scale)
+      ..translate(
+        currentMatrix.entry(0, 3) / scale,
+        -targetY,
+      ); // Keep X as is, jump Y
+
+    _transformationController.value = newMatrix;
   }
 
   void _onScrollChanged() {
-    if (!_hasPdf || _pdfDocument == null) return;
-    
-    // Debounce the load requests to prevent choking UI thread during fast scrolls
+    // Transformation sadece Compositor'da uygulanıyor olsa da çizim cache'inin
+    // hangi sayfaları göstermesi gerektiğini güncellemek için hafif bir repaint
+    // tetikliyoruz. Widget ağacı yeniden build edilmez.
+    _viewportRepaintTick.value++;
+
     _scrollDebounceTimer?.cancel();
-    _scrollDebounceTimer = Timer(const Duration(milliseconds: 100), () {
-      if (mounted) _checkAndLoadVisiblePages();
+    _scrollDebounceTimer = Timer(const Duration(milliseconds: 70), () {
+      if (!mounted) return;
+
+      final note = ref.read(activeNoteProvider);
+      if (note != null) {
+        _ensureVisibleStrokePictures(note);
+      }
+      if (_hasPdf && _pdfDocument != null) {
+        _checkAndLoadVisiblePages();
+        if (note != null) {
+          final Matrix4 m = _transformationController.value;
+          final double scale = m.entry(0, 0);
+          final double ty = m.entry(1, 3);
+          final double currentOffset = -ty;
+          final double scaledPageHeight = 1131.0 * scale;
+          if (scaledPageHeight > 0) {
+            final int currentPage =
+                (currentOffset / scaledPageHeight).floor() + 1;
+            SharedPreferences.getInstance().then((prefs) {
+              prefs.setInt('pdf_page_${note.id}', currentPage);
+            });
+          }
+        }
+      }
     });
   }
 
   void _initPdfController(String pdfPath) {
-    if (!_hasPdf) {
-      _hasPdf = true;
-      PdfDocument.openFile(pdfPath).then((doc) {
-        if (mounted) {
-          setState(() {
-            _pdfDocument = doc;
-            _pdfPageCount = doc.pagesCount;
-            _pdfPages = List.filled(doc.pagesCount, null);
-          });
-          
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            final width = MediaQuery.of(context).size.width;
-            final scale = width / 800.0;
-            _transformationController.value = Matrix4.identity()..scale(scale);
-            _checkAndLoadVisiblePages();
-          });
-        }
-      }).catchError((_) {});
+    _hasPdf = true;
+    _pdfGeneration++;
+    final int generation = _pdfGeneration;
+    final oldDocument = _pdfDocument;
+    _pdfDocument = null;
+    if (oldDocument != null) {
+      unawaited(oldDocument.close());
     }
+    _ocrIndexingPath = null;
+    _ocrIndexing = false;
+    _ocrRemaining = null;
+    _ocrEta.reset();
+
+    _loadingPages.clear();
+    _pdfPages = [];
+    _pdfRenderedWidths = [];
+    _loadedPdfPages.clear();
+    _pdfActivePage = 0;
+
+    () async {
+      try {
+        final doc = await PdfDocument.openFile(pdfPath);
+        if (!mounted || generation != _pdfGeneration) {
+          await doc.close();
+          return;
+        }
+
+        setState(() {
+          _pdfDocument = doc;
+          _pdfPageCount = doc.pagesCount;
+          _pdfPages = List<Uint8List?>.filled(doc.pagesCount, null);
+          _pdfRenderedWidths = List<int>.filled(doc.pagesCount, 0);
+          _loadedPdfPages.clear();
+        });
+
+        WidgetsBinding.instance.addPostFrameCallback((_) async {
+          if (!mounted || generation != _pdfGeneration) return;
+          final note = ref.read(activeNoteProvider);
+          final width = MediaQuery.of(context).size.width;
+          final scale = width / 800.0;
+
+          if (note != null) {
+            try {
+              final prefs = await SharedPreferences.getInstance();
+              final int savedPage = prefs.getInt('pdf_page_${note.id}') ?? 1;
+              if (savedPage > 1 && savedPage <= doc.pagesCount) {
+                final double initialOffsetY = (savedPage - 1) * 1131.0 * scale;
+                final newMatrix = Matrix4.identity()
+                  ..scale(scale)
+                  ..translate(0.0, -initialOffsetY / scale);
+                _transformationController.value = newMatrix;
+              } else {
+                _transformationController.value = Matrix4.identity()
+                  ..scale(scale);
+              }
+            } catch (e) {
+              _transformationController.value = Matrix4.identity()
+                ..scale(scale);
+            }
+          } else {
+            _transformationController.value = Matrix4.identity()..scale(scale);
+          }
+
+          _checkAndLoadVisiblePages();
+          if (note != null) _ensureVisibleStrokePictures(note);
+          _startBackgroundIndexing(pdfPath, doc.pagesCount);
+        });
+      } catch (_) {
+        if (!mounted || generation != _pdfGeneration) return;
+        setState(() {
+          _hasPdf = false;
+          _pdfDocument = null;
+        });
+      }
+    }();
+  }
+
+  double _currentCanvasScale() {
+    final scale = _transformationController.value.entry(0, 0);
+    if (!scale.isFinite || scale <= 0) return 1.0;
+    return scale;
+  }
+
+  ({int first, int last}) _visiblePageRange(int pageCount) {
+    if (pageCount <= 0) return (first: 0, last: -1);
+
+    final double scale = _currentCanvasScale();
+    final double ty = _transformationController.value.entry(1, 3);
+    final double currentOffset = (-ty).clamp(0.0, double.infinity);
+    final double pageExtent = 1131.0 * scale;
+    if (pageExtent <= 0) return (first: 0, last: 0);
+
+    int first = (currentOffset / pageExtent).floor();
+    int last = ((currentOffset + _viewportHeight) / pageExtent).ceil();
+    first = math.max(0, math.min(pageCount - 1, first));
+    last = math.max(first, math.min(pageCount - 1, last));
+    return (first: first, last: last);
+  }
+
+  int _targetPdfRenderWidth(int pageIndex) {
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final double scale = _currentCanvasScale();
+    final bool isActive = pageIndex == _pdfActivePage;
+
+    // Aktif sayfayı zoom seviyesine göre yükselt; yakın sayfalar daha düşük
+    // çözünürlükte kalır. Bu, çok sayfalı PDF'lerde decoded bitmap RAM'ini ciddi
+    // şekilde sınırlar.
+    final double cappedDpr = math.min(dpr, 1.5);
+    final double zoomFactor = isActive
+        ? math.min(math.max(scale, 1.0), 2.0)
+        : 1.0;
+    final int width = (800.0 * cappedDpr * zoomFactor).round();
+    return width.clamp(900, 2400);
   }
 
   void _checkAndLoadVisiblePages() {
-    if (_pdfDocument == null) return;
+    final document = _pdfDocument;
+    if (document == null ||
+        _pdfPageCount <= 0 ||
+        _pdfPages.length != _pdfPageCount) {
+      return;
+    }
 
-    final Matrix4 m = _transformationController.value;
-    final double scale = m.entry(0, 0);
-    final double ty = m.entry(1, 3);
-    final double currentOffset = -ty;
+    final range = _visiblePageRange(_pdfPageCount);
+    _pdfActivePage = range.first;
 
-    final double scaledPageHeight = 1131.0 * scale;
-    if (scaledPageHeight <= 0) return;
+    // Sadece aktif + komşu sayfaları canlı tut. Önce aktif sayfayı yükle.
+    final int startPage = math.max(0, range.first - 1);
+    final int endPage = math.min(_pdfPageCount - 1, range.last + 1);
 
-    final int firstVisible = (currentOffset / scaledPageHeight).floor();
-    final int lastVisible = ((currentOffset + _viewportHeight) / scaledPageHeight).ceil();
-
-    // Preload +/- 1 page (reduced from 2 for better performance)
-    // Visible pages yüksek öncelikle, ötesi daha sonra yüklenir
-    final int startPage = math.max(0, firstVisible - 1);
-    final int endPage = math.min(_pdfPageCount - 1, lastVisible + 1);
-
-    // Görünür sayfaları önce yükle (firstVisible to lastVisible)
-    final List<int> visiblePages = [];
-    final List<int> preloadPages = [];
-
+    final List<int> pagesToLoad = [];
     for (int i = startPage; i <= endPage; i++) {
-      if (_pdfPages[i] == null && !_loadingPages.contains(i)) {
-        if (i >= firstVisible && i <= lastVisible) {
-          visiblePages.add(i); // Visible first
-        } else {
-          preloadPages.add(i); // Then preload adjacent
-        }
+      final int targetWidth = _targetPdfRenderWidth(i);
+      final bool needsInitialLoad = _pdfPages[i] == null;
+      final bool activeNeedsUpgrade =
+          i == _pdfActivePage && _pdfRenderedWidths[i] < (targetWidth * 0.75);
+      if ((needsInitialLoad || activeNeedsUpgrade) &&
+          !_loadingPages.contains(i)) {
+        pagesToLoad.add(i);
       }
     }
 
-    // Görünür sayfaları hemen yükle, ötesini daha sonra
-    final pagesToLoadNow = visiblePages;
-    final pagesToLoadLater = preloadPages;
+    pagesToLoad.sort(
+      (a, b) =>
+          (a - _pdfActivePage).abs().compareTo((b - _pdfActivePage).abs()),
+    );
 
-    // Bellek yönetimi: daha eski sayfaları unload et
-    bool didUnload = false;
+    bool changed = false;
     for (int i = 0; i < _pdfPageCount; i++) {
-      if ((i < startPage - 2 || i > endPage + 2) && _pdfPages[i] != null) {
-        _pdfPages[i] = null; // Unload to save memory
-        didUnload = true;
+      final bool keep = i >= startPage - 1 && i <= endPage + 1;
+      if (!keep && _pdfPages[i] != null) {
+        _pdfPages[i] = null;
+        _pdfRenderedWidths[i] = 0;
+        _loadedPdfPages.remove(i);
+        changed = true;
       }
     }
 
-    if (pagesToLoadNow.isNotEmpty) {
-      _enqueuePagesToLoad(pagesToLoadNow);
+    if (pagesToLoad.isNotEmpty) {
+      unawaited(_enqueuePagesToLoad(pagesToLoad, document, _pdfGeneration));
     }
 
-    // Preload later pages with lower priority
-    if (pagesToLoadLater.isNotEmpty) {
-      Future.delayed(Duration(milliseconds: 200), () {
-        if (mounted) {
-          _enqueuePagesToLoad(pagesToLoadLater);
-        }
-      });
-    }
-
-    if (didUnload && mounted) {
+    if (changed && mounted) {
       setState(() {});
     }
   }
 
-  void _enqueuePagesToLoad(List<int> pages) async {
-    for (int i in pages) {
+  Future<void> _enqueuePagesToLoad(
+    List<int> pages,
+    PdfDocument document,
+    int generation,
+  ) async {
+    for (final i in pages) {
       _loadingPages.add(i);
     }
 
-    // Sayfaları paralel olarak yükle ama maksimum 2 eş zamanlı render
-    // (CPU/GPU üzerinde aşırı yük binmemesi için)
-    const maxConcurrent = 2;
-    for (int i = 0; i < pages.length; i += maxConcurrent) {
-      final batch = pages.sublist(
-        i,
-        math.min(i + maxConcurrent, pages.length),
-      );
-
-      await Future.wait(batch.map((pageIdx) async {
-        if (!mounted) return;
-        if (_pdfPages[pageIdx] != null) {
-          _loadingPages.remove(pageIdx);
+    for (final i in pages) {
+      try {
+        if (!mounted ||
+            generation != _pdfGeneration ||
+            !identical(_pdfDocument, document)) {
           return;
         }
 
-        try {
-          final page = await _pdfDocument!.getPage(pageIdx + 1);
-          // Optimize: JPEG çözünürlüğünü azalt mobile/tablet için
-          // Desktop: full resolution, Mobile: %80 of page size
-          final scale = MediaQuery.of(context).size.width / 800.0;
-          final renderWidth = (page.width * scale).toInt();
-          final renderHeight = (page.height * scale).toInt();
-
-          final pageImage = await page.render(
-            width: renderWidth,
-            height: renderHeight,
-            format: PdfPageImageFormat.jpeg,
-          );
-
-          if (mounted && pageImage != null) {
-            setState(() {
-              _pdfPages[pageIdx] = pageImage.bytes;
-            });
+        final int targetWidth = _targetPdfRenderWidth(i);
+        await PdfiumRenderGate.instance.run(() async {
+          if (!mounted ||
+              generation != _pdfGeneration ||
+              !identical(_pdfDocument, document)) {
+            return;
           }
-          await page.close();
-        } catch (e) {
-          print("Error rendering page $pageIdx: $e");
-        }
-        _loadingPages.remove(pageIdx);
-      }));
+          final page = await document.getPage(i + 1);
+          try {
+            final double ratio = page.height / page.width;
+            final double targetHeight = targetWidth * ratio;
+            final pageImage = await page.render(
+              width: targetWidth.toDouble(),
+              height: targetHeight,
+              format: PdfPageImageFormat.jpeg,
+            );
+
+            if (!mounted ||
+                generation != _pdfGeneration ||
+                !identical(_pdfDocument, document)) {
+              return;
+            }
+
+            if (pageImage != null) {
+              setState(() {
+                _pdfPages[i] = pageImage.bytes;
+                _pdfRenderedWidths[i] = targetWidth;
+                _loadedPdfPages.add(i);
+              });
+            }
+          } finally {
+            await page.close();
+          }
+        });
+      } catch (e) {
+        print('Error rendering PDF page $i: $e');
+      } finally {
+        _loadingPages.remove(i);
+      }
     }
+  }
+
+  void _clearAllStrokePictures() {
+    for (final picture in _pageStrokePictures.values) {
+      picture.dispose();
+    }
+    _pageStrokePictures.clear();
+    _strokesByPage.clear();
+    _cachedStrokeSource = null;
+    _cachedStrokeCount = -1;
+  }
+
+  List<int> _strokePageRange(model.Stroke stroke) {
+    if (stroke.points.isEmpty) return const [0];
+    double minY = stroke.points.first.y;
+    double maxY = stroke.points.first.y;
+    for (final point in stroke.points.skip(1)) {
+      minY = math.min(minY, point.y);
+      maxY = math.max(maxY, point.y);
+    }
+    final double pad = math.max(2.0, stroke.strokeWidth * 1.5);
+    final int first = math.max(0, ((minY - pad) / 1131.0).floor());
+    final int last = math.max(first, ((maxY + pad) / 1131.0).floor());
+    return [for (int page = first; page <= last; page++) page];
+  }
+
+  void _ensureStrokeBuckets(model.InknoteModel note) {
+    if (identical(_cachedStrokeSource, note.strokes) &&
+        _cachedStrokeCount == note.strokes.length) {
+      return;
+    }
+
+    _clearAllStrokePictures();
+    _cachedStrokeSource = note.strokes;
+    _cachedStrokeCount = note.strokes.length;
+    for (final stroke in note.strokes) {
+      for (final page in _strokePageRange(stroke)) {
+        (_strokesByPage[page] ??= <model.Stroke>[]).add(stroke);
+      }
+    }
+  }
+
+  void _rebuildStrokePicture(int pageIndex) {
+    final strokes = _strokesByPage[pageIndex] ?? const <model.Stroke>[];
+    final old = _pageStrokePictures.remove(pageIndex);
+    old?.dispose();
+
+    if (strokes.isEmpty) return;
+
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder);
+    final bool hasEraser = strokes.any((stroke) => stroke.color == '#00000000');
+    final Color drawingBackground =
+        _cachedDrawingBackgroundColor ??
+        ref.read(settingsProvider).backgroundColor;
+    if (hasEraser) {
+      canvas.saveLayer(
+        Rect.fromLTWH(0, 0, math.max(800.0, _viewportWidth), 1131.0),
+        Paint(),
+      );
+    }
+
+    canvas.translate(0, -pageIndex * 1131.0);
+    for (final stroke in strokes) {
+      _drawStrokeOnCanvas(canvas, stroke, drawingBackground, _hasPdf);
+    }
+
+    if (hasEraser) canvas.restore();
+    _pageStrokePictures[pageIndex] = recorder.endRecording();
+  }
+
+  void _ensureVisibleStrokePictures(model.InknoteModel note) {
+    _ensureStrokeBuckets(note);
+    final int pageCount = _hasPdf ? _pdfPageCount : note.pageCount;
+    if (pageCount <= 0) return;
+
+    final range = _visiblePageRange(pageCount);
+    final int start = math.max(0, range.first - 1);
+    final int end = math.min(pageCount - 1, range.last + 1);
+
+    for (int page = start; page <= end; page++) {
+      if (!_pageStrokePictures.containsKey(page)) {
+        _rebuildStrokePicture(page);
+      }
+    }
+
+    final stalePages = _pageStrokePictures.keys
+        .where((page) => page < start - 2 || page > end + 2)
+        .toList();
+    for (final page in stalePages) {
+      _pageStrokePictures.remove(page)?.dispose();
+    }
+
+    _strokeRepaintTick.value++;
+  }
+
+  void _addStrokeToDrawingCache(model.Stroke stroke) {
+    for (final page in _strokePageRange(stroke)) {
+      (_strokesByPage[page] ??= <model.Stroke>[]).add(stroke);
+      _rebuildStrokePicture(page);
+    }
+    _cachedStrokeCount = _cachedStrokeSource?.length ?? _cachedStrokeCount;
+  }
+
+  void _removeStrokeFromDrawingCache(model.Stroke stroke) {
+    _removeStrokesFromDrawingCache([stroke]);
+  }
+
+  void _removeStrokesFromDrawingCache(List<model.Stroke> removedStrokes) {
+    final affectedPages = <int>{};
+    for (final stroke in removedStrokes) {
+      for (final page in _strokePageRange(stroke)) {
+        final bucket = _strokesByPage[page];
+        bucket?.remove(stroke);
+        affectedPages.add(page);
+        if (bucket != null && bucket.isEmpty) {
+          _strokesByPage.remove(page);
+        }
+      }
+    }
+    for (final page in affectedPages) {
+      _rebuildStrokePicture(page);
+    }
+    _cachedStrokeCount = _cachedStrokeSource?.length ?? _cachedStrokeCount;
   }
 
   void _initImage(String imagePath, model.InknoteModel activeNote) {
@@ -320,12 +1104,134 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
         } catch (_) {}
       }
     }
+    if (_activeEditingRowId != null) {
+      final activeNote = ref.read(activeNoteProvider);
+      final c = activeNote == null
+          ? null
+          : _findChecklist(activeNote, _activeEditingChecklistId ?? '');
+      final row = c?.rows.where((r) => r.id == _activeEditingRowId).firstOrNull;
+      if (activeNote != null && c != null && row != null) {
+        if (_checklistRowController.text.trim().isEmpty) {
+          c.rows.remove(row);
+          if (c.rows.isEmpty) activeNote.checklists.remove(c);
+        } else {
+          row.text = _checklistRowController.text;
+        }
+        activeNote.updatedAt = DateTime.now();
+        ref.read(notesProvider.notifier).updateNote(activeNote);
+      }
+    }
+    _textController.removeListener(_onTextSuggestionChanged);
+    _checklistRowController.removeListener(_onChecklistSuggestionChanged);
+    _wordSuggestions.dispose();
+    _checklistRowFocusNode.dispose();
+    _checklistRowController.dispose();
     _textFocusNode.dispose();
+    _searchDebounce?.cancel();
+    _searchGeneration++;
+    _searchController.dispose();
+    _searchFocusNode.dispose();
     _scrollDebounceTimer?.cancel();
+    _pdfGeneration++;
+    final oldDocument = _pdfDocument;
+    _pdfDocument = null;
+    if (oldDocument != null) unawaited(oldDocument.close());
+    _clearAllStrokePictures();
+    _strokeRepaintTick.dispose();
+    _viewportRepaintTick.dispose();
     _transformationController.removeListener(_onScrollChanged);
     _transformationController.dispose();
     _penChannel.setMethodCallHandler(null);
+    WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  /// Klavye açılıp kapandığında (veya döndürme/pencere yeniden boyutlanınca)
+  /// tetiklenir. Aktif bir metin/checklist düzenleyicisi varsa, yeni görünür
+  /// yüksekliğe göre gerekirse tuvali kaydırır (madde 7).
+  @override
+  void didChangeMetrics() {
+    super.didChangeMetrics();
+    if (_activeEditingTextId == null && _activeEditingRowId == null) {
+      if (_preKeyboardShiftTransform != null) {
+        final restore = _preKeyboardShiftTransform!;
+        _preKeyboardShiftTransform = null;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          setState(() => _transformationController.value = restore);
+        });
+      }
+      return;
+    }
+    // Metrikler değiştiği anda layout henüz yeni boyutla oturmamış olabilir;
+    // bir kare bekleyip _viewportHeight'ın güncellenmesini garanti et.
+    WidgetsBinding.instance.addPostFrameCallback((_) => _adjustForKeyboard());
+  }
+
+  /// Aktif düzenleyicinin ekran konumunu geçerli görünür yüksekliğe
+  /// ([_viewportHeight]) göre kontrol eder; klavye tarafından
+  /// kapatılıyorsa tuvali yukarı kaydırır, artık kapatılmıyorsa (klavye
+  /// kapandı) önceki konuma döner. Kıyaslama her zaman kaydırma öncesi
+  /// (orijinal) matrise göre yapılır — aksi hâlde kendi düzeltmemizin
+  /// etkisini ölçüp yanlışlıkla geri alırız.
+  void _adjustForKeyboard() {
+    if (!mounted) return;
+    final activeNote = ref.read(activeNoteProvider);
+    if (activeNote == null) return;
+
+    Offset? localPos;
+    if (_activeEditingTextId != null) {
+      final t = activeNote.texts
+          .where((t) => t.id == _activeEditingTextId)
+          .firstOrNull;
+      if (t != null) localPos = Offset(t.x, t.y);
+    } else if (_activeEditingRowId != null &&
+        _activeEditingChecklistId != null) {
+      final c = _findChecklist(activeNote, _activeEditingChecklistId!);
+      final rowIndex =
+          c?.rows.indexWhere((r) => r.id == _activeEditingRowId) ?? -1;
+      if (c != null && rowIndex != -1) {
+        localPos = Offset(
+          c.x,
+          c.y + _kChecklistHeaderHeight + rowIndex * _kChecklistRowHeight,
+        );
+      }
+    }
+    if (localPos == null) return;
+
+    final baseMatrix =
+        _preKeyboardShiftTransform ?? _transformationController.value;
+    final screenPos = MatrixUtils.transformPoint(baseMatrix, localPos);
+    final activeText = _activeEditingTextId == null
+        ? null
+        : activeNote.texts.where((t) => t.id == _activeEditingTextId).firstOrNull;
+    final estimatedFieldHeight = activeText != null
+        ? _requiredTextHeight(activeText)
+        : _kChecklistRowHeight;
+    final editorScale = baseMatrix.entry(1, 1).abs().clamp(0.5, 4.0);
+    final fieldBottom = screenPos.dy + estimatedFieldHeight * editorScale;
+
+    if (fieldBottom > _viewportHeight) {
+      final overlap = fieldBottom - _viewportHeight + 12.0;
+      final shifted = baseMatrix.clone();
+      shifted.setEntry(1, 3, baseMatrix.entry(1, 3) - overlap);
+      _preKeyboardShiftTransform ??= baseMatrix.clone();
+      _transformationController.value = shifted;
+    } else if (_preKeyboardShiftTransform != null) {
+      setState(() {
+        _transformationController.value = _preKeyboardShiftTransform!;
+        _preKeyboardShiftTransform = null;
+      });
+    }
+  }
+
+  /// Düzenleme commit edilirken (klavye henüz `didChangeMetrics` ile
+  /// bildirmeden) kaydırma uygulanmış durumdaysa eski konuma döner.
+  void _restoreKeyboardShiftIfNeeded() {
+    final restore = _preKeyboardShiftTransform;
+    if (restore == null) return;
+    _preKeyboardShiftTransform = null;
+    _transformationController.value = restore;
   }
 
   Future<dynamic> _handlePenChannel(MethodCall call) async {
@@ -375,7 +1281,14 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     } else if (activeNote.pdfPath == null && _currentPdfPath != null) {
       _currentPdfPath = null;
       _hasPdf = false;
+      _pdfGeneration++;
+      final oldDocument = _pdfDocument;
+      _pdfDocument = null;
+      if (oldDocument != null) unawaited(oldDocument.close());
+      _loadingPages.clear();
       _pdfPages = [];
+      _pdfRenderedWidths = [];
+      _loadedPdfPages.clear();
     }
 
     if (activeNote.imagePath != null &&
@@ -383,7 +1296,14 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
       _currentImagePath = activeNote.imagePath;
       _currentPdfPath = null;
       _hasPdf = false;
+      _pdfGeneration++;
+      final oldDocument = _pdfDocument;
+      _pdfDocument = null;
+      if (oldDocument != null) unawaited(oldDocument.close());
+      _loadingPages.clear();
       _pdfPages = [];
+      _pdfRenderedWidths = [];
+      _loadedPdfPages.clear();
       _initImage(activeNote.imagePath!, activeNote);
     } else if (activeNote.imagePath == null && _currentImagePath != null) {
       _currentImagePath = null;
@@ -394,6 +1314,20 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     final isTouchDrawingEnabled = settings.isTouchDrawingEnabled;
     final canvasBackgroundColor =
         widget.overrideBackgroundColor ?? settings.backgroundColor;
+
+    if (_cachedDrawingBackgroundColor != canvasBackgroundColor ||
+        _cachedDrawingHasPdf != _hasPdf) {
+      _cachedDrawingBackgroundColor = canvasBackgroundColor;
+      _cachedDrawingHasPdf = _hasPdf;
+      for (final picture in _pageStrokePictures.values) {
+        picture.dispose();
+      }
+      _pageStrokePictures.clear();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _ensureVisibleStrokePictures(activeNote);
+      });
+    }
+
     return Column(
       // Varsayılan (center) çapraz eksen hizalaması, Expanded'in çocuğuna
       // GEVŞEK bir genişlik kısıtı verir. İçindeki Stack'in tüm çocukları
@@ -405,6 +1339,13 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
       children: [
         if (!widget.isMinimal) ...[
           _buildToolbar(activeNote, canvasBackgroundColor),
+          const Divider(height: 1),
+        ],
+        if (_showRecorderPanel) ...[
+          InlineVoiceRecorderPanel(
+            onDone: (result) => _saveRecordedAudio(result, activeNote),
+            onCancel: () => setState(() => _showRecorderPanel = false),
+          ),
           const Divider(height: 1),
         ],
         // Canvas Area
@@ -427,6 +1368,17 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                 shift: true,
               ): () =>
                   _redo(activeNote),
+
+              const SingleActivator(
+                LogicalKeyboardKey.keyF,
+                control: true,
+              ): () {
+                if (_ocrIndexing) return;
+                setState(() {
+                  _isSearchMode = true;
+                  _searchFocusNode.requestFocus();
+                });
+              },
               const SingleActivator(
                 LogicalKeyboardKey.keyS,
                 control: true,
@@ -439,9 +1391,41 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                   ),
                 );
               },
+              // Tümünü Seç: aktif bir metin/checklist satırı odaktaysa bu
+              // binding'e hiç ulaşılmaz — Flutter, en yakın Shortcuts
+              // widget'ı olan TextField'ın kendi native "alan içinde tümünü
+              // seç" davranışını önce çözer (bkz. Shortcuts/Actions çözüm
+              // sırası). Buraya ulaşıyorsa odak canvas'tadır: sayfadaki tüm
+              // metin/checklist bloklarını blok-düzeyinde seçime al.
+              const SingleActivator(
+                LogicalKeyboardKey.keyA,
+                control: true,
+              ): () => _selectAllBlocks(activeNote),
+              // Blok seçimi varken Ctrl+C: seçili blokları panoya kopyala.
+              // Metin düzenlenirken bu binding'e ulaşılmaz (native kopyalama).
+              const SingleActivator(
+                LogicalKeyboardKey.keyC,
+                control: true,
+              ): () {
+                if (_isBulkSelecting) {
+                  unawaited(_copySelectedBlocks(activeNote));
+                }
+              },
             },
             child: Focus(
               autofocus: true,
+              onKeyEvent: (node, event) {
+                if (event is KeyDownEvent &&
+                    !_textFocusNode.hasFocus &&
+                    !_checklistRowFocusNode.hasFocus &&
+                    _selectedTextObjectId != null &&
+                    (event.logicalKey == LogicalKeyboardKey.delete ||
+                        event.logicalKey == LogicalKeyboardKey.backspace)) {
+                  _deleteSelectedTextObject(activeNote);
+                  return KeyEventResult.handled;
+                }
+                return KeyEventResult.ignored;
+              },
               child: Container(
                 color: Theme.of(context).colorScheme.surfaceContainerHighest,
                 child: ClipRect(
@@ -460,7 +1444,9 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                       }
 
                       _viewportHeight = constraints.maxHeight;
+                      _viewportWidth = constraints.maxWidth;
                       final double viewportWidth = constraints.maxWidth;
+                      _ensureStrokeBuckets(activeNote);
                       // Base paper width: 800px always (desktop stretches to fill when wider)
                       final double paperWidth =
                           (viewportWidth >= 800 && !_hasPdf && !_hasImage)
@@ -493,6 +1479,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                           _transformationController.value = Matrix4.identity()
                             ..scale(minScale, minScale, 1.0)
                             ..setTranslationRaw(centerTx, 0.0, 0.0);
+                          _ensureVisibleStrokePictures(activeNote);
                         });
                       }
 
@@ -571,11 +1558,13 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                   _cropImageId == null &&
                                   !_isDrawing &&
                                   !isTouchDrawingEnabled &&
-                                  !_isManipulatingImage,
+                                  !_isManipulatingImage &&
+                                  !_isManipulatingTextObject,
                               scaleEnabled:
                                   _cropImageId == null &&
                                   !_isDrawing &&
-                                  !_isManipulatingImage,
+                                  !_isManipulatingImage &&
+                                  !_isManipulatingTextObject,
                               constrained: false,
                               child: Container(
                                 width: paperWidth,
@@ -594,41 +1583,84 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                         clipBehavior: Clip.none,
                                         children: [
                                           // 0. PDF Background Layer
-                                          // RepaintBoundary: PDF layer'ı çizim layer'ından
-                                          // ayrıştırarak çizim sırasında yeniden render edilmesini engelle
+                                          // Yalnızca render edilmiş sayfaları widget ağacına ekle.
+                                          // Binlerce sayfalı PDF'te yüzlerce Expanded/Image yaratılmaz.
                                           if (_hasPdf && _pdfPages.isNotEmpty)
                                             Positioned.fill(
-                                              child: RepaintBoundary(
-                                                child: IgnorePointer(
-                                                  child: Column(
-                                                    children: _pdfPages
-                                                        .asMap()
-                                                        .entries
-                                                        .map(
-                                                          (entry) => Expanded(
-                                                            child: SizedBox(
-                                                              width: double.infinity,
-                                                              child: entry.value != null
-                                                                  ? Image.memory(
-                                                                      entry.value!,
-                                                                      fit: BoxFit.fill,
-                                                                      gaplessPlayback: true,
-                                                                      filterQuality: FilterQuality.medium,
-                                                                    )
-                                                                  : Container(
-                                                                      color: Colors.white,
-                                                                      child: Center(
-                                                                        child: CircularProgressIndicator(
-                                                                          color: Colors.grey.withValues(alpha: 0.3),
-                                                                          strokeWidth: 2,
-                                                                        ),
-                                                                      ),
-                                                                    ),
-                                                            ),
+                                              child: IgnorePointer(
+                                                child: Stack(
+                                                  clipBehavior: Clip.hardEdge,
+                                                  children: [
+                                                    for (final pageIndex
+                                                        in _loadedPdfPages) ...[
+                                                      Positioned(
+                                                        left: 0,
+                                                        top: pageIndex * 1131.0,
+                                                        width: paperWidth,
+                                                        height: 1131.0,
+                                                        child: RepaintBoundary(
+                                                          child: Image.memory(
+                                                            _pdfPages[pageIndex]!,
+                                                            width: paperWidth,
+                                                            height: 1131.0,
+                                                            fit: BoxFit.fill,
+                                                            filterQuality:
+                                                                FilterQuality
+                                                                    .medium,
+                                                            gaplessPlayback:
+                                                                true,
                                                           ),
-                                                        )
-                                                        .toList(),
-                                                  ),
+                                                        ),
+                                                      ),
+
+                                                      if (_searchQuery
+                                                          .isNotEmpty)
+                                                        ..._searchResults
+                                                            .where(
+                                                              (r) =>
+                                                                  r.isPdf &&
+                                                                  r.pageIndex ==
+                                                                      pageIndex,
+                                                            )
+                                                            .map((r) {
+                                                              final isSelected =
+                                                                  _searchResults
+                                                                      .indexOf(
+                                                                        r,
+                                                                      ) ==
+                                                                  _currentSearchIndex;
+                                                              return Positioned(
+                                                                left: r
+                                                                    .bounds
+                                                                    .left,
+                                                                top:
+                                                                    pageIndex *
+                                                                        1131.0 +
+                                                                    r
+                                                                        .bounds
+                                                                        .top,
+                                                                width: r
+                                                                    .bounds
+                                                                    .width,
+                                                                height: r
+                                                                    .bounds
+                                                                    .height,
+                                                                child: Container(
+                                                                  color:
+                                                                      isSelected
+                                                                      ? Colors.orange.withValues(
+                                                                          alpha:
+                                                                              0.5,
+                                                                        )
+                                                                      : Colors.yellow.withValues(
+                                                                          alpha:
+                                                                              0.4,
+                                                                        ),
+                                                                ),
+                                                              );
+                                                            }),
+                                                    ],
+                                                  ],
                                                 ),
                                               ),
                                             ),
@@ -736,6 +1768,20 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                   onPointerDown: (event) {
                                                     _lastPointerPos =
                                                         event.localPosition;
+                                                    // Blok-düzeyinde çoklu
+                                                    // seçim aktifken boş
+                                                    // alana dokunmak seçimi
+                                                    // temizler (bir bloğun
+                                                    // ÜZERİNE dokunuş, bu
+                                                    // Listener'a hiç ulaşmaz
+                                                    // — bkz.
+                                                    // _buildBulkSelectionOverlay,
+                                                    // üstte olduğu için
+                                                    // dokunuşu önce o alır).
+                                                    if (_isBulkSelecting) {
+                                                      _clearBulkSelection();
+                                                      return;
+                                                    }
                                                     // Kırpma modunda Listener, köşe sürüklemeyi yönetir
                                                     if (_cropImageId != null) {
                                                       _handleCropPointerDown(
@@ -745,6 +1791,12 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                       return; // Çizimi her koşulda engelle
                                                     }
                                                     if (_handleImagePointerDown(
+                                                      event,
+                                                      activeNote,
+                                                    )) {
+                                                      return;
+                                                    }
+                                                    if (_handleTextObjectPointerDown(
                                                       event,
                                                       activeNote,
                                                     )) {
@@ -782,10 +1834,26 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                       }
                                                     }
 
-                                                    if (_activeEditingTextId !=
-                                                        null) {
-                                                      return;
-                                                    } else if (_isTextMode) {
+                                                    if (_isTextMode) {
+                                                      // Metin aracındayken boş
+                                                      // alana her dokunuş yeni
+                                                      // satıra geçmeli: önce
+                                                      // açık kalan metin/
+                                                      // checklist satırı
+                                                      // düzenlemesini kaydedip
+                                                      // odağı bırak, sonra
+                                                      // dokunulan konumda
+                                                      // yeni kutuyu aç. Eskiden
+                                                      // burada aktif bir
+                                                      // düzenleme varsa dokunuş
+                                                      // sessizce yok
+                                                      // sayılıyordu — odak eski
+                                                      // kutuda takılı kalıyor
+                                                      // ve yeni satıra tıklamak
+                                                      // hiçbir şey yapmıyordu.
+                                                      _commitAnyActiveEdit(
+                                                        activeNote,
+                                                      );
                                                       _createNewText(
                                                         event.localPosition,
                                                         activeNote,
@@ -793,15 +1861,39 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                       return;
                                                     }
 
-                                                    if (_isTextMode) return;
+                                                    if (_isChecklistMode) {
+                                                      // Metin aracıyla aynı
+                                                      // desen: checklist
+                                                      // aracı da artık
+                                                      // sayfanın herhangi bir
+                                                      // satırına dokunularak
+                                                      // yeni blok açabilir
+                                                      // (eskiden yalnızca
+                                                      // toolbar butonuyla
+                                                      // sabit bir konuma
+                                                      // ekleniyordu).
+                                                      _commitAnyActiveEdit(
+                                                        activeNote,
+                                                      );
+                                                      _createNewChecklist(
+                                                        event.localPosition,
+                                                        activeNote,
+                                                      );
+                                                      return;
+                                                    }
+
+                                                    if (_activeEditingTextId !=
+                                                            null ||
+                                                        _activeEditingRowId !=
+                                                            null) {
+                                                      return;
+                                                    }
                                                     _onPointerDown(
                                                       event,
                                                       activeNote,
                                                     );
                                                   },
                                                   onPointerMove: (event) {
-                                                    // Fast path: Ignore non-drawing events early
-                                                    if (_multiTouchGesture) return;
                                                     if (_cropImageId != null) {
                                                       _handleCropPointerMove(
                                                         event,
@@ -813,6 +1905,15 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                       event,
                                                       activeNote,
                                                     )) {
+                                                      return;
+                                                    }
+                                                    if (_handleTextObjectPointerMove(
+                                                      event,
+                                                      activeNote,
+                                                    )) {
+                                                      return;
+                                                    }
+                                                    if (_multiTouchGesture) {
                                                       return;
                                                     }
                                                     if (!_shouldDraw(event)) {
@@ -830,8 +1931,13 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                       );
                                                       return;
                                                     }
-                                                    final consumed =
+                                                    final consumedImage =
                                                         _handleImagePointerUp(
+                                                          event,
+                                                          activeNote,
+                                                        );
+                                                    final consumedText =
+                                                        _handleTextObjectPointerUp(
                                                           event,
                                                           activeNote,
                                                         );
@@ -861,7 +1967,8 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                         );
                                                       }
                                                     }
-                                                    if (consumed ||
+                                                    if (consumedImage ||
+                                                        consumedText ||
                                                         _multiTouchGesture) {
                                                       return;
                                                     }
@@ -871,8 +1978,13 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                     );
                                                   },
                                                   onPointerCancel: (event) {
-                                                    final consumed =
+                                                    final consumedImage =
                                                         _handleImagePointerUp(
+                                                          event,
+                                                          activeNote,
+                                                        );
+                                                    final consumedText =
+                                                        _handleTextObjectPointerUp(
                                                           event,
                                                           activeNote,
                                                         );
@@ -902,7 +2014,8 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                         );
                                                       }
                                                     }
-                                                    if (consumed ||
+                                                    if (consumedImage ||
+                                                        consumedText ||
                                                         _multiTouchGesture) {
                                                       return;
                                                     }
@@ -911,24 +2024,163 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                                       activeNote,
                                                     );
                                                   },
-                                                  onPointerSignal: (event) {},
+                                                  onPointerSignal: (event) {
+                                                    if (Platform.isWindows &&
+                                                        event
+                                                            is PointerScrollEvent) {
+                                                      final bool isCtrlPressed =
+                                                          HardwareKeyboard
+                                                              .instance
+                                                              .logicalKeysPressed
+                                                              .contains(
+                                                                LogicalKeyboardKey
+                                                                    .controlLeft,
+                                                              ) ||
+                                                          HardwareKeyboard
+                                                              .instance
+                                                              .logicalKeysPressed
+                                                              .contains(
+                                                                LogicalKeyboardKey
+                                                                    .controlRight,
+                                                              );
+
+                                                      if (!isCtrlPressed) {
+                                                        final Matrix4
+                                                        originalMatrix =
+                                                            _transformationController
+                                                                .value
+                                                                .clone();
+                                                        final double scale =
+                                                            originalMatrix
+                                                                .entry(0, 0);
+                                                        // Adjust scroll sensitivity. dy is often 100 per tick.
+                                                        // We can multiply by a factor if needed, but 1.0 is standard.
+                                                        final double dy = event
+                                                            .scrollDelta
+                                                            .dy;
+
+                                                        double canvasHeight =
+                                                            1131.0 *
+                                                            (_hasPdf
+                                                                ? _pdfPageCount
+                                                                : activeNote
+                                                                      .pageCount);
+                                                        if (!_hasPdf) {
+                                                          final double
+                                                          viewportWidth =
+                                                              _viewportWidth;
+                                                          final double
+                                                          paperWidth =
+                                                              (viewportWidth >=
+                                                                  800)
+                                                              ? viewportWidth
+                                                              : 800.0;
+                                                          final double
+                                                          minScale =
+                                                              viewportWidth /
+                                                              paperWidth;
+                                                          final double
+                                                          minHeight =
+                                                              _viewportHeight /
+                                                              minScale;
+                                                          if (canvasHeight <
+                                                              minHeight) {
+                                                            canvasHeight =
+                                                                minHeight;
+                                                          }
+                                                        }
+
+                                                        final double
+                                                        scaledHeight =
+                                                            canvasHeight *
+                                                            scale;
+                                                        double normalMinTy =
+                                                            _viewportHeight -
+                                                            scaledHeight;
+                                                        if (normalMinTy > 0)
+                                                          normalMinTy = 0;
+
+                                                        // allow 300px unscaled bottom margin
+                                                        final double minTy =
+                                                            normalMinTy -
+                                                            (300.0 * scale);
+
+                                                        double ty =
+                                                            originalMatrix
+                                                                .entry(1, 3);
+                                                        double newTy = ty - dy;
+
+                                                        if (newTy > 0.0)
+                                                          newTy = 0.0;
+                                                        if (newTy < minTy)
+                                                          newTy = minTy;
+
+                                                        final Matrix4
+                                                        desiredMatrix =
+                                                            originalMatrix
+                                                                .clone()
+                                                              ..setEntry(
+                                                                1,
+                                                                3,
+                                                                newTy,
+                                                              );
+
+                                                        // Try to consume it standardly
+                                                        GestureBinding
+                                                            .instance
+                                                            .pointerSignalResolver
+                                                            .register(
+                                                              event,
+                                                              (
+                                                                PointerSignalEvent
+                                                                e,
+                                                              ) {},
+                                                            );
+
+                                                        // Force the correct matrix in a microtask.
+                                                        // This ensures that even if InteractiveViewer ignores the resolver
+                                                        // and applies a zoom synchronously, we overwrite it before the frame renders.
+                                                        Future.microtask(() {
+                                                          if (_transformationController
+                                                                  .value !=
+                                                              desiredMatrix) {
+                                                            _transformationController
+                                                                    .value =
+                                                                desiredMatrix;
+                                                          }
+                                                        });
+                                                      }
+                                                    }
+                                                  },
                                                   child: Container(
                                                     key: _canvasKey,
                                                     color: Colors.transparent,
                                                     width: double.infinity,
                                                     height: double.infinity,
-                                                    child: ValueListenableBuilder<int>(
-                                                      valueListenable: _strokeUpdateNotifier,
-                                                      builder: (context, _, __) {
-                                                        return CustomPaint(
-                                                          painter: StrokePainter(
-                                                            strokes: activeNote.strokes,
-                                                            currentStroke: _currentStroke,
-                                                            backgroundColor: canvasBackgroundColor,
-                                                            hasPdf: _hasPdf,
-                                                          ),
-                                                        );
-                                                      },
+                                                    child: CustomPaint(
+                                                      painter: CachedDrawingPainter(
+                                                        pagePictures:
+                                                            _pageStrokePictures,
+                                                        pageCount: _hasPdf
+                                                            ? _pdfPageCount
+                                                            : activeNote
+                                                                  .pageCount,
+                                                        strokes:
+                                                            activeNote.strokes,
+                                                        currentStroke:
+                                                            _currentStroke,
+                                                        backgroundColor:
+                                                            canvasBackgroundColor,
+                                                        hasPdf: _hasPdf,
+                                                        transformationController:
+                                                            _transformationController,
+                                                        viewportSize: Size(
+                                                          _viewportWidth,
+                                                          _viewportHeight,
+                                                        ),
+                                                        repaint:
+                                                            _drawingRepaint,
+                                                      ),
                                                     ),
                                                   ),
                                                 ),
@@ -940,8 +2192,13 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                           _buildTextOverlays(
                                             activeNote,
                                             canvasBackgroundColor,
-                                            800.0,
                                             _hasPdf,
+                                          ),
+                                          // 3.1 Checklist Layer
+                                          _buildChecklistOverlays(activeNote),
+                                          // 3.2 Blok-düzeyinde çoklu seçim vurgusu
+                                          _buildBulkSelectionOverlay(
+                                            activeNote,
                                           ),
                                         ],
                                       ),
@@ -1045,6 +2302,9 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                             canvasBackgroundColor,
                             _hasPdf,
                           ),
+                          _buildActiveChecklistRowEditorOverlay(activeNote),
+                          _buildBulkSelectionActionBar(activeNote),
+                          _buildWordSuggestionBar(activeNote),
 
                           // Özel Kaydırma Çubuğu (Custom Scrollbar)
                           AnimatedBuilder(
@@ -1054,29 +2314,42 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                               final double scale = m.entry(0, 0);
                               final double ty = m.entry(1, 3);
                               final double scaledHeight = canvasHeight * scale;
-                              
+
                               if (scaledHeight <= _viewportHeight) {
                                 return const SizedBox.shrink();
                               }
-                              
-                              final double maxOffset = scaledHeight - _viewportHeight;
+
+                              final double maxOffset =
+                                  scaledHeight - _viewportHeight;
                               double currentOffset = -ty;
                               if (currentOffset < 0) currentOffset = 0;
-                              if (currentOffset > maxOffset) currentOffset = maxOffset;
-                              
+                              if (currentOffset > maxOffset)
+                                currentOffset = maxOffset;
+
                               // Google Drive style fixed height thumb
                               final double thumbHeight = 48.0;
-                              final double maxThumbTop = _viewportHeight - thumbHeight;
-                              final double scrollRatio = maxOffset == 0 ? 0 : currentOffset / maxOffset;
+                              final double maxThumbTop =
+                                  _viewportHeight - thumbHeight;
+                              final double scrollRatio = maxOffset == 0
+                                  ? 0
+                                  : currentOffset / maxOffset;
                               final double thumbTop = scrollRatio * maxThumbTop;
-                              
-                              int totalPages = _hasPdf ? _pdfPageCount : activeNote.pageCount;
+
+                              int totalPages = _hasPdf
+                                  ? _pdfPageCount
+                                  : activeNote.pageCount;
                               if (totalPages < 1) totalPages = 1;
-                              double pageHeight = (canvasHeight * scale) / totalPages;
-                              int currentPage = ((currentOffset + (_viewportHeight / 3)) / pageHeight).floor() + 1;
+                              double pageHeight =
+                                  (canvasHeight * scale) / totalPages;
+                              int currentPage =
+                                  ((currentOffset + (_viewportHeight / 3)) /
+                                          pageHeight)
+                                      .floor() +
+                                  1;
                               if (currentPage < 1) currentPage = 1;
-                              if (currentPage > totalPages) currentPage = totalPages;
-                              
+                              if (currentPage > totalPages)
+                                currentPage = totalPages;
+
                               return Positioned(
                                 right: 0,
                                 top: 0,
@@ -1093,27 +2366,48 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                       child: GestureDetector(
                                         behavior: HitTestBehavior.opaque,
                                         onVerticalDragUpdate: (details) {
-                                          final double newThumbTop = thumbTop + details.delta.dy;
-                                          double newScrollRatio = maxThumbTop > 0 ? newThumbTop / maxThumbTop : 0;
-                                          if (newScrollRatio < 0) newScrollRatio = 0;
-                                          if (newScrollRatio > 1) newScrollRatio = 1;
-                                          
-                                          final double newOffset = newScrollRatio * maxOffset;
-                                          final Matrix4 newMatrix = _transformationController.value.clone();
+                                          final double newThumbTop =
+                                              thumbTop + details.delta.dy;
+                                          double newScrollRatio =
+                                              maxThumbTop > 0
+                                              ? newThumbTop / maxThumbTop
+                                              : 0;
+                                          if (newScrollRatio < 0)
+                                            newScrollRatio = 0;
+                                          if (newScrollRatio > 1)
+                                            newScrollRatio = 1;
+
+                                          final double newOffset =
+                                              newScrollRatio * maxOffset;
+                                          final Matrix4 newMatrix =
+                                              _transformationController.value
+                                                  .clone();
                                           newMatrix.setEntry(1, 3, -newOffset);
-                                          _transformationController.value = newMatrix;
+                                          _transformationController.value =
+                                              newMatrix;
                                         },
                                         onTapDown: (details) {
-                                          double tapY = details.localPosition.dy;
-                                          double newThumbTop = tapY - (thumbHeight / 2);
-                                          double newScrollRatio = maxThumbTop > 0 ? newThumbTop / maxThumbTop : 0;
-                                          if (newScrollRatio < 0) newScrollRatio = 0;
-                                          if (newScrollRatio > 1) newScrollRatio = 1;
-                                          
-                                          final double newOffset = newScrollRatio * maxOffset;
-                                          final Matrix4 newMatrix = _transformationController.value.clone();
+                                          double tapY =
+                                              details.localPosition.dy;
+                                          double newThumbTop =
+                                              tapY - (thumbHeight / 2);
+                                          double newScrollRatio =
+                                              maxThumbTop > 0
+                                              ? newThumbTop / maxThumbTop
+                                              : 0;
+                                          if (newScrollRatio < 0)
+                                            newScrollRatio = 0;
+                                          if (newScrollRatio > 1)
+                                            newScrollRatio = 1;
+
+                                          final double newOffset =
+                                              newScrollRatio * maxOffset;
+                                          final Matrix4 newMatrix =
+                                              _transformationController.value
+                                                  .clone();
                                           newMatrix.setEntry(1, 3, -newOffset);
-                                          _transformationController.value = newMatrix;
+                                          _transformationController.value =
+                                              newMatrix;
                                         },
                                       ),
                                     ),
@@ -1123,15 +2417,24 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                       top: thumbTop,
                                       child: IgnorePointer(
                                         child: Row(
-                                          mainAxisAlignment: MainAxisAlignment.end,
-                                          crossAxisAlignment: CrossAxisAlignment.center,
+                                          mainAxisAlignment:
+                                              MainAxisAlignment.end,
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.center,
                                           children: [
                                             // Sayfa Badge
                                             Container(
-                                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    horizontal: 12,
+                                                    vertical: 8,
+                                                  ),
                                               decoration: BoxDecoration(
-                                                color: const Color(0xFF303030).withValues(alpha: 0.9),
-                                                borderRadius: BorderRadius.circular(16),
+                                                color: const Color(
+                                                  0xFF303030,
+                                                ).withValues(alpha: 0.9),
+                                                borderRadius:
+                                                    BorderRadius.circular(16),
                                               ),
                                               child: Text(
                                                 '$currentPage / $totalPages',
@@ -1149,11 +2452,17 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                                               width: 32,
                                               height: thumbHeight,
                                               decoration: BoxDecoration(
-                                                color: const Color(0xFF303030).withValues(alpha: 0.9),
-                                                borderRadius: const BorderRadius.only(
-                                                  topLeft: Radius.circular(24),
-                                                  bottomLeft: Radius.circular(24),
-                                                ),
+                                                color: const Color(
+                                                  0xFF303030,
+                                                ).withValues(alpha: 0.9),
+                                                borderRadius:
+                                                    const BorderRadius.only(
+                                                      topLeft: Radius.circular(
+                                                        24,
+                                                      ),
+                                                      bottomLeft:
+                                                          Radius.circular(24),
+                                                    ),
                                               ),
                                               child: const Center(
                                                 child: Icon(
@@ -1172,6 +2481,151 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                               );
                             },
                           ),
+                          if (_isSearchMode)
+                            Positioned(
+                              top: 16,
+                              right: 16,
+                              width: 350,
+                              child: Material(
+                                elevation: 4,
+                                borderRadius: BorderRadius.circular(24),
+                                color: Theme.of(
+                                  context,
+                                ).colorScheme.surfaceContainerHighest,
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 16,
+                                    vertical: 8,
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      const Icon(
+                                        Icons.search,
+                                        size: 20,
+                                        color: Colors.grey,
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Expanded(
+                                        child: TextField(
+                                          controller: _searchController,
+                                          focusNode: _searchFocusNode,
+                                          autofocus: true,
+                                          contextMenuBuilder:
+                                              buildEnlargedTextSelectionToolbar,
+                                          textInputAction:
+                                              TextInputAction.search,
+                                          decoration: const InputDecoration(
+                                            hintText: 'Search...',
+                                            border: InputBorder.none,
+                                            isDense: true,
+                                          ),
+                                          onChanged: (val) =>
+                                              _scheduleSearch(val, activeNote),
+                                          onSubmitted: (val) {
+                                            _searchDebounce?.cancel();
+                                            _performSearch(val, activeNote);
+                                          },
+                                        ),
+                                      ),
+                                      if (_isSearching) ...[
+                                        const SizedBox(
+                                          width: 16,
+                                          height: 16,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 6),
+                                        Text(
+                                          _searchPhase == 'ocr' ||
+                                                  _isIndexingOcr
+                                              ? 'OCR yapılıyor...'
+                                              : _searchPhase == 'extracting'
+                                              ? 'Metin çıkarılıyor...'
+                                              : _searchPhase == 'driveCache'
+                                              ? 'Bulut önbelleği kontrol ediliyor...'
+                                              : 'Aranıyor...',
+                                          style: const TextStyle(
+                                            fontSize: 11,
+                                            color: Colors.grey,
+                                          ),
+                                        ),
+                                      ],
+                                      if (!_isSearching &&
+                                          _searchQuery.isNotEmpty)
+                                        Text(
+                                          '${_searchResults.isEmpty ? 0 : _currentSearchIndex + 1}/${_searchResults.length}',
+                                          style: const TextStyle(fontSize: 12),
+                                        ),
+                                      IconButton(
+                                        icon: const Icon(
+                                          Icons.keyboard_arrow_up,
+                                          size: 20,
+                                        ),
+                                        padding: EdgeInsets.zero,
+                                        constraints: const BoxConstraints(),
+                                        onPressed: _searchResults.isEmpty
+                                            ? null
+                                            : () {
+                                                setState(() {
+                                                  _currentSearchIndex =
+                                                      (_currentSearchIndex -
+                                                          1) %
+                                                      _searchResults.length;
+                                                  if (_currentSearchIndex < 0)
+                                                    _currentSearchIndex =
+                                                        _searchResults.length -
+                                                        1;
+                                                  _jumpToSearchResult(
+                                                    _currentSearchIndex,
+                                                  );
+                                                });
+                                              },
+                                      ),
+                                      const SizedBox(width: 8),
+                                      IconButton(
+                                        icon: const Icon(
+                                          Icons.keyboard_arrow_down,
+                                          size: 20,
+                                        ),
+                                        padding: EdgeInsets.zero,
+                                        constraints: const BoxConstraints(),
+                                        onPressed: _searchResults.isEmpty
+                                            ? null
+                                            : () {
+                                                setState(() {
+                                                  _currentSearchIndex =
+                                                      (_currentSearchIndex +
+                                                          1) %
+                                                      _searchResults.length;
+                                                  _jumpToSearchResult(
+                                                    _currentSearchIndex,
+                                                  );
+                                                });
+                                              },
+                                      ),
+                                      const SizedBox(width: 8),
+                                      IconButton(
+                                        icon: const Icon(Icons.close, size: 20),
+                                        padding: EdgeInsets.zero,
+                                        constraints: const BoxConstraints(),
+                                        onPressed: _closeSearch,
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          if (_ocrIndexing && !_isSearchMode)
+                            Positioned(
+                              top: 16,
+                              right: 16,
+                              child: _OcrProgressBadge(
+                                done: _ocrDone,
+                                total: _ocrTotal,
+                                remaining: _ocrRemaining,
+                              ),
+                            ),
                         ],
                       );
                     },
@@ -1185,88 +2639,309 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     );
   }
 
+  /// Sayfadaki her metin kutusunu sabit [_kPageContentLeft]/[_kTextBoxWidth]
+  /// içinde, kendi y/height'ında çizer. Madde 16: images ile aynı desen — bu
+  /// katman tamamen [IgnorePointer]'dır, gerçek dokunma/seçim paylaşılan ham
+  /// [Listener]'dan (`_handleTextObjectPointerDown/Move/Up`) yönetilir;
+  /// burada kutu başına bir [GestureDetector] YOK. Kutu görünmez bir
+  /// kenarlıkla (`Colors.transparent`) çizilir — sürükleme/boyutlandırma
+  /// yok, dolayısıyla seçili durumda da gösterilecek bir kenarlık/tutamaç
+  /// katmanı yok (bkz. requirements: "Görünmez Çerçeve", "Sabit Konum").
   Widget _buildTextOverlays(
     model.InknoteModel activeNote,
     Color canvasBackgroundColor,
-    double actualCanvasWidth,
     bool hasPdf,
   ) {
     return Positioned.fill(
-      child: Stack(
-        clipBehavior: Clip.none,
-        children: activeNote.texts.map((textData) {
-          final isEditing = textData.id == _activeEditingTextId;
+      child: IgnorePointer(
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: activeNote.texts.map((textData) {
+            final isEditing = textData.id == _activeEditingTextId;
+            // Düzenleme sırasında gerçek TextField, InteractiveViewer'ın
+            // transform edilen alt ağacının DIŞINDA, ekran koordinatlarında
+            // _buildActiveTextEditorOverlay tarafından çizilir (bkz. o metod).
+            if (isEditing) return const SizedBox.shrink();
 
-          return Positioned(
-            left: textData.x,
-            top: textData.y,
-            child: GestureDetector(
-              behavior: HitTestBehavior.translucent,
-              onPanUpdate: isEditing
-                  ? null
-                  : (details) {
-                      setState(() {
-                        textData.x += details.delta.dx;
-                        textData.y += details.delta.dy;
+            final height = _effectiveTextHeight(textData);
 
-                        // Clamp horizontal position
-                        // Assume a rough max text width of 200 for clamping if it's very long
-                        textData.x = textData.x.clamp(0.0, 750.0);
-
-                        activeNote.updatedAt = DateTime.now();
-                      });
-                      ref.read(notesProvider.notifier).updateNote(activeNote);
-                    },
-              onTap: isEditing
-                  ? null
-                  : () {
-                      setState(() {
-                        _activeEditingTextId = textData.id;
-                        _textController.text = textData.text;
-                      });
-                      _focusTextNode();
-                    },
-              child: ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxWidth: actualCanvasWidth - textData.x - 16 > 0
-                      ? actualCanvasWidth - textData.x - 16
-                      : actualCanvasWidth,
+            return Positioned(
+              left: _kPageContentLeft,
+              top: textData.y,
+              width: _kTextBoxWidth,
+              height: height,
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: _kTextHorizontalPadding,
+                  vertical: _kTextVerticalPadding,
                 ),
-                child: Container(
-                  padding: const EdgeInsets.all(4),
-                  decoration: const BoxDecoration(
-                    border: Border.fromBorderSide(
-                      BorderSide(color: Colors.transparent),
+                decoration: const BoxDecoration(
+                  border: Border.fromBorderSide(
+                    BorderSide(color: Colors.transparent),
+                  ),
+                ),
+                child: Text.rich(
+                  TextSpan(
+                    children: _buildColoredTextSpans(
+                      textData,
+                      canvasBackgroundColor,
+                      hasPdf,
                     ),
                   ),
-                  child: isEditing
-                      // Düzenleme sırasında gerçek TextField, InteractiveViewer'ın
-                      // transform edilen alt ağacının DIŞINDA, ekran koordinatlarında
-                      // _buildActiveTextEditorOverlay tarafından çizilir (bkz. o metod).
-                      // Burada sadece boşluk bırakmamak için gizli tutuyoruz.
-                      ? const SizedBox.shrink()
-                      : Text(
-                          textData.text,
-                          style: TextStyle(
-                            fontFamily: 'Calibri',
-                            fontWeight: textData.isBold
-                                ? FontWeight.bold
-                                : FontWeight.normal,
-                            fontSize: _getVisualFontSize(textData.fontSize),
-                            color:
-                                (!hasPdf &&
-                                    canvasBackgroundColor == Colors.black &&
-                                    textData.colorValue ==
-                                        Colors.black.toARGB32())
-                                ? Colors.white
-                                : Color(textData.colorValue),
-                          ),
-                        ),
+                  textHeightBehavior: const TextHeightBehavior(
+                    applyHeightToFirstAscent: true,
+                    applyHeightToLastDescent: true,
+                  ),
+                  strutStyle: StrutStyle(
+                    fontFamily: kNoteFontFamily,
+                    fontSize: _getVisualFontSize(textData.fontSize),
+                    height: _kTextLineHeightMultiplier,
+                    forceStrutHeight: true,
+                  ),
                 ),
+              ),
+            );
+          }).toList(),
+        ),
+      ),
+    );
+  }
+
+  /// [TextData.colorValue] (ve karanlık arka planda siyah→beyaz tersine
+  /// çevirme kuralı) tek bir karakter aralığı için uygulanır — hem tüm blok
+  /// tek renkliyken hem de [TextColorRange] ile kısmen renklendirilmişken
+  /// aynı kural geçerli olsun diye ortak yardımcı.
+  Color _resolveRenderedTextColor(
+    int colorValue,
+    Color canvasBackgroundColor,
+    bool hasPdf,
+  ) {
+    if (!hasPdf &&
+        canvasBackgroundColor == Colors.black &&
+        colorValue == Colors.black.toARGB32()) {
+      return Colors.white;
+    }
+    return Color(colorValue);
+  }
+
+  /// Bir metin kutusunu, [TextData.colorRanges] ile boyanmış alt
+  /// aralıklarını kendi renginde, kalanını [TextData.colorValue] ile
+  /// gösterecek `TextSpan` listesine böler (bkz. requirements: "Seçili
+  /// Metin Rengini Değiştirme"). Aralıklar `setColorForRange` tarafından
+  /// hep çakışmasız ve sıralı tutulur; yine de savunma amaçlı sıralanır.
+  List<TextSpan> _buildColoredTextSpans(
+    model.TextData textData,
+    Color canvasBackgroundColor,
+    bool hasPdf,
+  ) {
+    final baseStyle = TextStyle(
+      fontFamily: kNoteFontFamily,
+      fontWeight: textData.isBold ? FontWeight.bold : FontWeight.normal,
+      fontSize: _getVisualFontSize(textData.fontSize),
+    );
+    final text = textData.text;
+    final baseColor = _resolveRenderedTextColor(
+      textData.colorValue,
+      canvasBackgroundColor,
+      hasPdf,
+    );
+    if (textData.colorRanges.isEmpty || text.isEmpty) {
+      return [TextSpan(text: text, style: baseStyle.copyWith(color: baseColor))];
+    }
+
+    final ranges = [...textData.colorRanges]
+      ..sort((a, b) => a.start.compareTo(b.start));
+    final spans = <TextSpan>[];
+    var cursor = 0;
+    for (final r in ranges) {
+      final s = r.start.clamp(0, text.length);
+      final e = r.end.clamp(0, text.length);
+      if (e <= s || s < cursor) continue;
+      if (s > cursor) {
+        spans.add(
+          TextSpan(text: text.substring(cursor, s), style: baseStyle.copyWith(color: baseColor)),
+        );
+      }
+      spans.add(
+        TextSpan(
+          text: text.substring(s, e),
+          style: baseStyle.copyWith(
+            color: _resolveRenderedTextColor(r.colorValue, canvasBackgroundColor, hasPdf),
+          ),
+        ),
+      );
+      cursor = e;
+    }
+    if (cursor < text.length) {
+      spans.add(
+        TextSpan(text: text.substring(cursor), style: baseStyle.copyWith(color: baseColor)),
+      );
+    }
+    if (spans.isEmpty) {
+      spans.add(TextSpan(text: text, style: baseStyle.copyWith(color: baseColor)));
+    }
+    return spans;
+  }
+
+  /// Checklist bloklarını çizer: sürükleme başlığı + satırlar (checkbox +
+  /// metin + sil) + "madde ekle" alt satırı. Düzenlenmekte olan satırın
+  /// metni burada GİZLİ tutulur; gerçek TextField ekran-uzayında
+  /// `_buildActiveChecklistRowEditorOverlay` tarafından çizilir (metin
+  /// kutusuyla aynı sebep — bkz. o metodun dokümantasyonu).
+  Widget _buildChecklistOverlays(model.InknoteModel activeNote) {
+    final theme = Theme.of(context);
+    return Positioned.fill(
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: activeNote.checklists.map((c) {
+          return Positioned(
+            left: 0,
+            right: 0,
+            top: c.y,
+            child: GestureDetector(
+              // Uzun basınca blok silme menüsü
+              onLongPress: () async {
+                final confirm = await showDialog<bool>(
+                  context: context,
+                  builder: (ctx) => AlertDialog(
+                    title: const Text('Yapılacaklar Listesi'),
+                    content: const Text(
+                      'Bu yapılacaklar listesini silmek istiyor musunuz?',
+                    ),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(ctx, false),
+                        child: const Text('İptal'),
+                      ),
+                      TextButton(
+                        onPressed: () => Navigator.pop(ctx, true),
+                        child: Text(
+                          'Sil',
+                          style: TextStyle(color: theme.colorScheme.error),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+                if (confirm == true) {
+                  _deleteChecklistBlock(activeNote, c.id);
+                }
+              },
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  // Satırlar
+                  for (final row in c.rows)
+                    _buildChecklistRow(activeNote, c, row, theme),
+                  // Samsung Notes tarzı boş satır: görünür bir "madde ekle"
+                  // butonu yok — listenin sonundaki boş alana dokunmak yeni
+                  // bir madde oluşturur ve klavyeyi açar.
+                  InkWell(
+                    onTap: () => _addRowToChecklist(activeNote, c.id),
+                    child: SizedBox(
+                      height: _kChecklistFooterHeight,
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: [
+                          SizedBox(
+                            width: 44,
+                            height: 44,
+                            child: Center(
+                              child: Icon(
+                                Icons.check_box_outline_blank,
+                                size: 20,
+                                color: theme.colorScheme.onSurfaceVariant
+                                    .withValues(alpha: 0.35),
+                              ),
+                            ),
+                          ),
+                          const Expanded(child: SizedBox.shrink()),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
           );
         }).toList(),
+      ),
+    );
+  }
+
+  Widget _buildChecklistRow(
+    model.InknoteModel activeNote,
+    model.ChecklistData c,
+    model.ChecklistRow row,
+    ThemeData theme,
+  ) {
+    final isEditing =
+        _activeEditingChecklistId == c.id && _activeEditingRowId == row.id;
+    return SizedBox(
+      height: _kChecklistRowHeight,
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          // Kare checkbox - Samsung Notes benzeri
+          SizedBox(
+            width: 44,
+            height: 44,
+            child: Checkbox(
+              value: row.checked,
+              shape: const RoundedRectangleBorder(
+                borderRadius: BorderRadius.zero,
+              ),
+              visualDensity: VisualDensity.standard,
+              materialTapTargetSize: MaterialTapTargetSize.padded,
+              onChanged: (_) => _toggleChecklistRow(activeNote, c.id, row.id),
+            ),
+          ),
+          // Metin
+          Expanded(
+            child: isEditing
+                ? const SizedBox.shrink()
+                : GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () =>
+                        _startEditingChecklistRow(activeNote, c.id, row),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        row.text.isEmpty ? ' ' : row.text,
+                        style: TextStyle(
+                          fontFamily: kNoteFontFamily,
+                          fontSize: _getVisualFontSize(12.0),
+                          decoration: row.checked
+                              ? TextDecoration.lineThrough
+                              : null,
+                          decorationColor: theme.colorScheme.onSurfaceVariant,
+                          color: row.checked
+                              ? theme.colorScheme.onSurfaceVariant.withValues(
+                                  alpha: 0.5,
+                                )
+                              : theme.colorScheme.onSurface,
+                        ),
+                      ),
+                    ),
+                  ),
+          ),
+          // Satır silme butonu - daha ince, sağda
+          GestureDetector(
+            onTap: () => _deleteChecklistRow(activeNote, c.id, row.id),
+            child: SizedBox(
+              width: 36,
+              height: 44,
+              child: Icon(
+                Icons.close,
+                size: 16,
+                color: theme.colorScheme.onSurfaceVariant.withValues(
+                  alpha: 0.4,
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -1298,7 +2973,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
         final double scale = m.entry(0, 0);
         final Offset screenPos = MatrixUtils.transformPoint(
           m,
-          Offset(textData.x, textData.y),
+          Offset(_kPageContentLeft, textData.y),
         );
 
         return Positioned(
@@ -1307,96 +2982,355 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
           child: Transform.scale(
             scale: scale,
             alignment: Alignment.topLeft,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(
-                minWidth: 60,
-                maxWidth: 800.0 - textData.x - 16 > 0
-                    ? 800.0 - textData.x - 16
-                    : 800.0,
-              ),
+            child: SizedBox(
+              width: _kTextBoxWidth,
               child: TapRegion(
                 onTapOutside: (_) {
-                  // Seçim araç çubuğu (Kes/Kopyala/Yapıştır) ayrı bir Overlay
-                  // katmanında render edilir ve bu TapRegion'ın "dışında"
-                  // sayılır. Odak hâlâ TextField'daysa (toolbar butonu focus
-                  // çalmaz) bu bir gerçek "dışarı tıklama" değildir — kapatma.
                   if (!_textFocusNode.hasFocus) return;
                   WidgetsBinding.instance.addPostFrameCallback((_) {
                     if (!mounted || _textFocusNode.hasFocus) return;
                     _commitActiveTextEdit(activeNote);
                   });
                 },
-                child: Container(
-                  padding: const EdgeInsets.all(4),
-                  decoration: BoxDecoration(
-                    color: canvasBackgroundColor.withValues(alpha: 0.001),
-                    border: Border.all(
-                      color: Theme.of(
-                        context,
-                      ).colorScheme.primary.withValues(alpha: 0.5),
-                      width: 1,
-                    ),
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                  child: TextField(
-                    controller: _textController,
-                    focusNode: _textFocusNode,
-                    autofocus: true,
-                    maxLines: null,
-                    keyboardType: TextInputType.multiline,
-                    contextMenuBuilder: (context, editableTextState) {
-                      // Varsayılan araç çubuğu, elle tutulur tuvalde okunması
-                      // zor kalıyor; metin ölçeğini büyüterek Kes/Kopyala/
-                      // Yapıştır butonlarını daha kullanıcı dostu boyuta getir.
-                      return Theme(
-                        data: Theme.of(context).copyWith(
-                          textButtonTheme: TextButtonThemeData(
-                            style: TextButton.styleFrom(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 24.0,
-                                vertical: 16.0,
-                              ),
-                              minimumSize: const Size(64, 64),
-                              tapTargetSize: MaterialTapTargetSize.padded,
+                child: ValueListenableBuilder<TextEditingValue>(
+                  valueListenable: _textController,
+                  builder: (context, value, _) {
+                    final editorHeight = _measureTextContentHeight(
+                      text: value.text,
+                      textData: textData,
+                    );
+
+                    // The editor is intentionally allowed to grow with the
+                    // actual text. It is never clipped to the remaining
+                    // viewport; _adjustForKeyboard() shifts the canvas instead.
+                    return Container(
+                      height: editorHeight,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: _kTextHorizontalPadding,
+                        vertical: _kTextVerticalPadding,
+                      ),
+                      decoration: BoxDecoration(
+                        color: canvasBackgroundColor.withValues(alpha: 0.001),
+                      ),
+                      child: TextField(
+                        controller: _textController,
+                        focusNode: _textFocusNode,
+                        autofocus: true,
+                        minLines: 1,
+                        maxLines: null,
+                        autocorrect: false,
+                        // Klavye önerileri açık: Android klavyesi kelime
+                        // tamamlama gösterebilsin (uygulama içi öneri çubuğuyla
+                        // birlikte çalışır).
+                        enableSuggestions: true,
+                        // VARDİYA RAPORU açıkken yazılan harfler anında büyük harfe çevrilir.
+                        // Harfleri klavye büyütür (tahmin çubuğu bozulmaz); formatter
+                        // yalnızca kelime bittikten sonra kalan küçük harfleri düzeltir.
+                        textCapitalization:
+                            ref.read(settingsProvider).isVardiyaRaporuEnabled
+                            ? TextCapitalization.characters
+                            : TextCapitalization.none,
+                        inputFormatters: [
+                          if (ref.read(settingsProvider).isVardiyaRaporuEnabled)
+                            const TurkishUpperCaseFormatter(),
+                        ],
+                        keyboardType: TextInputType.multiline,
+                        textAlignVertical: TextAlignVertical.top,
+                        strutStyle: StrutStyle(
+                          fontFamily: kNoteFontFamily,
+                          fontSize: _getVisualFontSize(textData.fontSize),
+                          height: _kTextLineHeightMultiplier,
+                          forceStrutHeight: true,
+                        ),
+                        scrollPadding: EdgeInsets.zero,
+                        contextMenuBuilder: (menuContext, editableTextState) =>
+                            _buildTextEditorContextMenu(
+                              menuContext,
+                              editableTextState,
+                              activeNote,
+                              scale,
                             ),
-                          ),
+                        style: _noteTextStyle(textData).copyWith(
+                          color:
+                              (!hasPdf &&
+                                  canvasBackgroundColor == Colors.black &&
+                                  textData.colorValue == Colors.black.toARGB32())
+                              ? Colors.white
+                              : Color(textData.colorValue),
                         ),
-                        child: MediaQuery(
-                          data: MediaQuery.of(context).copyWith(
-                            textScaler: const TextScaler.linear(1.8),
-                          ),
-                          child: AdaptiveTextSelectionToolbar.editableText(
-                            editableTextState: editableTextState,
-                          ),
+                        decoration: const InputDecoration(
+                          border: InputBorder.none,
+                          isDense: true,
+                          contentPadding: EdgeInsets.zero,
                         ),
+                        onChanged: (value) =>
+                            _handleActiveTextChanged(activeNote, textData, value),
+                        onSubmitted: (_) => _commitActiveTextEdit(activeNote),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  /// Aktif metin kutusu için seçim araç çubuğu: standart Kes/Kopyala/
+  /// Yapıştır/Tümünü Seç düğmelerine, bir seçim varken "Renk" düğmesi ekler
+  /// (bkz. requirements: "Seçili Metin Rengini Değiştirme"). [zoomScale]
+  /// geçerli tuval yakınlaştırma seviyesidir — araç çubuğu, kutuyu saran
+  /// Transform.scale'in İÇİNDE DEĞİL ekran uzayında konumlanır ama o
+  /// transform'un ambient ölçeğinden etkilenmeye devam eder; `1/zoomScale`
+  /// ile bu telafi edilir (bkz. buildEnlargedTextSelectionToolbar
+  /// dokümantasyonu) — aksi halde sayfa uzaklaştırılmışken araç çubuğu da
+  /// küçülür, yakınlaştırılmışken büyür.
+  Widget _buildTextEditorContextMenu(
+    BuildContext context,
+    EditableTextState editableTextState,
+    model.InknoteModel activeNote,
+    double zoomScale,
+  ) {
+    final selection = editableTextState.textEditingValue.selection;
+    final items = List<ContextMenuButtonItem>.of(
+      editableTextState.contextMenuButtonItems,
+    );
+    // Kopyala: düz metnin yanında renk bilgisini de HTML olarak panoya yazar.
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].type != ContextMenuButtonType.copy) continue;
+      items[i] = ContextMenuButtonItem(
+        type: ContextMenuButtonType.copy,
+        onPressed: () {
+          _copyActiveTextSelectionRich(
+            activeNote,
+            editableTextState.textEditingValue,
+          );
+          editableTextState.hideToolbar();
+        },
+      );
+    }
+    if (selection.isValid && !selection.isCollapsed) {
+      items.add(
+        ContextMenuButtonItem(
+          label: 'Renk',
+          onPressed: () {
+            ContextMenuController.removeAny();
+            _showTextColorPicker(activeNote, selection);
+          },
+        ),
+      );
+    }
+    final safeZoom = zoomScale <= 0 ? 1.0 : zoomScale;
+    return MediaQuery(
+      data: MediaQuery.of(context).copyWith(
+        textScaler: TextScaler.linear(kToolbarMagnification / safeZoom),
+      ),
+      child: AdaptiveTextSelectionToolbar.buttonItems(
+        anchors: editableTextState.contextMenuAnchors,
+        buttonItems: items,
+      ),
+    );
+  }
+
+  /// Seçili metin aralığına uygulanacak rengi sormak için küçük bir renk
+  /// paleti gösterir — mevcut kalem renk seçici ile aynı görsel dil (bkz.
+  /// _buildToolbar'daki "Renk Seç" diyaloğu).
+  Future<void> _showTextColorPicker(
+    model.InknoteModel activeNote,
+    TextSelection selection,
+  ) async {
+    final selected = await showDialog<Color>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Metin Rengi'),
+        content: Wrap(
+          spacing: 12,
+          runSpacing: 12,
+          children: [..._colors, ...Colors.primaries].map((color) {
+            return GestureDetector(
+              onTap: () => Navigator.pop(dialogContext, color),
+              child: Container(
+                width: 32,
+                height: 32,
+                decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+              ),
+            );
+          }).toList(),
+        ),
+      ),
+    );
+    if (selected == null || !mounted) return;
+    _applyColorToSelection(activeNote, selection, selected);
+  }
+
+  /// Seçili aralığı [color]'a boyar ve düzenlemeyi kapatır: canlı düzenleme
+  /// alanı tek renkli düz metindir (bkz. TextField kısıtı — EditableText
+  /// karışık renkli metni yerel olarak desteklemez), bu yüzden kullanıcının
+  /// rengin uygulandığını HEMEN görebilmesi için düzenleme kapatılır ve
+  /// `_buildTextOverlays`'teki zengin metin (Text.rich) gösterimine geçilir.
+  void _applyColorToSelection(
+    model.InknoteModel activeNote,
+    TextSelection selection,
+    Color color,
+  ) {
+    final id = _activeEditingTextId;
+    if (id == null) return;
+    final textData = activeNote.texts.where((t) => t.id == id).firstOrNull;
+    if (textData == null) return;
+
+    final oldRanges = textData.colorRanges
+        .map((r) => model.TextColorRange(start: r.start, end: r.end, colorValue: r.colorValue))
+        .toList();
+    textData.setColorForRange(selection.start, selection.end, color.toARGB32());
+    final newRanges = textData.colorRanges
+        .map((r) => model.TextColorRange(start: r.start, end: r.end, colorValue: r.colorValue))
+        .toList();
+
+    ref
+        .read(canvasHistoryProvider.notifier)
+        .push(
+          UndoableAction(
+            undo: () => _setColorRanges(activeNote, id, oldRanges),
+            redo: () => _setColorRanges(activeNote, id, newRanges),
+          ),
+        );
+
+    _commitActiveTextEdit(activeNote);
+  }
+
+  void _setColorRanges(
+    model.InknoteModel activeNote,
+    String id,
+    List<model.TextColorRange> ranges,
+  ) {
+    if (!mounted) return;
+    final t = activeNote.texts.where((x) => x.id == id).firstOrNull;
+    if (t == null) return;
+    setState(() {
+      t.colorRanges = ranges
+          .map((r) => model.TextColorRange(start: r.start, end: r.end, colorValue: r.colorValue))
+          .toList();
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+  }
+
+  /// Aktif düzenlenen checklist satırı için TextField'ı ekran uzayında çizer
+  /// — `_buildActiveTextEditorOverlay` ile aynı sebep/desen (bkz. o metodun
+  /// dokümantasyonu): seçim araç çubuğu ambient canvas ölçeğiyle çakışmasın.
+  Widget _buildActiveChecklistRowEditorOverlay(model.InknoteModel activeNote) {
+    final checklistId = _activeEditingChecklistId;
+    final rowId = _activeEditingRowId;
+    if (checklistId == null || rowId == null) return const SizedBox.shrink();
+    final c = _findChecklist(activeNote, checklistId);
+    if (c == null) return const SizedBox.shrink();
+    final rowIndex = c.rows.indexWhere((r) => r.id == rowId);
+    if (rowIndex == -1) return const SizedBox.shrink();
+
+    // x=44: kare checkbox genişliği kadar sağa kaydır
+    // y: header kaldırıldı (_kChecklistHeaderHeight=0), sadece satır offset
+    final localOffset = Offset(
+      44.0, // checkbox genişliği
+      c.y + rowIndex * _kChecklistRowHeight,
+    );
+
+    return AnimatedBuilder(
+      animation: _transformationController,
+      builder: (context, _) {
+        final Matrix4 m = _transformationController.value;
+        final double scale = m.entry(0, 0);
+        final Offset screenPos = MatrixUtils.transformPoint(m, localOffset);
+
+        return Positioned(
+          left: screenPos.dx,
+          top: screenPos.dy,
+          child: Transform.scale(
+            scale: scale,
+            alignment: Alignment.topLeft,
+            child: SizedBox(
+              width: (800.0 - 44.0 - 36.0).clamp(
+                60.0,
+                800.0,
+              ), // canvas - checkbox - sil butonu
+              height: _kChecklistRowHeight,
+              child: TapRegion(
+                onTapOutside: (_) {
+                  if (!_checklistRowFocusNode.hasFocus) return;
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (!mounted || _checklistRowFocusNode.hasFocus) return;
+                    _commitChecklistRowEdit(activeNote);
+                  });
+                },
+                child: Container(
+                  alignment: Alignment.centerLeft,
+                  color: Theme.of(context).colorScheme.surface,
+                  // Madde 12: Boş checklist satırında Backspace → satırı/bloğu sil.
+                  // KeyboardListener fiziksel klavye (Windows) ve Android yazılım
+                  // klavyesi için aynı şekilde çalışır.
+                  child: KeyboardListener(
+                    focusNode: FocusNode(skipTraversal: true),
+                    onKeyEvent: (KeyEvent event) {
+                      if (event is! KeyDownEvent &&
+                          event is! KeyRepeatEvent) { return; }
+                      if (event.logicalKey !=
+                          LogicalKeyboardKey.backspace) { return; }
+                      // Sadece alan gerçekten boşsa nesne silme devreye girer.
+                      if (_checklistRowController.text.isNotEmpty) { return; }
+                      // Odak bu alanda mı? Yoksa başka alandaki Backspace'e
+                      // karışma.
+                      if (!_checklistRowFocusNode.hasFocus) { return; }
+
+                      // Alan boş → satırı (veya tek satır ise bloğu) sil.
+                      // _deleteChecklistRow zaten undo/redo'ya kaydeder (madde 14).
+                      _deleteChecklistRow(
+                        activeNote,
+                        checklistId,
+                        rowId,
                       );
                     },
-                    style: TextStyle(
-                      fontFamily: 'Calibri',
-                      fontWeight: textData.isBold
-                          ? FontWeight.bold
-                          : FontWeight.normal,
-                      fontSize: _getVisualFontSize(textData.fontSize),
-                      color:
-                          (!hasPdf &&
-                              canvasBackgroundColor == Colors.black &&
-                              textData.colorValue == Colors.black.toARGB32())
-                          ? Colors.white
-                          : Color(textData.colorValue),
+                    child: TextField(
+                      controller: _checklistRowController,
+                      focusNode: _checklistRowFocusNode,
+                      autofocus: true,
+                      maxLines: 1,
+                      // Bkz. ana metin kutusu TextField'ındaki aynı ayarın
+                      // yorumu: otomatik düzeltme composing bölgesi Backspace'i
+                      // yutabiliyor.
+                      autocorrect: false,
+                      enableSuggestions: true,
+                      textCapitalization:
+                          ref.read(settingsProvider).isVardiyaRaporuEnabled
+                          ? TextCapitalization.characters
+                          : TextCapitalization.none,
+                      inputFormatters: [
+                        if (ref.read(settingsProvider).isVardiyaRaporuEnabled)
+                          const TurkishUpperCaseFormatter(),
+                      ],
+                      contextMenuBuilder: (menuContext, editableTextState) =>
+                          buildEnlargedTextSelectionToolbar(
+                            menuContext,
+                            editableTextState,
+                            extraScale: scale <= 0 ? 1.0 : 1.0 / scale,
+                          ),
+                      style: TextStyle(
+                        fontFamily: kNoteFontFamily,
+                        fontSize: _getVisualFontSize(12.0),
+                      ),
+                      decoration: const InputDecoration(
+                        border: InputBorder.none,
+                        isDense: true,
+                        contentPadding: EdgeInsets.zero,
+                      ),
+                      onSubmitted: (value) {
+                        final shouldAddNext = value.trim().isNotEmpty;
+                        _commitChecklistRowEdit(activeNote);
+                        if (shouldAddNext) {
+                          _addRowToChecklist(activeNote, checklistId);
+                        }
+                      },
                     ),
-                    decoration: const InputDecoration(
-                      border: InputBorder.none,
-                      isDense: true,
-                      contentPadding: EdgeInsets.zero,
-                    ),
-                    onChanged: (value) {
-                      setState(() {
-                        textData.text = value;
-                        activeNote.updatedAt = DateTime.now();
-                      });
-                      ref.read(notesProvider.notifier).updateNote(activeNote);
-                    },
-                    onSubmitted: (_) => _commitActiveTextEdit(activeNote),
                   ),
                 ),
               ),
@@ -1408,22 +3342,172 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
   }
 
   void _commitActiveTextEdit(model.InknoteModel activeNote) {
+    _hideWordSuggestions();
     if (_activeEditingTextId == null) return;
     try {
-      final currentText = activeNote.texts.firstWhere(
-        (t) => t.id == _activeEditingTextId,
-      );
-      if (_textController.text.trim().isEmpty) {
+      final id = _activeEditingTextId!;
+      final currentText = activeNote.texts.firstWhere((t) => t.id == id);
+      final isFreshlyCreated = _newlyCreatedTextId == id;
+      final oldValue = currentText.text;
+      final newValue = _textController.text;
+      _learnWords(id, newValue);
+
+      if (newValue.trim().isEmpty) {
         activeNote.texts.remove(currentText);
+        if (isFreshlyCreated) {
+          // Hiç içerik girilmeden vazgeçildi: create action'ı da history'den
+          // kaldır, undo/redo'da anlamsız bir "hayalet kutu" bırakmasın.
+          ref.read(canvasHistoryProvider.notifier).cancelIfLast(id);
+        } else {
+          ref
+              .read(canvasHistoryProvider.notifier)
+              .push(
+                UndoableAction(
+                  undo: () {
+                    currentText.text = oldValue;
+                    _reinsertText(activeNote, currentText);
+                  },
+                  redo: () => _removeTextById(activeNote, currentText),
+                ),
+              );
+        }
       } else {
-        currentText.text = _textController.text;
+        currentText.text = newValue;
+        currentText.height = _requiredTextHeight(currentText);
+        if (oldValue != newValue && currentText.colorRanges.isNotEmpty) {
+          // İçerik değiştiyse eski renk aralıklarının karakter konumları
+          // (ekleme/silme offset'leri kaydırdığı için) artık yanlış kelimeleri
+          // işaret ediyor olabilir — yanlış boyamaktansa temiz başlanır.
+          currentText.colorRanges = [];
+        }
+        if (!isFreshlyCreated && oldValue != newValue) {
+          ref
+              .read(canvasHistoryProvider.notifier)
+              .push(
+                UndoableAction(
+                  undo: () => _setTextValue(activeNote, id, oldValue),
+                  redo: () => _setTextValue(activeNote, id, newValue),
+                ),
+              );
+        }
       }
+
+      _restoreKeyboardShiftIfNeeded();
       setState(() {
         _activeEditingTextId = null;
+        _newlyCreatedTextId = null;
         activeNote.updatedAt = DateTime.now();
       });
       ref.read(notesProvider.notifier).updateNote(activeNote);
     } catch (_) {}
+  }
+
+  void _removeTextById(model.InknoteModel activeNote, model.TextData text) {
+    if (!mounted) return;
+    setState(() {
+      activeNote.texts.removeWhere((t) => t.id == text.id);
+      if (_activeEditingTextId == text.id) _activeEditingTextId = null;
+      if (_selectedTextObjectId == text.id) _selectedTextObjectId = null;
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+  }
+
+  /// Seçili (move mode'daki, düzenlenmeyen) tek bir metin kutusunu Delete/
+  /// Backspace ile siler — madde 11'de eklenen resize/taşıma yeteneğinin
+  /// doğal tamamlayıcısı: fare/klavye kullanıcıları için toplu seçime
+  /// girmeden tek bir kutuyu kaldırabilme (bkz. _deleteSelectedBlocks, bu
+  /// aynı undo/redo şeklini tek bir nesne için kullanır).
+  void _deleteSelectedTextObject(model.InknoteModel activeNote) {
+    final id = _selectedTextObjectId;
+    if (id == null) return;
+    final text = activeNote.texts.where((t) => t.id == id).firstOrNull;
+    if (text == null) return;
+    _removeTextById(activeNote, text);
+    ref
+        .read(canvasHistoryProvider.notifier)
+        .push(
+          UndoableAction(
+            undo: () => _reinsertText(activeNote, text),
+            redo: () => _removeTextById(activeNote, text),
+          ),
+        );
+  }
+
+  void _reinsertText(model.InknoteModel activeNote, model.TextData text) {
+    if (!mounted) return;
+    setState(() {
+      if (!activeNote.texts.any((t) => t.id == text.id)) {
+        activeNote.texts.add(text);
+      }
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+  }
+
+  void _setTextValue(model.InknoteModel activeNote, String id, String value) {
+    if (!mounted) return;
+    final match = activeNote.texts.where((t) => t.id == id).firstOrNull;
+    if (match == null) return;
+    setState(() {
+      match.text = value;
+      match.height = _requiredTextHeight(match);
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+  }
+
+  TextStyle _noteTextStyle(model.TextData t) {
+    return TextStyle(
+      fontFamily: kNoteFontFamily,
+      fontWeight: t.isBold ? FontWeight.bold : FontWeight.normal,
+      fontSize: _getVisualFontSize(t.fontSize),
+      height: _kTextLineHeightMultiplier,
+    );
+  }
+
+  double _measureTextContentHeight({
+    required String text,
+    required model.TextData textData,
+  }) {
+    final painter = TextPainter(
+      text: TextSpan(
+        text: text.isEmpty ? ' ' : text,
+        style: _noteTextStyle(textData),
+      ),
+      textDirection: TextDirection.ltr,
+      textHeightBehavior: const TextHeightBehavior(
+        applyHeightToFirstAscent: true,
+        applyHeightToLastDescent: true,
+      ),
+      strutStyle: StrutStyle(
+        fontFamily: kNoteFontFamily,
+        fontSize: _getVisualFontSize(textData.fontSize),
+        height: _kTextLineHeightMultiplier,
+        forceStrutHeight: true,
+      ),
+    )..layout(maxWidth: (_kTextBoxWidth - 2 * _kTextHorizontalPadding).clamp(
+        1.0,
+        double.infinity,
+      ));
+
+    return math.max(
+      _kLineHeight - 4.0,
+      painter.height + 2 * _kTextVerticalPadding,
+    );
+  }
+
+  double _requiredTextHeight(model.TextData t) {
+    return _measureTextContentHeight(text: t.text, textData: t);
+  }
+
+  void _setTextEditorValue(String text, {bool placeCaretAtEnd = true}) {
+    final offset = placeCaretAtEnd ? text.length : 0;
+    _textController.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: offset),
+      composing: TextRange.empty,
+    );
   }
 
   /// Modelde gerçek font boyutu 12 pt (Calibri 12) olarak saklanır.
@@ -1443,12 +3527,153 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     });
   }
 
+  /// Verilen ham dokunma konumunu geçerli sayfanın satır ızgarasına oturtur:
+  /// Y en yakın satıra snap edilir, X her zaman sayfa içerik hizasına
+  /// sabitlenir. Hem YENİ CHECKLIST bloğu hem YENİ METİN KUTUSU oluştururken
+  /// kullanılır (bkz. _createNewChecklist, _createNewText) — kullanıcı
+  /// sayfanın ortasına serbestçe dokunup oraya yazmaya başlayamaz, giriş
+  /// noktası her zaman bir satır başına sabitlenir.
+  Offset _snapToLineStart(Offset tap, model.InknoteModel activeNote) {
+    final maxPageIndex = (_hasPdf ? _pdfPageCount : activeNote.pageCount) - 1;
+    var pageIndex = (tap.dy / _kPdfCanvasPageHeight).floor();
+    if (pageIndex < 0) pageIndex = 0;
+    if (pageIndex > maxPageIndex) pageIndex = maxPageIndex;
+    final pageTop = pageIndex * _kPdfCanvasPageHeight;
+
+    final maxWithinPage = _kPdfCanvasPageHeight - _kLineHeight;
+    final withinPage = (tap.dy - pageTop).clamp(
+      0.0,
+      maxWithinPage > 0 ? maxWithinPage : 0.0,
+    );
+    final lineIndex = (withinPage / _kLineHeight).round();
+    final snappedY = pageTop + lineIndex * _kLineHeight;
+    return Offset(_kPageContentLeft, snappedY);
+  }
+
+  /// Bir metin kutusunun gerçek render yüksekliği. Ölçüm, editörde kullanılan
+  /// TextStyle + strut + ascent/descent kurallarıyla aynı olduğu için çok
+  /// satırlı metinlerde alt satırın alt kısmı artık kırpılmaz.
+  double _effectiveTextHeight(model.TextData t) {
+    return math.max(t.height, _requiredTextHeight(t));
+  }
+
+  /// Mevcut bir metin kutusunun GERÇEK render edilmiş alanı (checklist
+  /// oluşturma sırasındaki çakışma kontrolü için kullanılır — bkz.
+  /// _findFreeSpot). Kutu her zaman [_kPageContentLeft]'te başlar.
+  Rect _measureTextBounds(model.TextData t) {
+    return Rect.fromLTWH(
+      _kPageContentLeft,
+      t.y,
+      _kTextBoxWidth,
+      _effectiveTextHeight(t),
+    );
+  }
+
+  /// Bir checklist bloğunun render edilmiş alanı: satır sayısına göre
+  /// büyüyen sabit-genişlikli kutu (bkz. `_ChecklistBlockOverlay`'da aynı
+  /// sabitler).
+  Rect _measureChecklistBounds(model.ChecklistData c) {
+    final height =
+        _kChecklistVerticalPadding +
+        _kChecklistHeaderHeight +
+        c.rows.length * _kChecklistRowHeight +
+        _kChecklistFooterHeight;
+    return Rect.fromLTWH(c.x, c.y, c.width, height);
+  }
+
+  /// [proposed] konumunda [size] boyutunda yeni bir kutu mevcut içerikle
+  /// çakışıyorsa, sırasıyla (1) aynı satırda çakışan kutunun sağında,
+  /// (2) sonraki uygun satırda, (3) sayfanın en alt uygun satırında boş bir
+  /// yer bulur (madde 8). Gerçek render edilmiş alanlar karşılaştırılır,
+  /// sadece başlangıç koordinatı değil.
+  Offset _findFreeSpot(
+    Offset proposed,
+    Size size,
+    model.InknoteModel activeNote,
+  ) {
+    final occupied = <Rect>[
+      for (final t in activeNote.texts) _measureTextBounds(t),
+      for (final c in activeNote.checklists) _measureChecklistBounds(c),
+    ];
+    bool overlapsAny(Rect r) => occupied.any((o) => o.overlaps(r));
+
+    final maxPageIndex = (_hasPdf ? _pdfPageCount : activeNote.pageCount) - 1;
+    var pageIndex = (proposed.dy / _kPdfCanvasPageHeight).floor();
+    if (pageIndex < 0) pageIndex = 0;
+    if (pageIndex > maxPageIndex) pageIndex = maxPageIndex;
+    final pageTop = pageIndex * _kPdfCanvasPageHeight;
+    final pageBottom = pageTop + _kPdfCanvasPageHeight;
+
+    final initial = Rect.fromLTWH(
+      proposed.dx,
+      proposed.dy,
+      size.width,
+      size.height,
+    );
+    if (!overlapsAny(initial)) return proposed;
+
+    // 1. Aynı satırda, çakışan kutu(lar)ın sağında boşluk var mı?
+    final sameLineBlockers = occupied.where(
+      (o) => o.top < initial.bottom && o.bottom > initial.top,
+    );
+    for (final blocker in sameLineBlockers) {
+      final rightOf = Rect.fromLTWH(
+        blocker.right + 8,
+        proposed.dy,
+        size.width,
+        size.height,
+      );
+      if (rightOf.right <= _kPdfCanvasPageWidth && !overlapsAny(rightOf)) {
+        return Offset(rightOf.left, rightOf.top);
+      }
+    }
+
+    // 2. Sonraki uygun satır, sayfa sonuna kadar tara.
+    var y = pageTop;
+    while (y + size.height <= pageBottom) {
+      final tryRect = Rect.fromLTWH(
+        _kPageContentLeft,
+        y,
+        size.width,
+        size.height,
+      );
+      if (!overlapsAny(tryRect)) return Offset(_kPageContentLeft, y);
+      y += _kLineHeight;
+    }
+
+    // 3. Sayfa doluysa en alttaki uygun satıra sabitle.
+    final lastLineY = pageBottom - size.height;
+    return Offset(_kPageContentLeft, lastLineY < pageTop ? pageTop : lastLineY);
+  }
+
+  /// Yeni bir metin kutusunu dokunulan noktanın satırına, sayfanın boş/
+  /// sıradaki satır başına yerleştirir — checklist bloğuyla aynı desen (bkz.
+  /// _createNewChecklist, _snapToLineStart, _findFreeSpot): kullanıcı
+  /// sayfanın ortasına veya mevcut bir satırın içine serbestçe dokunup oraya
+  /// yazmaya başlayamaz, giriş noktası her zaman bir satır başına sabitlenir.
+  /// Kutu her zaman [_kPageContentLeft]'te başlar ve [_kTextBoxWidth]
+  /// genişliğindedir — mevcut hiçbir kutunun konumunu/boyutunu değiştirmez.
   void _createNewText(Offset position, model.InknoteModel activeNote) {
+    // Çağıran taraf zaten commit etmiş olabilir (bkz. pointerDown handler);
+    // yine de burada tekrar çağırmak, ileride eklenecek başka bir çağıran
+    // için de güvenli hâle getirir (aktif düzenleme yoksa no-op).
+    _commitAnyActiveEdit(activeNote);
+
+    const defaultHeight = _kLineHeight - 4;
+    final snapped = _snapToLineStart(position, activeNote);
+    final placed = _findFreeSpot(
+      snapped,
+      const Size(_kTextBoxWidth, defaultHeight),
+      activeNote,
+    );
+
     final newText = model.TextData(
       id: DateTime.now().millisecondsSinceEpoch.toString(),
       text: "",
-      x: position.dx,
-      y: position.dy,
+      x: placed.dx,
+      y: placed.dy,
+      width: _kTextBoxWidth,
+      height: defaultHeight,
       colorValue: _selectedColor.toARGB32(),
       fontSize: 12.0, // Gerçekte Calibri 12 boyutunda
       isBold: _isTextBold,
@@ -1456,9 +3681,1323 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     setState(() {
       activeNote.texts.add(newText);
       _activeEditingTextId = newText.id;
-      _textController.text = "";
+      _newlyCreatedTextId = newText.id;
+      _setTextEditorValue("", placeCaretAtEnd: true);
+      // Önceden seçili (düzenlenmeyen) başka bir kutu olabilir; temizlenmezse
+      // o kutunun id'si yanlışlıkla yeni kutu düzenlenirken Backspace/Delete
+      // ile silinebilir (bkz. CallbackShortcuts binding'leri).
+      _selectedTextObjectId = null;
     });
     _focusTextNode();
+
+    ref
+        .read(canvasHistoryProvider.notifier)
+        .push(
+          UndoableAction(
+            tag: newText.id,
+            undo: () => _removeTextById(activeNote, newText),
+            redo: () => _reinsertText(activeNote, newText),
+          ),
+        );
+  }
+
+  // ------------------------------------------------------------------
+  // Checklist ("Yapılacaklar") — madde 1
+  //
+  // Tek bir grup blok olarak yerleşir (kullanıcı kararı: Samsung Notes /
+  // Google Keep tarzı). Blok tek bir nesne olarak sürüklenir; satırlar
+  // (checkbox + metin) blok içinde ayrı ayrı eklenir/silinir/işaretlenir/
+  // düzenlenir. Metin kutusuyla aynı "taze oluşturma" ve "ekran-uzayında
+  // düzenleme" desenlerini paylaşır (bkz. _newlyCreatedTextId, yukarıda).
+
+  void _focusChecklistRow() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _checklistRowFocusNode.requestFocus();
+    });
+  }
+
+  model.ChecklistData? _findChecklist(
+    model.InknoteModel activeNote,
+    String id,
+  ) => activeNote.checklists.where((c) => c.id == id).firstOrNull;
+
+  void _createNewChecklist(Offset position, model.InknoteModel activeNote) {
+    // Madde 11: Hızlı/çoklu tıklama koruması.
+    // (a) Race condition: aynı aksiyon zaten işleniyorsa erken dön.
+    if (_isChecklistCreating) return;
+    // (b) Mevcut aktif, henüz boş (freshly-created) satır varsa yeni blok açma.
+    //     Kullanıcı daha yazmamış; ikinci basış anlamsız.
+    if (_activeEditingChecklistId != null && _activeEditingRowId != null) {
+      final isFreshAndEmpty =
+          _newlyCreatedRowId != null && _checklistRowController.text.isEmpty;
+      // Oluşturulan satır hâlâ düzenleme modunda ve boş → tekrar basma engeli
+      if (isFreshAndEmpty) return;
+      // Aktif satırda (yeni ya da mevcut) henüz commit edilmemiş metin var —
+      // `_checklistRowController` tüm satırlar arasında paylaşıldığı için,
+      // onu commit etmeden yeni checklist'e geçmek yazılan metni sessizce
+      // kaybederdi. Yeni bloğu oluşturmadan önce mevcut satırı kaydet.
+      _commitChecklistRowEdit(activeNote);
+    }
+    // Metin aracında açık kalmış bir düzenleme varsa (kullanıcı kutuyu
+    // kapatmadan doğrudan Yapılacaklar'a geçti) odağın eski kutuda takılı
+    // kalmaması için önce onu kaydedip bırak.
+    if (_activeEditingTextId != null) {
+      _commitActiveTextEdit(activeNote);
+      _textFocusNode.unfocus();
+    }
+
+    _isChecklistCreating = true;
+    try {
+      final snapped = _snapToLineStart(position, activeNote);
+      const estimatedSize = Size(
+        _kChecklistDefaultWidth,
+        _kChecklistVerticalPadding +
+            _kChecklistHeaderHeight +
+            _kChecklistRowHeight +
+            _kChecklistFooterHeight,
+      );
+      final placed = _findFreeSpot(snapped, estimatedSize, activeNote);
+
+      final firstRow = model.ChecklistRow(
+        id: '${DateTime.now().millisecondsSinceEpoch}_0',
+        text: '',
+      );
+      // Inline tasarım: her zaman sayfa sol kenarından başla, tam genişlikte.
+      // Y için `snapped.dy` DEĞİL `placed.dy` kullanılır — aksi hâlde çakışma
+      // kontrolü (_findFreeSpot) hesaplanıp tamamen göz ardı edilir ve yeni
+      // blok mevcut metin/checklist'lerin üzerine biner (madde 1 hatası).
+      final newChecklist = model.ChecklistData(
+        id: DateTime.now().millisecondsSinceEpoch.toString(),
+        x: 0.0, // Sol kenar (inline)
+        y: placed.dy,
+        width: _kChecklistDefaultWidth, // 780 - tam sayfa genişliği
+        colorValue: _selectedColor.toARGB32(),
+        rows: [firstRow],
+      );
+
+      setState(() {
+        activeNote.checklists.add(newChecklist);
+        _activeEditingChecklistId = newChecklist.id;
+        _activeEditingRowId = firstRow.id;
+        _newlyCreatedRowId = firstRow.id;
+        _checklistRowController.text = '';
+      });
+      _focusChecklistRow();
+
+      ref
+          .read(canvasHistoryProvider.notifier)
+          .push(
+            UndoableAction(
+              tag: newChecklist.id,
+              undo: () => _removeChecklistBlockById(activeNote, newChecklist.id),
+              redo: () => _addChecklistBlock(activeNote, newChecklist),
+            ),
+          );
+    } finally {
+      // Bayrak bir sonraki frame'de sıfırlanır — bu sayede aynı frame içindeki
+      // touch + mouse gibi çift event'ler de engellenir ama kullanıcı geçerli
+      // yeni bir checklist oluşturabilir.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _isChecklistCreating = false;
+      });
+    }
+  }
+
+  /// Aktif düzenlenen metin kutusunu tek satırlık bir checklist bloğuna
+  /// çevirir ve düzenlemeye checklist satırı olarak devam eder (madde: düz
+  /// metin/checklist tek tıkla dönüştürülebilmeli).
+  void _convertActiveTextToChecklist(model.InknoteModel activeNote) {
+    final id = _activeEditingTextId;
+    if (id == null) return;
+    final textData = activeNote.texts.where((t) => t.id == id).firstOrNull;
+    if (textData == null) return;
+
+    // Ekrandaki controller değeri henüz modele commit edilmemiş olabilir —
+    // dönüşümde yazılan son hâli kullan.
+    final snapshotText = model.TextData(
+      id: textData.id,
+      text: _textController.text,
+      x: textData.x,
+      y: textData.y,
+      width: textData.width,
+      height: textData.height,
+      colorValue: textData.colorValue,
+      fontSize: textData.fontSize,
+      isBold: textData.isBold,
+    );
+
+    activeNote.texts.removeWhere((t) => t.id == id);
+
+    final firstRow = model.ChecklistRow(
+      id: '${DateTime.now().millisecondsSinceEpoch}_0',
+      text: snapshotText.text,
+    );
+    final newChecklist = model.ChecklistData(
+      id: DateTime.now().millisecondsSinceEpoch.toString(),
+      x: 0.0,
+      y: snapshotText.y,
+      width: _kChecklistDefaultWidth,
+      colorValue: snapshotText.colorValue,
+      rows: [firstRow],
+    );
+
+    setState(() {
+      activeNote.checklists.add(newChecklist);
+      _activeEditingTextId = null;
+      _newlyCreatedTextId = null;
+      _activeEditingChecklistId = newChecklist.id;
+      _activeEditingRowId = firstRow.id;
+      // Boş bir metin kutusu çevrilirse yeni satır da "taze/boş" sayılmalı,
+      // aksi hâlde hiçbir şey yazmadan uzaklaşınca hayalet bir checklist
+      // bloğu geride kalır (bkz. _commitChecklistRowEdit'teki temizlik).
+      _newlyCreatedRowId = firstRow.text.trim().isEmpty ? firstRow.id : null;
+      _checklistRowController.text = firstRow.text;
+      activeNote.updatedAt = DateTime.now();
+    });
+    _textFocusNode.unfocus();
+    _focusChecklistRow();
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+
+    ref
+        .read(canvasHistoryProvider.notifier)
+        .push(
+          UndoableAction(
+            undo: () {
+              _removeChecklistBlockById(activeNote, newChecklist.id);
+              _reinsertText(activeNote, snapshotText);
+            },
+            redo: () {
+              _removeTextById(activeNote, snapshotText);
+              _addChecklistBlock(activeNote, newChecklist);
+            },
+          ),
+        );
+  }
+
+  /// Ters yön: aktif düzenlenen checklist bloğunu (tüm satırları yeni
+  /// satırla birleştirilerek) tek bir metin kutusuna çevirir.
+  void _convertActiveChecklistToText(model.InknoteModel activeNote) {
+    final checklistId = _activeEditingChecklistId;
+    if (checklistId == null) return;
+    final c = _findChecklist(activeNote, checklistId);
+    if (c == null) return;
+
+    // Aktif satırdaki henüz commit edilmemiş metni de dahil et.
+    final joinedText = c.rows
+        .map(
+          (r) => r.id == _activeEditingRowId ? _checklistRowController.text : r.text,
+        )
+        .join('\n');
+
+    final snapshotChecklist = model.ChecklistData(
+      id: c.id,
+      x: c.x,
+      y: c.y,
+      width: c.width,
+      colorValue: c.colorValue,
+      rows: c.rows
+          .map((r) => model.ChecklistRow(id: r.id, text: r.text, checked: r.checked))
+          .toList(),
+    );
+
+    activeNote.checklists.removeWhere((x) => x.id == checklistId);
+
+    final newText = model.TextData(
+      id: DateTime.now().millisecondsSinceEpoch.toString(),
+      text: joinedText,
+      x: _kPageContentLeft,
+      y: c.y,
+      width: c.width,
+      colorValue: c.colorValue,
+      fontSize: 12.0,
+    );
+
+    setState(() {
+      activeNote.texts.add(newText);
+      _activeEditingChecklistId = null;
+      _activeEditingRowId = null;
+      _newlyCreatedRowId = null;
+      _checklistRowController.text = '';
+      _activeEditingTextId = newText.id;
+      // Tüm satırlar boşsa yeni kutu da "taze/boş" sayılmalı, aksi hâlde
+      // hiçbir şey yazmadan uzaklaşınca hayalet bir metin kutusu kalır
+      // (bkz. _commitActiveTextEdit'teki temizlik).
+      _newlyCreatedTextId = joinedText.trim().isEmpty ? newText.id : null;
+      _setTextEditorValue(newText.text, placeCaretAtEnd: true);
+      activeNote.updatedAt = DateTime.now();
+    });
+    _checklistRowFocusNode.unfocus();
+    _focusTextNode();
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+
+    ref
+        .read(canvasHistoryProvider.notifier)
+        .push(
+          UndoableAction(
+            undo: () {
+              _removeTextById(activeNote, newText);
+              _addChecklistBlock(activeNote, snapshotChecklist);
+            },
+            redo: () {
+              _removeChecklistBlockById(activeNote, snapshotChecklist.id);
+              _reinsertText(activeNote, newText);
+            },
+          ),
+        );
+  }
+
+  void _addChecklistBlock(
+    model.InknoteModel activeNote,
+    model.ChecklistData block,
+  ) {
+    if (!mounted) return;
+    setState(() {
+      if (!activeNote.checklists.any((c) => c.id == block.id)) {
+        activeNote.checklists.add(block);
+      }
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+  }
+
+  void _removeChecklistBlockById(model.InknoteModel activeNote, String id) {
+    if (!mounted) return;
+    setState(() {
+      activeNote.checklists.removeWhere((c) => c.id == id);
+      if (_activeEditingChecklistId == id) {
+        _activeEditingChecklistId = null;
+        _activeEditingRowId = null;
+      }
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+  }
+
+  void _setChecklistPosition(
+    model.InknoteModel activeNote,
+    String id,
+    Offset pos,
+  ) {
+    if (!mounted) return;
+    final c = _findChecklist(activeNote, id);
+    if (c == null) return;
+    setState(() {
+      c.x = pos.dx;
+      c.y = pos.dy;
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+  }
+
+  void _setChecklistRowChecked(
+    model.InknoteModel activeNote,
+    String checklistId,
+    String rowId,
+    bool checked,
+  ) {
+    if (!mounted) return;
+    final row = _findChecklist(
+      activeNote,
+      checklistId,
+    )?.rows.where((r) => r.id == rowId).firstOrNull;
+    if (row == null) return;
+    setState(() {
+      row.checked = checked;
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+  }
+
+  void _toggleChecklistRow(
+    model.InknoteModel activeNote,
+    String checklistId,
+    String rowId,
+  ) {
+    final row = _findChecklist(
+      activeNote,
+      checklistId,
+    )?.rows.where((r) => r.id == rowId).firstOrNull;
+    if (row == null) return;
+    final next = !row.checked;
+    _setChecklistRowChecked(activeNote, checklistId, rowId, next);
+    ref
+        .read(canvasHistoryProvider.notifier)
+        .push(
+          UndoableAction(
+            undo: () =>
+                _setChecklistRowChecked(activeNote, checklistId, rowId, !next),
+            redo: () =>
+                _setChecklistRowChecked(activeNote, checklistId, rowId, next),
+          ),
+        );
+  }
+
+  void _setChecklistRowText(
+    model.InknoteModel activeNote,
+    String checklistId,
+    String rowId,
+    String value,
+  ) {
+    if (!mounted) return;
+    final row = _findChecklist(
+      activeNote,
+      checklistId,
+    )?.rows.where((r) => r.id == rowId).firstOrNull;
+    if (row == null) return;
+    setState(() {
+      row.text = value;
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+  }
+
+  void _insertChecklistRow(
+    model.InknoteModel activeNote,
+    String checklistId,
+    model.ChecklistRow row,
+    int index,
+  ) {
+    if (!mounted) return;
+    final c = _findChecklist(activeNote, checklistId);
+    if (c == null) return;
+    setState(() {
+      if (!c.rows.any((r) => r.id == row.id)) {
+        c.rows.insert(index.clamp(0, c.rows.length), row);
+      }
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+  }
+
+  void _removeChecklistRowOnly(
+    model.InknoteModel activeNote,
+    String checklistId,
+    String rowId,
+  ) {
+    if (!mounted) return;
+    final c = _findChecklist(activeNote, checklistId);
+    if (c == null) return;
+    setState(() {
+      c.rows.removeWhere((r) => r.id == rowId);
+      if (_activeEditingRowId == rowId) {
+        _activeEditingChecklistId = null;
+        _activeEditingRowId = null;
+      }
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+  }
+
+  /// Bloğa yeni (boş) bir satır ekler ve düzenlemeye açar — mevcut son
+  /// satırın hemen altına.
+  void _addRowToChecklist(model.InknoteModel activeNote, String checklistId) {
+    final c = _findChecklist(activeNote, checklistId);
+    if (c == null) return;
+    final newRow = model.ChecklistRow(
+      id: '${DateTime.now().millisecondsSinceEpoch}_${c.rows.length}',
+      text: '',
+    );
+    final index = c.rows.length;
+    setState(() {
+      c.rows.add(newRow);
+      _activeEditingChecklistId = checklistId;
+      _activeEditingRowId = newRow.id;
+      _newlyCreatedRowId = newRow.id;
+      _checklistRowController.text = '';
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+    _focusChecklistRow();
+
+    ref
+        .read(canvasHistoryProvider.notifier)
+        .push(
+          UndoableAction(
+            tag: newRow.id,
+            undo: () =>
+                _removeChecklistRowOnly(activeNote, checklistId, newRow.id),
+            redo: () =>
+                _insertChecklistRow(activeNote, checklistId, newRow, index),
+          ),
+        );
+  }
+
+  /// Bir satırı açıkça siler (madde 1: "silinebilmeli"). Silinen tek satırsa
+  /// (blokta başka satır kalmıyorsa) boş kalan blok da kaldırılır — ikisi TEK
+  /// undo action'ı olarak izlenir.
+  void _deleteChecklistRow(
+    model.InknoteModel activeNote,
+    String checklistId,
+    String rowId,
+  ) {
+    final c = _findChecklist(activeNote, checklistId);
+    if (c == null) return;
+    final index = c.rows.indexWhere((r) => r.id == rowId);
+    if (index == -1) return;
+    final row = c.rows[index];
+
+    if (c.rows.length == 1) {
+      final blockSnapshot = model.ChecklistData(
+        id: c.id,
+        x: c.x,
+        y: c.y,
+        width: c.width,
+        colorValue: c.colorValue,
+        rows: [row],
+      );
+      _removeChecklistBlockById(activeNote, checklistId);
+      ref
+          .read(canvasHistoryProvider.notifier)
+          .push(
+            UndoableAction(
+              undo: () => _addChecklistBlock(activeNote, blockSnapshot),
+              redo: () => _removeChecklistBlockById(activeNote, checklistId),
+            ),
+          );
+    } else {
+      _removeChecklistRowOnly(activeNote, checklistId, rowId);
+      ref
+          .read(canvasHistoryProvider.notifier)
+          .push(
+            UndoableAction(
+              undo: () =>
+                  _insertChecklistRow(activeNote, checklistId, row, index),
+              redo: () =>
+                  _removeChecklistRowOnly(activeNote, checklistId, rowId),
+            ),
+          );
+    }
+  }
+
+  void _deleteChecklistBlock(
+    model.InknoteModel activeNote,
+    String checklistId,
+  ) {
+    final c = _findChecklist(activeNote, checklistId);
+    if (c == null) return;
+    _removeChecklistBlockById(activeNote, checklistId);
+    ref
+        .read(canvasHistoryProvider.notifier)
+        .push(
+          UndoableAction(
+            undo: () => _addChecklistBlock(activeNote, c),
+            redo: () => _removeChecklistBlockById(activeNote, checklistId),
+          ),
+        );
+  }
+
+  void _startEditingChecklistRow(
+    model.InknoteModel activeNote,
+    String checklistId,
+    model.ChecklistRow row,
+  ) {
+    _commitAnyActiveEdit(activeNote);
+    setState(() {
+      _activeEditingChecklistId = checklistId;
+      _activeEditingRowId = row.id;
+      _checklistRowController.text = row.text;
+    });
+    _focusChecklistRow();
+  }
+
+  void _commitChecklistRowEdit(model.InknoteModel activeNote) {
+    _hideWordSuggestions();
+    final checklistId = _activeEditingChecklistId;
+    final rowId = _activeEditingRowId;
+    if (checklistId == null || rowId == null) return;
+    try {
+      final c = _findChecklist(activeNote, checklistId);
+      final row = c?.rows.where((r) => r.id == rowId).firstOrNull;
+      if (c == null || row == null) return;
+
+      final isFreshlyCreated = _newlyCreatedRowId == rowId;
+      final oldValue = row.text;
+      final newValue = _checklistRowController.text;
+      _learnWords(rowId, newValue);
+
+      if (isFreshlyCreated) {
+        if (newValue.trim().isEmpty) {
+          // Hiç içerik girilmeden vazgeçildi — "hayalet" satır/blok bırakma.
+          if (c.rows.length == 1) {
+            activeNote.checklists.removeWhere((x) => x.id == checklistId);
+            ref.read(canvasHistoryProvider.notifier).cancelIfLast(checklistId);
+          } else {
+            c.rows.removeWhere((r) => r.id == rowId);
+            ref.read(canvasHistoryProvider.notifier).cancelIfLast(rowId);
+          }
+        } else {
+          row.text = newValue;
+        }
+      } else if (newValue != oldValue) {
+        row.text = newValue;
+        ref
+            .read(canvasHistoryProvider.notifier)
+            .push(
+              UndoableAction(
+                undo: () => _setChecklistRowText(
+                  activeNote,
+                  checklistId,
+                  rowId,
+                  oldValue,
+                ),
+                redo: () => _setChecklistRowText(
+                  activeNote,
+                  checklistId,
+                  rowId,
+                  newValue,
+                ),
+              ),
+            );
+      }
+
+      _restoreKeyboardShiftIfNeeded();
+      setState(() {
+        _activeEditingChecklistId = null;
+        _activeEditingRowId = null;
+        _newlyCreatedRowId = null;
+        activeNote.updatedAt = DateTime.now();
+      });
+      ref.read(notesProvider.notifier).updateNote(activeNote);
+    } catch (_) {}
+  }
+
+  /// Aktif metin ya da checklist satırı düzenlemesi varsa kaydeder ve odağı
+  /// bırakır. `_textController`/`_checklistRowController` tüm kutular
+  /// arasında paylaşıldığı için, yeni bir düzenleme (yeni/mevcut metin
+  /// kutusu, yeni/mevcut checklist satırı, yeni checklist bloğu) başlatan
+  /// HER yol önce bunu çağırmalı — aksi hâlde önceki kutudaki henüz
+  /// kaydedilmemiş metin sessizce kaybolur ve odak eski alanda takılı kalır.
+  void _commitAnyActiveEdit(model.InknoteModel activeNote) {
+    if (_activeEditingTextId != null) {
+      _commitActiveTextEdit(activeNote);
+      _textFocusNode.unfocus();
+    }
+    if (_activeEditingRowId != null) {
+      _commitChecklistRowEdit(activeNote);
+      _checklistRowFocusNode.unfocus();
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Blok-düzeyinde çoklu seçim ("Tümünü Seç") — sayfadaki tüm metin
+  // kutuları ve checklist bloklarını tek bir seçime alıp toplu taşıma/
+  // silme/kopyalama yapabilmek için. Flutter'ın standart TextField'ları
+  // bloklar arası kesintisiz TEK bir metin seçim aralığını desteklemez;
+  // bunun yerine her blok ayrı ayrı "seçili" olarak işaretlenir.
+
+  /// Ctrl+A: sayfadaki tüm metin/checklist bloklarını seçime alır. Önce
+  /// açık kalan bir düzenlemeyi kaydeder (aksi hâlde o bloğun son hâli
+  /// seçime yansımaz).
+  void _selectAllBlocks(model.InknoteModel activeNote) {
+    _commitAnyActiveEdit(activeNote);
+    if (activeNote.texts.isEmpty && activeNote.checklists.isEmpty) return;
+    setState(() {
+      // Blok-düzeyinde toplu seçimle tek-nesne seçimi (move mode) aynı anda
+      // gösterilmemeli.
+      _selectedTextObjectId = null;
+      _selectedTextIds
+        ..clear()
+        ..addAll(activeNote.texts.map((t) => t.id));
+      _selectedChecklistIds
+        ..clear()
+        ..addAll(activeNote.checklists.map((c) => c.id));
+    });
+  }
+
+  /// Araç çubuğundaki "Tümünü Seç". Bir metin/checklist kutusu düzenleniyorsa
+  /// o kutunun tüm metnini seçer (Flutter'ın native seçimi; kopyalanabilir);
+  /// düzenleme yoksa sayfadaki tüm blokları seçer.
+  void _selectAllFromToolbar(model.InknoteModel activeNote) {
+    if (_activeEditingTextId != null && _textFocusNode.hasFocus) {
+      _textController.selection = TextSelection(
+        baseOffset: 0,
+        extentOffset: _textController.text.length,
+      );
+      return;
+    }
+    if (_activeEditingRowId != null && _checklistRowFocusNode.hasFocus) {
+      _checklistRowController.selection = TextSelection(
+        baseOffset: 0,
+        extentOffset: _checklistRowController.text.length,
+      );
+      return;
+    }
+    _selectAllBlocks(activeNote);
+  }
+
+  /// Seçili blokları panoya kopyalar (düz metin + HTML). Tüm sayfa seçiliyse
+  /// başlık da kopyaya dahil edilir.
+  Future<void> _copySelectedBlocks(model.InknoteModel activeNote) async {
+    _commitAnyActiveEdit(activeNote);
+    final texts = activeNote.texts
+        .where((t) => _selectedTextIds.contains(t.id))
+        .toList();
+    final checklists = activeNote.checklists
+        .where((c) => _selectedChecklistIds.contains(c.id))
+        .toList();
+    if (texts.isEmpty && checklists.isEmpty) return;
+
+    final selectsWholePage =
+        texts.length == activeNote.texts.length &&
+        checklists.length == activeNote.checklists.length;
+    final payload = CanvasClipboard.buildPayload(
+      title: selectsWholePage ? activeNote.title : '',
+      texts: texts,
+      checklists: checklists,
+    );
+    if (payload.plainText.isEmpty) return;
+    await CanvasClipboard.copyPayload(payload);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Panoya kopyalandı'),
+        duration: Duration(seconds: 1),
+      ),
+    );
+  }
+
+  /// Metin kutusunda seçili kısmı panoya yazar. Renk aralıkları HTML'e taşınır;
+  /// böylece renkli kelimeler yapıştırıldığında da renkli kalır.
+  void _copyActiveTextSelectionRich(
+    model.InknoteModel activeNote,
+    TextEditingValue value,
+  ) {
+    final selection = value.selection;
+    if (!selection.isValid || selection.isCollapsed) return;
+    final id = _activeEditingTextId;
+    final textData = id == null
+        ? null
+        : activeNote.texts.where((t) => t.id == id).firstOrNull;
+    final payload = CanvasClipboard.buildSelectionPayload(
+      selectedText: value.text.substring(selection.start, selection.end),
+      colorValue: textData?.colorValue ?? Colors.black.toARGB32(),
+      ranges: textData == null
+          ? const <model.TextColorRange>[]
+          : CanvasClipboard.sliceRanges(
+              textData.colorRanges,
+              selection.start,
+              selection.end,
+            ),
+    );
+    unawaited(CanvasClipboard.copyPayload(payload));
+  }
+
+  // ------------------------------------------------------------------
+  // Kelime önerileri: metin ve checklist düzenleyicilerinde imlecin altındaki
+  // yarım kelimeyi tamamlar. Öneriler kullanıcının geçmişinden ve Türkçe
+  // sözlükten gelir (bkz. SuggestionService). İki düzenleyici tek bir çubuğu
+  // (_buildWordSuggestionBar) paylaşır, böylece davranışları aynı kalır.
+
+  void _hideWordSuggestions() {
+    if (_wordSuggestions.value != null) _wordSuggestions.value = null;
+  }
+
+  void _onTextSuggestionChanged() {
+    _refreshWordSuggestions(
+      _textController,
+      isEditing: _activeEditingTextId != null && _textFocusNode.hasFocus,
+    );
+  }
+
+  void _onChecklistSuggestionChanged() {
+    _refreshWordSuggestions(
+      _checklistRowController,
+      isEditing: _activeEditingRowId != null && _checklistRowFocusNode.hasFocus,
+    );
+  }
+
+  void _refreshWordSuggestions(
+    TextEditingController controller, {
+    required bool isEditing,
+  }) {
+    _WordSuggestions? next;
+    final selection = controller.selection;
+    // Öneri çubuğu Ayarlar > VARDİYA RAPORU ile açılıp kapatılır; pasifken hiç gösterilmez.
+    final enabled = ref.read(settingsProvider).isVardiyaRaporuEnabled;
+    if (enabled && isEditing && selection.isValid && selection.isCollapsed) {
+      final prefix = TurkishText.currentWordPrefix(
+        controller.text,
+        selection.baseOffset,
+      );
+      if (prefix != null) {
+        final words = ref.read(suggestionServiceProvider).suggest(prefix.text);
+        if (words.isNotEmpty) {
+          next = _WordSuggestions(
+            controller: controller,
+            prefix: prefix,
+            words: words,
+          );
+        }
+      }
+    }
+    _wordSuggestions.value = next;
+  }
+
+  /// Öneri çubuğundaki bir kelimeyi imlecin altındaki yarım kelimenin yerine
+  /// koyar; imleci kelimenin sonuna taşır. Odak düzenleyicide kalır.
+  void _applyWordSuggestion(model.InknoteModel activeNote, String word) {
+    final suggestions = _wordSuggestions.value;
+    if (suggestions == null) return;
+    final controller = suggestions.controller;
+    // Öneri, yazım formatter'ından geçmeden eklendiği için VARDİYA RAPORU
+    // açıkken burada büyük harfe çevrilir.
+    final insert = ref.read(settingsProvider).isVardiyaRaporuEnabled
+        ? TurkishText.toUpper(word)
+        : word;
+    final newText = controller.text.replaceRange(
+      suggestions.prefix.start,
+      suggestions.prefix.end,
+      insert,
+    );
+    controller.value = TextEditingValue(
+      text: newText,
+      selection: TextSelection.collapsed(
+        offset: suggestions.prefix.start + insert.length,
+      ),
+    );
+    if (identical(controller, _textController)) {
+      final textData = activeNote.texts
+          .where((t) => t.id == _activeEditingTextId)
+          .firstOrNull;
+      if (textData != null) {
+        _handleActiveTextChanged(activeNote, textData, newText);
+      }
+    }
+  }
+
+  /// Metin kutusunun canlı değişikliğini modele yazar. Klavye girdisi ve öneri
+  /// seçimi aynı yolu kullanır.
+  void _handleActiveTextChanged(
+    model.InknoteModel activeNote,
+    model.TextData textData,
+    String value,
+  ) {
+    textData.text = value;
+    textData.height = _measureTextContentHeight(
+      text: value,
+      textData: textData,
+    );
+    activeNote.updatedAt = DateTime.now();
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _textFocusNode.hasFocus) {
+        _adjustForKeyboard();
+      }
+    });
+  }
+
+  /// Bir kutunun metni kaydedilirken, önceki kayıttan beri eklenen kelimeleri
+  /// kullanım geçmişine işler ([blockKey]: metin ya da checklist satırı id'si).
+  void _learnWords(String blockKey, String text) {
+    final before = _lastLearnedText[blockKey] ?? '';
+    _lastLearnedText[blockKey] = text;
+    unawaited(
+      ref
+          .read(suggestionServiceProvider)
+          .recordEdit(before: before, after: text),
+    );
+  }
+
+  /// Klavyenin hemen üstünde, yatay kaydırılabilir öneri düğmeleri. Dokunuşlar
+  /// GestureDetector ile yakalanır; böylece düzenleyicinin odağı ve klavyesi
+  /// kapanmaz.
+  Widget _buildWordSuggestionBar(model.InknoteModel activeNote) {
+    return Positioned(
+      left: 0,
+      right: 0,
+      bottom: 0,
+      child: ValueListenableBuilder<_WordSuggestions?>(
+        valueListenable: _wordSuggestions,
+        builder: (context, suggestions, _) {
+          if (suggestions == null) return const SizedBox.shrink();
+          final theme = Theme.of(context);
+          return Material(
+            elevation: 4,
+            color: theme.colorScheme.surfaceContainerHigh,
+            child: SizedBox(
+              height: 52,
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                itemCount: suggestions.words.length,
+                separatorBuilder: (_, _) => const SizedBox(width: 8),
+                itemBuilder: (context, index) {
+                  final word = suggestions.words[index];
+                  return GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => _applyWordSuggestion(activeNote, word),
+                    child: Container(
+                      alignment: Alignment.center,
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      decoration: BoxDecoration(
+                        color: theme.colorScheme.secondaryContainer,
+                        borderRadius: BorderRadius.circular(18),
+                      ),
+                      child: Text(
+                        TurkishText.toUpper(word),
+                        style: TextStyle(
+                          fontSize: 15,
+                          color: theme.colorScheme.onSecondaryContainer,
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  void _clearBulkSelection() {
+    if (!_isBulkSelecting) return;
+    setState(() {
+      _selectedTextIds.clear();
+      _selectedChecklistIds.clear();
+    });
+  }
+
+  void _toggleTextSelection(String id) {
+    setState(() {
+      if (!_selectedTextIds.remove(id)) _selectedTextIds.add(id);
+    });
+  }
+
+  void _toggleChecklistSelection(String id) {
+    setState(() {
+      if (!_selectedChecklistIds.remove(id)) _selectedChecklistIds.add(id);
+    });
+  }
+
+  /// Seçili tüm blokları tek bir undo/redo action'ı olarak siler.
+  void _deleteSelectedBlocks(model.InknoteModel activeNote) {
+    final removedTexts = activeNote.texts
+        .where((t) => _selectedTextIds.contains(t.id))
+        .toList();
+    final removedChecklists = activeNote.checklists
+        .where((c) => _selectedChecklistIds.contains(c.id))
+        .toList();
+    if (removedTexts.isEmpty && removedChecklists.isEmpty) return;
+    final removedTextIds = removedTexts.map((t) => t.id).toSet();
+    final removedChecklistIds = removedChecklists.map((c) => c.id).toSet();
+
+    setState(() {
+      activeNote.texts.removeWhere((t) => removedTextIds.contains(t.id));
+      activeNote.checklists.removeWhere(
+        (c) => removedChecklistIds.contains(c.id),
+      );
+      _selectedTextIds.clear();
+      _selectedChecklistIds.clear();
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+
+    ref
+        .read(canvasHistoryProvider.notifier)
+        .push(
+          UndoableAction(
+            undo: () {
+              if (!mounted) return;
+              setState(() {
+                activeNote.texts.addAll(removedTexts);
+                activeNote.checklists.addAll(removedChecklists);
+                activeNote.updatedAt = DateTime.now();
+              });
+              ref.read(notesProvider.notifier).updateNote(activeNote);
+            },
+            redo: () {
+              if (!mounted) return;
+              setState(() {
+                activeNote.texts.removeWhere(
+                  (t) => removedTextIds.contains(t.id),
+                );
+                activeNote.checklists.removeWhere(
+                  (c) => removedChecklistIds.contains(c.id),
+                );
+                activeNote.updatedAt = DateTime.now();
+              });
+              ref.read(notesProvider.notifier).updateNote(activeNote);
+            },
+          ),
+        );
+  }
+
+  /// Seçili tüm blokları (konumu hafifçe kaydırılmış halde) çoğaltır ve yeni
+  /// kopyaları seçili bırakır; böylece kullanıcı onları hemen sürükleyip
+  /// orijinallerinden ayırabilir. Tek bir undo/redo action'ı olarak kaydedilir.
+  void _duplicateSelectedBlocks(model.InknoteModel activeNote) {
+    _commitAnyActiveEdit(activeNote);
+    final selectedTexts = activeNote.texts
+        .where((t) => _selectedTextIds.contains(t.id))
+        .toList();
+    final selectedChecklists = activeNote.checklists
+        .where((c) => _selectedChecklistIds.contains(c.id))
+        .toList();
+    if (selectedTexts.isEmpty && selectedChecklists.isEmpty) return;
+
+    const double kDuplicateOffset = 24.0;
+    // Tek bir zaman damgasına sayaç ekleyerek aynı milisaniyede üretilen
+    // birden fazla kopyanın id çakışmasını önlüyoruz (bkz. diğer
+    // _create*/_add* metodlarındaki millisecondsSinceEpoch deseni).
+    final baseId = DateTime.now().millisecondsSinceEpoch;
+    int idCounter = 0;
+    String nextId() => '${baseId}_${idCounter++}';
+
+    final newTexts = selectedTexts
+        .map(
+          (t) => model.TextData(
+            id: nextId(),
+            text: t.text,
+            // x/width sabit — metin kutuları artık taşınamaz/boyutlandırılamaz
+            // (bkz. _kTextBoxWidth); sadece y kaydırılır.
+            x: _kPageContentLeft,
+            y: t.y + kDuplicateOffset,
+            width: _kTextBoxWidth,
+            height: t.height,
+            colorValue: t.colorValue,
+            fontSize: t.fontSize,
+            isBold: t.isBold,
+          ),
+        )
+        .toList();
+    final newChecklists = selectedChecklists
+        .map(
+          (c) => model.ChecklistData(
+            id: nextId(),
+            x: c.x + kDuplicateOffset,
+            y: c.y + kDuplicateOffset,
+            width: c.width,
+            colorValue: c.colorValue,
+            rows: c.rows
+                .map(
+                  (r) => model.ChecklistRow(
+                    id: nextId(),
+                    text: r.text,
+                    checked: r.checked,
+                  ),
+                )
+                .toList(),
+          ),
+        )
+        .toList();
+
+    final newTextIds = newTexts.map((t) => t.id).toSet();
+    final newChecklistIds = newChecklists.map((c) => c.id).toSet();
+
+    setState(() {
+      activeNote.texts.addAll(newTexts);
+      activeNote.checklists.addAll(newChecklists);
+      // Yeni kopyalar seçili bırakılır ki kullanıcı onları hemen taşıyabilsin.
+      _selectedTextObjectId = null;
+      _selectedTextIds
+        ..clear()
+        ..addAll(newTextIds);
+      _selectedChecklistIds
+        ..clear()
+        ..addAll(newChecklistIds);
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+
+    ref
+        .read(canvasHistoryProvider.notifier)
+        .push(
+          UndoableAction(
+            undo: () {
+              if (!mounted) return;
+              setState(() {
+                activeNote.texts.removeWhere(
+                  (t) => newTextIds.contains(t.id),
+                );
+                activeNote.checklists.removeWhere(
+                  (c) => newChecklistIds.contains(c.id),
+                );
+                _selectedTextIds.removeAll(newTextIds);
+                _selectedChecklistIds.removeAll(newChecklistIds);
+                activeNote.updatedAt = DateTime.now();
+              });
+              ref.read(notesProvider.notifier).updateNote(activeNote);
+            },
+            redo: () {
+              if (!mounted) return;
+              setState(() {
+                activeNote.texts.addAll(newTexts);
+                activeNote.checklists.addAll(newChecklists);
+                activeNote.updatedAt = DateTime.now();
+              });
+              ref.read(notesProvider.notifier).updateNote(activeNote);
+            },
+          ),
+        );
+  }
+
+  /// Her metin kutusu ve checklist bloğunun GERÇEK sınırları üzerine,
+  /// dokunulunca seçimi aç/kapa yapan şeffaf bir vurgu katmanı çizer. Metin/
+  /// checklist katmanlarının ÜSTÜNDE olduğu için dokunuşu önce bu alır —
+  /// altındaki normal düzenleme başlatma mantığına hiç ulaşmaz (bkz. Stack
+  /// hit-test sırası: üstteki kardeş widget önce test edilir).
+  Widget _buildBulkSelectionOverlay(model.InknoteModel activeNote) {
+    if (!_isBulkSelecting) return const SizedBox.shrink();
+    final theme = Theme.of(context);
+    Widget highlight(Rect rect, bool isSelected, VoidCallback onTap) {
+      return Positioned(
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: onTap,
+          child: Container(
+            decoration: BoxDecoration(
+              color: isSelected
+                  ? theme.colorScheme.primary.withValues(alpha: 0.18)
+                  : theme.colorScheme.surface.withValues(alpha: 0.35),
+              border: Border.all(
+                color: isSelected
+                    ? theme.colorScheme.primary
+                    : theme.colorScheme.outline.withValues(alpha: 0.4),
+                width: isSelected ? 2 : 1,
+              ),
+              borderRadius: BorderRadius.circular(4),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Positioned.fill(
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          for (final t in activeNote.texts)
+            highlight(
+              _measureTextBounds(t),
+              _selectedTextIds.contains(t.id),
+              () => _toggleTextSelection(t.id),
+            ),
+          for (final c in activeNote.checklists)
+            highlight(
+              _measureChecklistBounds(c),
+              _selectedChecklistIds.contains(c.id),
+              () => _toggleChecklistSelection(c.id),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// Seçim modundayken ekranın üstünde sabit duran, sayım ve toplu
+  /// aksiyonları (Sil/Kapat) gösteren şerit. Ekran uzayında çizilir — metin
+  /// düzenleyici overlay'lerle aynı sebep (bkz. _buildActiveTextEditorOverlay).
+  Widget _buildBulkSelectionActionBar(model.InknoteModel activeNote) {
+    if (!_isBulkSelecting) return const SizedBox.shrink();
+    final theme = Theme.of(context);
+    final count = _selectedTextIds.length + _selectedChecklistIds.length;
+    return Positioned(
+      top: 12,
+      left: 0,
+      right: 0,
+      child: Center(
+        child: Material(
+          elevation: 4,
+          borderRadius: BorderRadius.circular(24),
+          color: theme.colorScheme.surface,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  '$count seçildi',
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    color: theme.colorScheme.onSurface,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                IconButton(
+                  icon: const Icon(Icons.control_point_duplicate),
+                  tooltip: 'Seçilenleri Çoğalt',
+                  onPressed: () => _duplicateSelectedBlocks(activeNote),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.copy_outlined),
+                  tooltip: 'Kopyala',
+                  onPressed: () => _copySelectedBlocks(activeNote),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.delete_outline),
+                  tooltip: 'Seçilenleri Sil',
+                  onPressed: () => _deleteSelectedBlocks(activeNote),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.close),
+                  tooltip: 'Seçimi Kapat',
+                  onPressed: _clearBulkSelection,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  // ------------------------------------------------------------------
+  // Ses kaydı paneli — madde 4
+
+  /// Panelde tamamlanan bir kaydı nota ekler, paneli kapatır ve undo/redo'ya
+  /// kaydeder (bkz. plan: audio add/delete aynı `canvasHistoryProvider`'ı
+  /// `VoiceNotePlayerWidget` ile paylaşır).
+  Future<void> _saveRecordedAudio(
+    RecordedAudio result,
+    model.InknoteModel activeNote,
+  ) async {
+    final savedPath = await copyFileToAppStorage(result.path, activeNote.id);
+    final audio = model.AudioNoteData(
+      id: DateTime.now().millisecondsSinceEpoch.toString(),
+      path: savedPath,
+      durationMs: result.durationMs,
+      createdAt: DateTime.now(),
+    );
+    if (!mounted) return;
+    setState(() {
+      activeNote.audioNotes.add(audio);
+      activeNote.updatedAt = DateTime.now();
+      _showRecorderPanel = false;
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+
+    ref
+        .read(canvasHistoryProvider.notifier)
+        .push(
+          UndoableAction(
+            undo: () => _removeAudioNoteById(activeNote, audio.id),
+            redo: () => _reinsertAudioNote(activeNote, audio),
+          ),
+        );
+  }
+
+  void _removeAudioNoteById(model.InknoteModel activeNote, String id) {
+    if (!mounted) return;
+    setState(() {
+      activeNote.audioNotes.removeWhere((a) => a.id == id);
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+  }
+
+  void _reinsertAudioNote(
+    model.InknoteModel activeNote,
+    model.AudioNoteData audio,
+  ) {
+    if (!mounted) return;
+    setState(() {
+      if (!activeNote.audioNotes.any((a) => a.id == audio.id)) {
+        activeNote.audioNotes.add(audio);
+      }
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+  }
+
+  /// Bir toolbar butonunun hemen altında açılacak popup menü için, o
+  /// butonun ekran konumunu `RelativeRect` olarak hesaplar. Silgi ve El
+  /// Yazısı kalınlık menüleri aynı "butonun altında aç" düzenini paylaşır.
+  RelativeRect? _menuPositionBelow(BuildContext anchorContext) {
+    final renderBox = anchorContext.findRenderObject() as RenderBox?;
+    final overlay =
+        Overlay.of(anchorContext).context.findRenderObject() as RenderBox?;
+    if (renderBox == null || overlay == null) return null;
+
+    final topLeft = renderBox.localToGlobal(Offset.zero, ancestor: overlay);
+    final bottomRight = renderBox.localToGlobal(
+      renderBox.size.bottomRight(Offset.zero),
+      ancestor: overlay,
+    );
+    return RelativeRect.fromRect(
+      Rect.fromPoints(topLeft, bottomRight),
+      Offset.zero & overlay.size,
+    );
+  }
+
+  /// Silgi butonuna, silgi zaten aktifken tekrar basıldığında kalınlık
+  /// menüsünü butonun hemen altında açar (madde 6). Silgi modu menü açıkken
+  /// de aktif kalmaya devam eder.
+  Future<void> _showEraserThicknessMenu(BuildContext anchorContext) async {
+    final position = _menuPositionBelow(anchorContext);
+    if (position == null) return;
+
+    final selected = await showMenu<double>(
+      context: anchorContext,
+      position: position,
+      items: [
+        PopupMenuItem(
+          value: 10.0,
+          child: const Center(
+            child: Icon(Icons.crop_square, size: 10, color: Colors.grey),
+          ),
+        ),
+        PopupMenuItem(
+          value: 20.0,
+          child: const Center(
+            child: Icon(Icons.crop_square, size: 20, color: Colors.grey),
+          ),
+        ),
+        PopupMenuItem(
+          value: 40.0,
+          child: const Center(
+            child: Icon(Icons.crop_square, size: 40, color: Colors.grey),
+          ),
+        ),
+      ],
+    );
+    if (selected != null && mounted) {
+      setState(() => _eraserSize = selected);
+    }
+  }
+
+  /// El Yazısı butonuna, kalem modu zaten aktifken tekrar basıldığında
+  /// çizgi kalınlığı menüsünü butonun hemen altında açar (madde 6) — daha
+  /// önce toolbar'da ayrı duran çizgi kalınlığı seçicisinin yerini alır.
+  Future<void> _showPenThicknessMenu(BuildContext anchorContext) async {
+    final position = _menuPositionBelow(anchorContext);
+    if (position == null) return;
+
+    final selected = await showMenu<double>(
+      context: anchorContext,
+      position: position,
+      items: [
+        PopupMenuItem(
+          value: 2.0,
+          child: Center(
+            child: Container(width: 40, height: 2.0, color: Colors.grey),
+          ),
+        ),
+        PopupMenuItem(
+          value: 5.0,
+          child: Center(
+            child: Container(width: 40, height: 5.0, color: Colors.grey),
+          ),
+        ),
+        PopupMenuItem(
+          value: 10.0,
+          child: Center(
+            child: Container(width: 40, height: 10.0, color: Colors.grey),
+          ),
+        ),
+      ],
+    );
+    if (selected != null && mounted) {
+      setState(() => _strokeSize = selected);
+    }
   }
 
   Widget _buildToolbar(
@@ -1466,6 +5005,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     Color canvasBackgroundColor,
   ) {
     final theme = Theme.of(context);
+    final canvasHistory = ref.watch(canvasHistoryProvider);
 
     return Container(
       color: theme.colorScheme.surface,
@@ -1477,23 +5017,82 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-            // Color Picker
-            ..._colors.map(
-              (color) => GestureDetector(
-                onTap: () => setState(() {
-                  _selectedColor = color;
-                  _isEraserMode = false;
-                  _isHighlighterMode = false;
-                }),
+              // Color Picker
+              ..._colors.map(
+                (color) => GestureDetector(
+                  onTap: () => setState(() {
+                    _selectedColor = color;
+                    _isEraserMode = false;
+                    _isHighlighterMode = false;
+                  }),
+                  child: Container(
+                    margin: const EdgeInsets.symmetric(horizontal: 6),
+                    width: 28,
+                    height: 28,
+                    decoration: BoxDecoration(
+                      color: color,
+                      shape: BoxShape.circle,
+                      border:
+                          _selectedColor == color &&
+                              !_isEraserMode &&
+                              !_isHighlighterMode
+                          ? Border.all(
+                              color: theme.colorScheme.primary,
+                              width: 3,
+                            )
+                          : Border.all(
+                              color: theme.colorScheme.outlineVariant,
+                              width: 1,
+                            ),
+                    ),
+                  ),
+                ),
+              ),
+
+              // 4. Palette Icon for custom color
+              GestureDetector(
+                onTap: () {
+                  showDialog(
+                    context: context,
+                    builder: (context) {
+                      return AlertDialog(
+                        title: const Text('Renk Seç'),
+                        content: Wrap(
+                          spacing: 12,
+                          runSpacing: 12,
+                          children: Colors.primaries.map((color) {
+                            return GestureDetector(
+                              onTap: () {
+                                setState(() {
+                                  _selectedColor = color;
+                                  _isEraserMode = false;
+                                  _isHighlighterMode = false;
+                                });
+                                Navigator.pop(context);
+                              },
+                              child: Container(
+                                width: 32,
+                                height: 32,
+                                decoration: BoxDecoration(
+                                  color: color,
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
+                            );
+                          }).toList(),
+                        ),
+                      );
+                    },
+                  );
+                },
                 child: Container(
                   margin: const EdgeInsets.symmetric(horizontal: 6),
                   width: 28,
                   height: 28,
                   decoration: BoxDecoration(
-                    color: color,
                     shape: BoxShape.circle,
                     border:
-                        _selectedColor == color &&
+                        !_colors.contains(_selectedColor) &&
                             !_isEraserMode &&
                             !_isHighlighterMode
                         ? Border.all(color: theme.colorScheme.primary, width: 3)
@@ -1502,350 +5101,346 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
                             width: 1,
                           ),
                   ),
+                  child: const Icon(Icons.palette, size: 16),
                 ),
               ),
-            ),
 
-            // 4. Palette Icon for custom color
-            GestureDetector(
-              onTap: () {
-                showDialog(
-                  context: context,
-                  builder: (context) {
-                    return AlertDialog(
-                      title: const Text('Renk Seç'),
-                      content: Wrap(
-                        spacing: 12,
-                        runSpacing: 12,
-                        children: Colors.primaries.map((color) {
-                          return GestureDetector(
-                            onTap: () {
-                              setState(() {
-                                _selectedColor = color;
-                                _isEraserMode = false;
-                                _isHighlighterMode = false;
-                              });
-                              Navigator.pop(context);
-                            },
-                            child: Container(
-                              width: 32,
-                              height: 32,
-                              decoration: BoxDecoration(
-                                color: color,
-                                shape: BoxShape.circle,
-                              ),
-                            ),
-                          );
-                        }).toList(),
-                      ),
-                    );
-                  },
-                );
-              },
-              child: Container(
-                margin: const EdgeInsets.symmetric(horizontal: 6),
-                width: 28,
-                height: 28,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  border:
-                      !_colors.contains(_selectedColor) &&
-                          !_isEraserMode &&
-                          !_isHighlighterMode
-                      ? Border.all(color: theme.colorScheme.primary, width: 3)
-                      : Border.all(
-                          color: theme.colorScheme.outlineVariant,
-                          width: 1,
-                        ),
-                ),
-                child: const Icon(Icons.palette, size: 16),
-              ),
-            ),
+              const SizedBox(width: 24),
 
-            const SizedBox(width: 24),
-
-            // Highlighter Toggle
-            IconButton(
-              icon: const Icon(Icons.border_color_rounded),
-              color: (_isHighlighterMode || _isSecondBtnHighlighter)
-                  ? Colors.yellowAccent
-                  : Colors.yellow.withValues(alpha: 0.5),
-              tooltip: 'Highlighter',
-              onPressed: () => setState(() {
-                _isHighlighterMode = !_isHighlighterMode;
-                _isEraserMode = false;
-              }),
-            ),
-
-            const SizedBox(width: 8),
-
-            // Eraser Toggle
-            IconButton(
-              icon: EraserIconWidget(
-                color: (_isEraserMode || _isBarrelEraserActive)
-                    ? theme.colorScheme.primary
-                    : theme.colorScheme.onSurfaceVariant,
-              ),
-              tooltip: 'Eraser',
-              onPressed: () => setState(() {
-                _isEraserMode = !_isEraserMode;
-                _isHighlighterMode = false;
-              }),
-            ),
-
-            const SizedBox(width: 8),
-
-            // Text Toggle
-            IconButton(
-              icon: const Icon(Icons.text_fields),
-              color: _isTextMode
-                  ? theme.colorScheme.primary
-                  : theme.colorScheme.onSurfaceVariant,
-              tooltip: 'Metin Aracı (Text)',
-              onPressed: () {
-                if (_isTextMode) {
-                  _commitActiveTextEdit(activeNote);
-                  _textFocusNode.unfocus();
-                }
-                setState(() {
-                  _isTextMode = !_isTextMode;
-                  _isEraserMode = false;
-                  _isHighlighterMode = false;
-                });
-              },
-            ),
-
-            // Bold Toggle
-            if (_isTextMode || _activeEditingTextId != null)
-              IconButton(
-                icon: const Icon(Icons.format_bold),
-                color:
-                    _isTextBold ||
-                        (activeNote.texts
-                                .where((t) => t.id == _activeEditingTextId)
-                                .firstOrNull
-                                ?.isBold ??
-                            false)
-                    ? theme.colorScheme.primary
-                    : theme.colorScheme.onSurfaceVariant,
-                tooltip: 'Kalın Yazı',
-                onPressed: () {
-                  setState(() {
-                    if (_activeEditingTextId != null) {
-                      final text = activeNote.texts.firstWhere(
-                        (t) => t.id == _activeEditingTextId,
-                      );
-                      text.isBold = !text.isBold;
-                      activeNote.updatedAt = DateTime.now();
-                      ref.read(notesProvider.notifier).updateNote(activeNote);
+              // El Yazısı Toggle (madde 4-6): ✒️ — serbest çizim/kalem modu.
+              // Metin aracı kapalıyken (ve silgi/fosforlu seçili değilken)
+              // bu mod zaten örtük olarak aktiftir (bkz. _isPenMode); butona
+              // basmak bu moda açıkça geçer. Mod zaten aktifken tekrar basmak,
+              // eskiden ayrı duran çizgi kalınlığı menüsünü açar (modu kapatmaz).
+              Builder(
+                builder: (btnContext) => IconButton(
+                  icon: const Icon(Icons.draw),
+                  color: _isPenMode
+                      ? theme.colorScheme.primary
+                      : theme.colorScheme.onSurfaceVariant,
+                  tooltip: _isPenMode
+                      ? 'Çizgi Kalınlığı (tekrar dokunun)'
+                      : 'El Yazısı',
+                  onPressed: () {
+                    if (_isPenMode) {
+                      _showPenThicknessMenu(btnContext);
                     } else {
-                      _isTextBold = !_isTextBold;
+                      _commitAnyActiveEdit(activeNote);
+                      setState(() {
+                        _isTextMode = false;
+                        _isChecklistMode = false;
+                        _isEraserMode = false;
+                        _isHighlighterMode = false;
+                      });
                     }
+                  },
+                ),
+              ),
+
+              const SizedBox(width: 8),
+
+              // Text Toggle
+              IconButton(
+                icon: const Icon(Icons.text_fields),
+                color: _isTextMode
+                    ? theme.colorScheme.primary
+                    : theme.colorScheme.onSurfaceVariant,
+                tooltip: 'Metin Aracı (Text)',
+                onPressed: () {
+                  _commitAnyActiveEdit(activeNote);
+                  setState(() {
+                    _isTextMode = !_isTextMode;
+                    _isChecklistMode = false;
+                    _isEraserMode = false;
+                    _isHighlighterMode = false;
                   });
                 },
               ),
 
-            const SizedBox(width: 24),
+              // Bold Toggle
+              if (_isTextMode || _activeEditingTextId != null)
+                IconButton(
+                  icon: const Icon(Icons.format_bold),
+                  color:
+                      _isTextBold ||
+                          (activeNote.texts
+                                  .where((t) => t.id == _activeEditingTextId)
+                                  .firstOrNull
+                                  ?.isBold ??
+                              false)
+                      ? theme.colorScheme.primary
+                      : theme.colorScheme.onSurfaceVariant,
+                  tooltip: 'Kalın Yazı',
+                  onPressed: () {
+                    setState(() {
+                      if (_activeEditingTextId != null) {
+                        final text = activeNote.texts.firstWhere(
+                          (t) => t.id == _activeEditingTextId,
+                        );
+                        text.isBold = !text.isBold;
+                        activeNote.updatedAt = DateTime.now();
+                        ref.read(notesProvider.notifier).updateNote(activeNote);
+                      } else {
+                        _isTextBold = !_isTextBold;
+                      }
+                    });
+                  },
+                ),
 
-            // Thickness Selector
-            PopupMenuButton<double>(
-              icon: Icon(
-                Icons.line_weight,
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-              tooltip: 'Çizgi Kalınlığı',
-              initialValue: _strokeSize,
-              onSelected: (val) => setState(() => _strokeSize = val),
-              itemBuilder: (context) => [
-                PopupMenuItem(
-                  value: 2.0,
-                  child: Center(
-                    child: Container(
-                      width: 40,
-                      height: 2.0,
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                  ),
+              // Metin -> Checklist dönüştürme: sadece bir metin kutusu
+              // düzenlenirken görünür (madde: düz metin/checklist tek
+              // tıkla dönüştürülebilmeli).
+              if (_activeEditingTextId != null)
+                IconButton(
+                  icon: const Icon(Icons.playlist_add_check),
+                  color: theme.colorScheme.onSurfaceVariant,
+                  tooltip: "Checklist'e Dönüştür",
+                  onPressed: () => _convertActiveTextToChecklist(activeNote),
                 ),
-                PopupMenuItem(
-                  value: 5.0,
-                  child: Center(
-                    child: Container(
-                      width: 40,
-                      height: 5.0,
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                ),
-                PopupMenuItem(
-                  value: 10.0,
-                  child: Center(
-                    child: Container(
-                      width: 40,
-                      height: 10.0,
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                ),
-              ],
-            ),
 
-            const SizedBox(width: 8),
-
-            // Eraser Thickness Selector
-            PopupMenuButton<double>(
-              icon: const Icon(Icons.rectangle_outlined, color: Colors.grey),
-              tooltip: 'Silgi Kalınlığı',
-              initialValue: _eraserSize,
-              onSelected: (val) => setState(() => _eraserSize = val),
-              itemBuilder: (context) => [
-                const PopupMenuItem(
-                  value: 10.0,
-                  child: Center(
-                    child: Icon(
-                      Icons.crop_square,
-                      size: 10,
-                      color: Colors.grey,
-                    ),
-                  ),
+              // Checklist -> Metin dönüştürme: sadece bir checklist satırı
+              // düzenlenirken görünür (ters yön).
+              if (_activeEditingRowId != null)
+                IconButton(
+                  icon: const Icon(Icons.notes),
+                  color: theme.colorScheme.onSurfaceVariant,
+                  tooltip: 'Metne Dönüştür',
+                  onPressed: () =>
+                      _convertActiveChecklistToText(activeNote),
                 ),
-                const PopupMenuItem(
-                  value: 20.0,
-                  child: Center(
-                    child: Icon(
-                      Icons.crop_square,
-                      size: 20,
-                      color: Colors.grey,
-                    ),
-                  ),
-                ),
-                const PopupMenuItem(
-                  value: 40.0,
-                  child: Center(
-                    child: Icon(
-                      Icons.crop_square,
-                      size: 40,
-                      color: Colors.grey,
-                    ),
-                  ),
-                ),
-              ],
-            ),
 
-            const SizedBox(width: 16),
-
-            // Pano'dan Yapıştır (pano doluyken görünür)
-            if (ImageManipulationHelper.hasClipboardImage) ...[
               const SizedBox(width: 8),
+
+              // Checklist Toggle (madde 1: "Yapılacaklar") — metin aracıyla
+              // aynı desen: aktifken sayfanın herhangi bir satırına
+              // dokunarak yeni blok açar (eskiden yalnızca sabit bir
+              // konuma tek seferlik ekliyordu).
               IconButton(
-                icon: const Icon(Icons.content_paste_rounded),
-                color: Theme.of(context).colorScheme.primary,
-                tooltip: 'Görseli Yapıştır',
+                icon: const Icon(Icons.checklist_rounded),
+                color: _isChecklistMode
+                    ? theme.colorScheme.primary
+                    : theme.colorScheme.onSurfaceVariant,
+                tooltip: 'Yapılacaklar',
                 onPressed: () {
-                  // Ekranın üst-ortasına (canvas koordinatları) yapıştır
-                  final m = _transformationController.value;
-                  final scale = m.entry(0, 0);
-                  final tx = m.entry(0, 3);
-                  final ty = m.entry(1, 3);
-                  final cx =
-                      (-tx + MediaQuery.sizeOf(context).width / 2) / scale;
-                  final cy = (-ty + _viewportHeight / 2) / scale;
-                  _pasteAtCanvasPos(Offset(cx, cy), activeNote);
+                  _commitAnyActiveEdit(activeNote);
+                  setState(() {
+                    _isChecklistMode = !_isChecklistMode;
+                    _isTextMode = false;
+                    _isEraserMode = false;
+                    _isHighlighterMode = false;
+                  });
                 },
               ),
-            ],
 
-            // Undo / Redo (Moved to end)
-            IconButton(
-              icon: const Icon(Icons.undo),
-              color: theme.colorScheme.onSurfaceVariant,
-              onPressed: activeNote.strokes.isEmpty
-                  ? null
-                  : () => _undo(activeNote),
-              tooltip: 'Undo',
-            ),
-            IconButton(
-              icon: const Icon(Icons.redo),
-              color: theme.colorScheme.onSurfaceVariant,
-              onPressed: _undoHistory.isEmpty ? null : () => _redo(activeNote),
-              tooltip: 'Redo',
-            ),
+              const SizedBox(width: 24),
 
-            // Delete last page (only show if more than 1 page)
-            if (activeNote.pageCount > 1) ...[
-              const SizedBox(width: 4),
+              // Search Toggle
               IconButton(
-                icon: const Icon(Icons.delete_sweep_outlined),
-                color: theme.colorScheme.error,
-                tooltip: 'Son sayfayı sil',
-                onPressed: () async {
-                  final confirmed = await showDialog<bool>(
-                    context: context,
-                    builder: (ctx) => AlertDialog(
-                      title: const Text('Son sayfayı sil'),
-                      content: const Text(
-                        'Son sayfa silinecek. Bu işlem geri alınamaz.',
-                      ),
-                      actions: [
-                        TextButton(
-                          onPressed: () => Navigator.pop(ctx, false),
-                          child: const Text('Vazgeç'),
+                icon: const Icon(Icons.search),
+                color: _ocrIndexing
+                    ? theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.4)
+                    : _isSearchMode
+                    ? theme.colorScheme.primary
+                    : theme.colorScheme.onSurfaceVariant,
+                tooltip: _ocrIndexing ? 'OCR işlemi devam ediyor...' : 'Arama',
+                onPressed: _ocrIndexing
+                    ? null
+                    : () {
+                        if (_isSearchMode) {
+                          _closeSearch();
+                        } else {
+                          setState(() {
+                            _isSearchMode = true;
+                            _searchFocusNode.requestFocus();
+                          });
+                        }
+                      },
+              ),
+
+              const SizedBox(width: 8),
+
+              // Tümünü Seç: dokunmatik cihazlarda Ctrl+A'ya erişimi olmayan
+              // kullanıcılar için de blok-düzeyinde çoklu seçime giriş.
+              IconButton(
+                icon: const Icon(Icons.select_all),
+                color: _isBulkSelecting
+                    ? theme.colorScheme.primary
+                    : theme.colorScheme.onSurfaceVariant,
+                tooltip: 'Tümünü Seç',
+                onPressed: () => _selectAllFromToolbar(activeNote),
+              ),
+
+              const SizedBox(width: 8),
+
+              // Highlighter Toggle
+              IconButton(
+                icon: const Icon(Icons.border_color_rounded),
+                color: (_isHighlighterMode || _isSecondBtnHighlighter)
+                    ? Colors.yellowAccent
+                    : Colors.yellow.withValues(alpha: 0.5),
+                tooltip: 'Highlighter',
+                onPressed: () {
+                  _commitAnyActiveEdit(activeNote);
+                  setState(() {
+                    _isHighlighterMode = !_isHighlighterMode;
+                    _isEraserMode = false;
+                    _isTextMode = false;
+                    _isChecklistMode = false;
+                  });
+                },
+              ),
+
+              const SizedBox(width: 8),
+
+              // Eraser Toggle (madde 6): ilk basış modu açar; silgi zaten
+              // aktifken tekrar basmak kalınlık menüsünü açar (modu kapatmaz).
+              Builder(
+                builder: (btnContext) => IconButton(
+                  icon: EraserIconWidget(
+                    color: (_isEraserMode || _isBarrelEraserActive)
+                        ? theme.colorScheme.primary
+                        : theme.colorScheme.onSurfaceVariant,
+                  ),
+                  tooltip: _isEraserMode
+                      ? 'Silgi Kalınlığı (tekrar dokunun)'
+                      : 'Eraser',
+                  onPressed: () {
+                    if (_isEraserMode) {
+                      _showEraserThicknessMenu(btnContext);
+                    } else {
+                      _commitAnyActiveEdit(activeNote);
+                      setState(() {
+                        _isEraserMode = true;
+                        _isHighlighterMode = false;
+                        _isTextMode = false;
+                        _isChecklistMode = false;
+                      });
+                    }
+                  },
+                ),
+              ),
+
+              const SizedBox(width: 8),
+
+              // Ses Kaydı Paneli Aç/Kapa (madde 4)
+              IconButton(
+                icon: Icon(_showRecorderPanel ? Icons.mic : Icons.mic_none),
+                color: _showRecorderPanel
+                    ? theme.colorScheme.primary
+                    : theme.colorScheme.onSurfaceVariant,
+                tooltip: 'Ses Kaydı',
+                onPressed: () =>
+                    setState(() => _showRecorderPanel = !_showRecorderPanel),
+              ),
+
+              const SizedBox(width: 16),
+
+              // Pano'dan Yapıştır (pano doluyken görünür)
+              if (ImageManipulationHelper.hasClipboardImage) ...[
+                const SizedBox(width: 8),
+                IconButton(
+                  icon: const Icon(Icons.content_paste_rounded),
+                  color: Theme.of(context).colorScheme.primary,
+                  tooltip: 'Görseli Yapıştır',
+                  onPressed: () {
+                    // Ekranın üst-ortasına (canvas koordinatları) yapıştır
+                    final m = _transformationController.value;
+                    final scale = m.entry(0, 0);
+                    final tx = m.entry(0, 3);
+                    final ty = m.entry(1, 3);
+                    final cx =
+                        (-tx + MediaQuery.sizeOf(context).width / 2) / scale;
+                    final cy = (-ty + _viewportHeight / 2) / scale;
+                    _pasteAtCanvasPos(Offset(cx, cy), activeNote);
+                  },
+                ),
+              ],
+
+              // Undo / Redo (Moved to end)
+              IconButton(
+                icon: const Icon(Icons.undo),
+                color: theme.colorScheme.onSurfaceVariant,
+                onPressed: canvasHistory.canUndo
+                    ? () => _undo(activeNote)
+                    : null,
+                tooltip: 'Undo',
+              ),
+              IconButton(
+                icon: const Icon(Icons.redo),
+                color: theme.colorScheme.onSurfaceVariant,
+                onPressed: canvasHistory.canRedo
+                    ? () => _redo(activeNote)
+                    : null,
+                tooltip: 'Redo',
+              ),
+
+              // Delete last page (only show if more than 1 page)
+              if (activeNote.pageCount > 1) ...[
+                const SizedBox(width: 4),
+                IconButton(
+                  icon: const Icon(Icons.delete_sweep_outlined),
+                  color: theme.colorScheme.error,
+                  tooltip: 'Son sayfayı sil',
+                  onPressed: () async {
+                    final confirmed = await showDialog<bool>(
+                      context: context,
+                      builder: (ctx) => AlertDialog(
+                        title: const Text('Son sayfayı sil'),
+                        content: const Text(
+                          'Son sayfa silinecek. Bu işlem geri alınamaz.',
                         ),
-                        TextButton(
-                          onPressed: () => Navigator.pop(ctx, true),
-                          style: TextButton.styleFrom(
-                            foregroundColor: theme.colorScheme.error,
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(ctx, false),
+                            child: const Text('Vazgeç'),
                           ),
-                          child: const Text('Sil'),
-                        ),
-                      ],
-                    ),
-                  );
-                  if (confirmed == true) {
-                    setState(() {
-                      // Remove strokes that belong to the last page
+                          TextButton(
+                            onPressed: () => Navigator.pop(ctx, true),
+                            style: TextButton.styleFrom(
+                              foregroundColor: theme.colorScheme.error,
+                            ),
+                            child: const Text('Sil'),
+                          ),
+                        ],
+                      ),
+                    );
+                    if (confirmed == true) {
                       final lastPageTop = 1131.0 * (activeNote.pageCount - 1);
-                      activeNote.strokes.removeWhere((s) {
+                      final removedStrokes = activeNote.strokes.where((s) {
                         if (s.points.isEmpty) return false;
                         return s.points.any((p) => p.y >= lastPageTop);
-                      });
-                      // Remove texts on the last page
-                      activeNote.texts.removeWhere((t) => t.y >= lastPageTop);
-                      activeNote.pageCount -= 1;
-                      activeNote.updatedAt = DateTime.now();
-                    });
-                    ref.read(notesProvider.notifier).updateNote(activeNote);
-                  }
-                },
-              ),
-            ],
+                      }).toList();
 
-            const SizedBox(width: 24),
-          ],
+                      setState(() {
+                        activeNote.strokes.removeWhere(removedStrokes.contains);
+                        // Remove texts on the last page
+                        activeNote.texts.removeWhere((t) => t.y >= lastPageTop);
+                        activeNote.pageCount -= 1;
+                        activeNote.updatedAt = DateTime.now();
+                      });
+
+                      _removeStrokesFromDrawingCache(removedStrokes);
+                      _strokeRepaintTick.value++;
+                      ref.read(notesProvider.notifier).updateNote(activeNote);
+                    }
+                  },
+                ),
+              ],
+
+              const SizedBox(width: 24),
+            ],
+          ),
         ),
-      ),
       ),
     );
   }
 
   void _undo(model.InknoteModel activeNote) {
-    if (activeNote.strokes.isNotEmpty) {
-      setState(() {
-        _undoHistory.add(activeNote.strokes.removeLast());
-        activeNote.updatedAt = DateTime.now();
-      });
-      ref.read(notesProvider.notifier).updateNote(activeNote);
-    }
+    ref.read(canvasHistoryProvider.notifier).undo();
   }
 
   void _redo(model.InknoteModel activeNote) {
-    if (_undoHistory.isNotEmpty) {
-      setState(() {
-        activeNote.strokes.add(_undoHistory.removeLast());
-        activeNote.updatedAt = DateTime.now();
-      });
-      ref.read(notesProvider.notifier).updateNote(activeNote);
-    }
+    ref.read(canvasHistoryProvider.notifier).redo();
   }
 
   double _normalizePressure(PointerEvent event) {
@@ -1967,7 +5562,36 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
         : hitTarget;
     _imageDragId = hitImg.id;
     _imageDragLast = pos;
+    _imageDragStartSnapshot = _snapshotImage(hitImg);
     return true;
+  }
+
+  ({double x, double y, double width, double height, double rotation})
+  _snapshotImage(model.ImageData img) => (
+    x: img.x,
+    y: img.y,
+    width: img.width,
+    height: img.height,
+    rotation: img.rotation,
+  );
+
+  void _applyImageSnapshot(
+    model.InknoteModel activeNote,
+    String id,
+    ({double x, double y, double width, double height, double rotation}) snap,
+  ) {
+    if (!mounted) return;
+    final img = activeNote.images.where((i) => i.id == id).firstOrNull;
+    if (img == null) return;
+    setState(() {
+      img.x = snap.x;
+      img.y = snap.y;
+      img.width = snap.width;
+      img.height = snap.height;
+      img.rotation = snap.rotation;
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
   }
 
   bool _handleImagePointerMove(
@@ -2002,10 +5626,156 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     model.InknoteModel activeNote,
   ) {
     if (_imageDragTarget == null) return false;
+    final id = _imageDragId;
+    final startSnap = _imageDragStartSnapshot;
     _imageDragTarget = null;
     _imageDragId = null;
     _imageDragLast = null;
+    _imageDragStartSnapshot = null;
     ref.read(notesProvider.notifier).updateNote(activeNote);
+
+    if (id != null && startSnap != null) {
+      final img = activeNote.images.where((i) => i.id == id).firstOrNull;
+      if (img != null) {
+        final endSnap = _snapshotImage(img);
+        if (endSnap != startSnap) {
+          ref
+              .read(canvasHistoryProvider.notifier)
+              .push(
+                UndoableAction(
+                  undo: () => _applyImageSnapshot(activeNote, id, startSnap),
+                  redo: () => _applyImageSnapshot(activeNote, id, endSnap),
+                ),
+              );
+        }
+      }
+    }
+    return true;
+  }
+
+  // ------------------------------------------------------------------
+  // Metin kutusu seçimi — kutular artık sabit konumlu/tam genişlikli (bkz.
+  // _kTextBoxWidth), sürükleme veya yeniden boyutlandırma YOK. Tek etkileşim
+  // bir dokunuştur: paylaşılan ham Listener'dan yönetilir, hit-testing
+  // TextObjectHit'te.
+
+  bool _handleTextObjectPointerDown(
+    PointerEvent event,
+    model.InknoteModel activeNote,
+  ) {
+    if (_cropImageId != null || _isManipulatingImage) return false;
+    final kind = event.kind;
+    final isStylus =
+        kind == PointerDeviceKind.stylus ||
+        kind == PointerDeviceKind.invertedStylus;
+    // Images sadece touch/mouse'a izin verir (_isFingerLikePointer); metin
+    // kutuları için S-Pen de kasıtlı olarak eklendi (madde 4/16) — bu, kalem
+    // çizimiyle çakışmaz çünkü buradan `true` dönmesi zaten stroke fallback'e
+    // (_onPointerDown) hiç ulaşılmasını engeller.
+    if (!_isFingerLikePointer(kind) && !isStylus) return false;
+    if (activeNote.texts.isEmpty) return false;
+
+    final pos = event.localPosition;
+    model.TextData? hitText;
+    for (final t in activeNote.texts.reversed) {
+      // Düzenlenmekte olan kutu ekran-uzayındaki gerçek TextField
+      // tarafından zaten üstte render edilir ve dokunuşu ondan önce alır;
+      // buraya hiç ulaşmaz. Yine de aynı frame'de tutarlılık için atla.
+      if (t.id == _activeEditingTextId) continue;
+      if (TextObjectHit.hitTest(_measureTextBounds(t), pos)) {
+        hitText = t;
+        break;
+      }
+    }
+
+    if (hitText == null) {
+      if (_selectedTextObjectId != null) {
+        setState(() => _selectedTextObjectId = null);
+      }
+      return false;
+    }
+    final model.TextData resolvedText = hitText;
+
+    if (_activeEditingTextId != null &&
+        _activeEditingTextId != resolvedText.id) {
+      _commitAnyActiveEdit(activeNote);
+    }
+
+    final wasPreSelected = resolvedText.id == _selectedTextObjectId;
+
+    // İlk dokunuş sadece seçer (madde 5); nesne zaten seçiliyse bu bir
+    // "tekrar dokunuş -> düzenle" olabilir — ayrım pointerUp'ta hareket
+    // miktarına bakılarak yapılır (kutu kendisi hiçbir zaman taşınmaz).
+    if (!wasPreSelected) {
+      setState(() => _selectedTextObjectId = resolvedText.id);
+    }
+    _isManipulatingTextObject = true;
+    _textPressActive = true;
+    _textDragId = resolvedText.id;
+    _textDragLast = pos;
+    _textDragDownPos = pos;
+    _textDragWasPreSelected = wasPreSelected;
+    return true;
+  }
+
+  bool _handleTextObjectPointerMove(
+    PointerEvent event,
+    model.InknoteModel activeNote,
+  ) {
+    if (!_textPressActive || _textDragId == null || _textDragLast == null) {
+      return false;
+    }
+    final kind = event.kind;
+    final isStylus =
+        kind == PointerDeviceKind.stylus ||
+        kind == PointerDeviceKind.invertedStylus;
+    if (!_isFingerLikePointer(kind) && !isStylus) return false;
+
+    // Kutu sabit: hiçbir sürükleme uygulanmaz, sadece pointerUp'ta dokunuşu
+    // bir kaydırmadan ayırt edebilmek için son konum takip edilir.
+    _textDragLast = event.localPosition;
+    return true;
+  }
+
+  bool _handleTextObjectPointerUp(
+    PointerEvent event,
+    model.InknoteModel activeNote,
+  ) {
+    if (!_textPressActive) return false;
+    final id = _textDragId;
+    final downPos = _textDragDownPos;
+    final lastPos = _textDragLast;
+    final wasPreSelected = _textDragWasPreSelected ?? false;
+
+    _isManipulatingTextObject = false;
+    _textPressActive = false;
+    _textDragId = null;
+    _textDragLast = null;
+    _textDragDownPos = null;
+    _textDragWasPreSelected = null;
+
+    if (id == null) return true;
+    final t = activeNote.texts.where((x) => x.id == id).firstOrNull;
+    if (t == null) return true;
+
+    const tapSlop = 6.0;
+    final wasTap =
+        downPos != null &&
+        lastPos != null &&
+        (lastPos - downPos).distance < tapSlop;
+
+    if (wasTap && wasPreSelected) {
+      // İkinci dokunuş: düzenleme moduna geç.
+      _commitAnyActiveEdit(activeNote);
+      setState(() {
+        _selectedTextObjectId = null;
+        _activeEditingTextId = t.id;
+        _setTextEditorValue(t.text, placeCaretAtEnd: true);
+      });
+      _focusTextNode();
+    } else {
+      setState(() {});
+    }
     return true;
   }
 
@@ -2035,13 +5805,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
           Offset(image.x + 24, image.y + 24),
         );
         if (pasted != null) {
-          setState(() {
-            activeNote.images.add(pasted);
-            _selectedImageId = pasted.id;
-            _isManipulatingImage = true;
-          });
-          ref.read(notesProvider.notifier).updateNote(activeNote);
-          widget.onImageSelected?.call(pasted);
+          _insertPastedImage(activeNote, pasted);
         }
         widget.onImageAction?.call(action, image);
         break;
@@ -2087,26 +5851,33 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
 
   /// Kırpma köşesi isabet testi. Canvas koordinatı → resim-yerel koordinat.
   /// Döndürülen Alignment: hangi köşeye dokunuldu (null = hiçbiri).
+  ///
+  /// ÖNEMLİ: Eskiden "8 tutamacın en yakını, 50px yarıçap içinde" bir
+  /// heuristik kullanılıyordu. Bu, paylaşılan geniş bir yarıçap içinde birden
+  /// fazla tutamacın yarışması anlamına geliyordu — özellikle dar/kısa kırpma
+  /// dikdörtgenlerinde (örn. minCrop=40'a yakın) komşu tutamaçların menzilleri
+  /// çakışıyor ve dokunulan tutamaç yerine YAKINDAKİ başka bir tutamaç
+  /// seçilebiliyordu (sağ kenar tutamacının güvenilmez çalışmasının kök
+  /// nedeni buydu). Bunun yerine, `ImageTransformHit.hitTest` (resim seçili
+  /// moddaki resize tutamaçları) ile AYNI desen kullanılır: her tutamaç
+  /// KENDİ sabit pozisyonunda, küçük ve çakışmayan bir kare hedefte, sırayla
+  /// test edilir — ilk eşleşen kazanır, komşu tutamaçlarla yarış yok.
   Alignment? _cropHitTest(model.ImageData img, Offset canvasPos) {
     if (_inPlaceCropRect == null) return null;
     final local = ImageTransformHit.toLocal(img, canvasPos);
-    const hitRadius = 50.0; // Geniş dokunma hedefi (parmak için ~10mm)
-
-    Alignment? nearest;
-    double nearestDist = hitRadius;
+    final rect = _inPlaceCropRect!;
+    const halfHit =
+        18.0; // minCrop=40 sınırında bile komşu tutamaçlarla çakışmaz.
 
     for (final align in _kCropHandles) {
-      final cx =
-          _inPlaceCropRect!.left + (align.x + 1) / 2 * _inPlaceCropRect!.width;
-      final cy =
-          _inPlaceCropRect!.top + (align.y + 1) / 2 * _inPlaceCropRect!.height;
-      final d = (local - Offset(cx, cy)).distance;
-      if (d < nearestDist) {
-        nearestDist = d;
-        nearest = align;
+      final hx = rect.left + (align.x + 1) / 2 * rect.width;
+      final hy = rect.top + (align.y + 1) / 2 * rect.height;
+      if ((local.dx - hx).abs() <= halfHit &&
+          (local.dy - hy).abs() <= halfHit) {
+        return align;
       }
     }
-    return nearest;
+    return null;
   }
 
   /// Pointer aşağı: hangi köşeye basıldığını belirle, sürüklemeye hazırla.
@@ -2226,6 +5997,12 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     }
 
     final cropRect = _inPlaceCropRect!;
+    final imageId = img.id;
+    final beforePath = img.path;
+    final beforeX = img.x;
+    final beforeY = img.y;
+    final beforeWidth = img.width;
+    final beforeHeight = img.height;
     setState(() {
       _cropImageId = null;
       _inPlaceCropRect = null;
@@ -2251,6 +6028,39 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
       img.height = cropRect.height;
       setState(() {});
       ref.read(notesProvider.notifier).updateNote(activeNote);
+
+      // Eski dosya kırpma sonrası da diskte kalır (cropImageFile her zaman
+      // yeni bir dosya yazar), bu yüzden undo sadece path/konum/boyutu geri
+      // almak yeterli — kayıp veri riski yok.
+      final afterPath = img.path;
+      final afterX = img.x;
+      final afterY = img.y;
+      final afterWidth = img.width;
+      final afterHeight = img.height;
+      ref
+          .read(canvasHistoryProvider.notifier)
+          .push(
+            UndoableAction(
+              undo: () => _applyImageCrop(
+                activeNote,
+                imageId,
+                beforePath,
+                beforeX,
+                beforeY,
+                beforeWidth,
+                beforeHeight,
+              ),
+              redo: () => _applyImageCrop(
+                activeNote,
+                imageId,
+                afterPath,
+                afterX,
+                afterY,
+                afterWidth,
+                afterHeight,
+              ),
+            ),
+          );
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(
@@ -2273,13 +6083,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
   void _pasteAtCanvasPos(Offset canvasPos, model.InknoteModel activeNote) {
     final pasted = ImageManipulationHelper.pasteImage(canvasPos);
     if (pasted == null) return;
-    setState(() {
-      activeNote.images.add(pasted);
-      _selectedImageId = pasted.id;
-      _isManipulatingImage = true;
-    });
-    ref.read(notesProvider.notifier).updateNote(activeNote);
-    widget.onImageSelected?.call(pasted);
+    _insertPastedImage(activeNote, pasted);
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -2302,12 +6106,85 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
   }
 
   void _removeImage(model.ImageData image, model.InknoteModel activeNote) {
+    _deleteImageById(activeNote, image);
+    ref
+        .read(canvasHistoryProvider.notifier)
+        .push(
+          UndoableAction(
+            undo: () => _addImage(activeNote, image),
+            redo: () => _deleteImageById(activeNote, image),
+          ),
+        );
+  }
+
+  /// Yapıştırılan yeni bir görseli nota ekler, seçili hâle getirir ve
+  /// undo/redo'ya kaydeder. `_pasteAtCanvasPos` ve menüdeki "Yapıştır"
+  /// aksiyonu aynı yolu paylaşır.
+  void _insertPastedImage(
+    model.InknoteModel activeNote,
+    model.ImageData pasted,
+  ) {
+    setState(() {
+      activeNote.images.add(pasted);
+      _selectedImageId = pasted.id;
+      _isManipulatingImage = true;
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+    widget.onImageSelected?.call(pasted);
+    ref
+        .read(canvasHistoryProvider.notifier)
+        .push(
+          UndoableAction(
+            undo: () => _deleteImageById(activeNote, pasted),
+            redo: () => _addImage(activeNote, pasted),
+          ),
+        );
+  }
+
+  void _addImage(model.InknoteModel activeNote, model.ImageData image) {
+    if (!mounted) return;
+    setState(() {
+      if (!activeNote.images.any((i) => i.id == image.id)) {
+        activeNote.images.add(image);
+      }
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+  }
+
+  void _applyImageCrop(
+    model.InknoteModel activeNote,
+    String imageId,
+    String path,
+    double x,
+    double y,
+    double width,
+    double height,
+  ) {
+    if (!mounted) return;
+    final img = activeNote.images.where((i) => i.id == imageId).firstOrNull;
+    if (img == null) return;
+    setState(() {
+      img.path = path;
+      img.x = x;
+      img.y = y;
+      img.width = width;
+      img.height = height;
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+  }
+
+  void _deleteImageById(model.InknoteModel activeNote, model.ImageData image) {
+    if (!mounted) return;
     setState(() {
       activeNote.images.removeWhere((i) => i.id == image.id);
       if (_selectedImageId == image.id) {
         _selectedImageId = null;
         _isManipulatingImage = false;
       }
+      activeNote.updatedAt = DateTime.now();
     });
     ref.read(notesProvider.notifier).updateNote(activeNote);
     widget.onImageSelected?.call(null);
@@ -2366,22 +6243,11 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
         color: finalStrokeColor,
         strokeWidth: strokeSize,
       );
-      _lastRecordedPoint = Offset(clampedX, clampedY); // Noktaları filtrelemek için sıfırla
-      // Clear redo history when new stroke starts
-      _undoHistory.clear();
     });
   }
 
   void _onPointerMove(PointerEvent event, model.InknoteModel activeNote) {
-    if (_multiTouchGesture) return;
-    if (_currentStroke == null) return;
-
-    // Pointer event throttling: 8ms başına bir kez işle (120 FPS desteği)
-    final now = DateTime.now().millisecondsSinceEpoch;
-    if (now - _lastProcessedPointerMoveTime < _pointerMoveThrottleMs) {
-      return; // Çok erken event, atla
-    }
-    _lastProcessedPointerMoveTime = now;
+    if (_multiTouchGesture || _currentStroke == null) return;
 
     final RenderBox? renderBox =
         _canvasKey.currentContext?.findRenderObject() as RenderBox?;
@@ -2391,23 +6257,16 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
     final clampedX = offset.dx;
     final clampedY = offset.dy;
 
-    // PDF arka planını yeniden render etmemek için:
-    // _currentStroke verisini güncelle ama setState ÇAĞIRMA.
-    // Sadece çizim katmanını tetikleyen ValueNotifier'ı güncelle.
+    // S Pen/mouse donanımları aynı fiziksel hareket için çok fazla pointer event
+    // üretebilir. Piksel altı tekrarları stroke'a eklemeyerek point sayısını düşür.
+    final last = _currentStroke!.points.last;
+    final dx = clampedX - last.x;
+    final dy = clampedY - last.y;
+    if ((dx * dx + dy * dy) < 0.75) return;
 
-    // Punto filtreleme: çok yakın noktaları atla (Catmull-Rom smoothing zaten yapılıyor)
-    final currentPoint = Offset(clampedX, clampedY);
-    if (_lastRecordedPoint != null) {
-      final distance = (currentPoint - _lastRecordedPoint!).distance;
-      if (distance < _minPointDistance) {
-        return; // Çok yakın nokta, atla
-      }
-    }
-
-    _lastRecordedPoint = currentPoint;
     _currentStroke!.points.add(model.Point(clampedX, clampedY));
     _currentStroke!.pressure.add(pressure);
-    _strokeUpdateNotifier.value++; // Sadece çizim layer'ını tetikle
+    _strokeRepaintTick.value++;
   }
 
   void _onPointerUp(PointerEvent event, model.InknoteModel activeNote) {
@@ -2423,14 +6282,50 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
       return;
     }
 
+    final completedStroke = _currentStroke!;
     setState(() {
-      activeNote.strokes.add(_currentStroke!);
+      activeNote.strokes.add(completedStroke);
       activeNote.updatedAt = DateTime.now();
       _currentStroke = null;
       _isBarrelEraserActive = false; // Reset barrel flag
       _isDrawing = false;
     });
 
+    _addStrokeToDrawingCache(completedStroke);
+    _strokeRepaintTick.value++;
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+
+    // Silgi de (transparan renkli) normal bir Stroke olarak eklendiğinden
+    // bu tek action, çizim VE silme için ortak undo/redo yolu sağlar.
+    ref
+        .read(canvasHistoryProvider.notifier)
+        .push(
+          UndoableAction(
+            undo: () => _removeLastStroke(activeNote, completedStroke),
+            redo: () => _restoreStroke(activeNote, completedStroke),
+          ),
+        );
+  }
+
+  void _removeLastStroke(model.InknoteModel activeNote, model.Stroke stroke) {
+    if (!mounted) return;
+    setState(() {
+      activeNote.strokes.remove(stroke);
+      activeNote.updatedAt = DateTime.now();
+    });
+    _removeStrokeFromDrawingCache(stroke);
+    _strokeRepaintTick.value++;
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+  }
+
+  void _restoreStroke(model.InknoteModel activeNote, model.Stroke stroke) {
+    if (!mounted) return;
+    setState(() {
+      activeNote.strokes.add(stroke);
+      activeNote.updatedAt = DateTime.now();
+    });
+    _addStrokeToDrawingCache(stroke);
+    _strokeRepaintTick.value++;
     ref.read(notesProvider.notifier).updateNote(activeNote);
   }
 
@@ -2458,6 +6353,212 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget> {
   }
 }
 
+class CachedDrawingPainter extends CustomPainter {
+  final Map<int, ui.Picture> pagePictures;
+  final int pageCount;
+  final List<model.Stroke> strokes;
+  final model.Stroke? currentStroke;
+  final Color backgroundColor;
+  final bool hasPdf;
+  final TransformationController transformationController;
+  final Size viewportSize;
+
+  CachedDrawingPainter({
+    required this.pagePictures,
+    required this.pageCount,
+    required this.strokes,
+    required this.currentStroke,
+    required this.backgroundColor,
+    required this.hasPdf,
+    required this.transformationController,
+    required this.viewportSize,
+    super.repaint,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final visible = _calculateVisiblePages(size);
+    final bool currentIsEraser = currentStroke?.color == '#00000000';
+
+    if (!currentIsEraser) {
+      for (int page = visible.$1; page <= visible.$2; page++) {
+        _drawPagePicture(canvas, pagePictures[page], page);
+      }
+
+      if (currentStroke != null) {
+        _drawStrokeOnCanvas(canvas, currentStroke!, backgroundColor, hasPdf);
+      }
+      return;
+    }
+
+    // Silgi yalnızca dokunulan sayfa(lar) için offscreen layer açar. Önceki
+    // sürümde bütün çok-sayfalı canvas için saveLayer açıldığı için büyük
+    // PDF'lerde GPU/RAM maliyeti çok yükseliyordu. saveLayer'a verilen bounds
+    // sadece bir performans ipucu değildir: Impeller'da offscreen buffer'ı o
+    // boyutta ayırır, dolayısıyla bounds'u imleç etrafında küçük tutmak
+    // sayfanın geri kalanının o karede hiç çizilmemesine (anlık kaybolmasına)
+    // yol açıyordu. Bounds'u dokunulan sayfanın TAMAMI olacak şekilde
+    // kullanmak bu kaybı engeller; performans kazancı yine de korunur çünkü
+    // sadece silginin dokunduğu sayfa(lar) layer kullanır, diğerleri direkt
+    // çizilir.
+    final eraserBounds = _strokeBounds(currentStroke!, size);
+    final int eraserFirstPage = math.max(
+      0,
+      (eraserBounds.top / 1131.0).floor(),
+    );
+    final int eraserLastPage = math.min(
+      pageCount - 1,
+      (eraserBounds.bottom / 1131.0).floor(),
+    );
+
+    for (int page = visible.$1; page <= visible.$2; page++) {
+      final picture = pagePictures[page];
+      if (picture == null) continue;
+
+      if (page < eraserFirstPage || page > eraserLastPage) {
+        _drawPagePicture(canvas, picture, page);
+        continue;
+      }
+
+      final pageRect = Rect.fromLTWH(0, page * 1131.0, size.width, 1131.0);
+
+      canvas.saveLayer(pageRect, Paint());
+      _drawPagePicture(canvas, picture, page);
+      _drawStrokeOnCanvas(canvas, currentStroke!, backgroundColor, hasPdf);
+      canvas.restore();
+    }
+  }
+
+  void _drawPagePicture(Canvas canvas, ui.Picture? picture, int page) {
+    if (picture == null) return;
+    canvas.save();
+    canvas.translate(0, page * 1131.0);
+    canvas.drawPicture(picture);
+    canvas.restore();
+  }
+
+  Rect _strokeBounds(model.Stroke stroke, Size size) {
+    if (stroke.points.isEmpty) return Rect.zero;
+    double minX = stroke.points.first.x;
+    double maxX = stroke.points.first.x;
+    double minY = stroke.points.first.y;
+    double maxY = stroke.points.first.y;
+    for (final point in stroke.points.skip(1)) {
+      minX = math.min(minX, point.x);
+      maxX = math.max(maxX, point.x);
+      minY = math.min(minY, point.y);
+      maxY = math.max(maxY, point.y);
+    }
+    final double pad = math.max(4.0, stroke.strokeWidth * 2.0);
+    return Rect.fromLTRB(
+      math.max(0.0, minX - pad),
+      math.max(0.0, minY - pad),
+      math.min(size.width, maxX + pad),
+      math.min(size.height, maxY + pad),
+    );
+  }
+
+  (int, int) _calculateVisiblePages(Size size) {
+    if (pageCount <= 0) return (0, -1);
+
+    final matrix = transformationController.value;
+    final double scale = matrix.entry(0, 0).abs() > 0
+        ? matrix.entry(0, 0).abs()
+        : 1.0;
+    final double tx = matrix.entry(0, 3);
+    final double ty = matrix.entry(1, 3);
+    final double viewportTop = (-ty / scale).clamp(0.0, double.infinity);
+    final double viewportBottom = ((-ty + viewportSize.height) / scale).clamp(
+      viewportTop,
+      double.infinity,
+    );
+
+    int first = (viewportTop / 1131.0).floor();
+    int last = ((viewportBottom - 0.001) / 1131.0).floor();
+    first = math.max(0, math.min(pageCount - 1, first));
+    last = math.max(first, math.min(pageCount - 1, last));
+
+    // Bir sayfalık prefetch: scrolling sırasında bir sonraki sayfa zaten
+    // picture cache'te hazır olabilir.
+    first = math.max(0, first - 1);
+    last = math.min(pageCount - 1, last + 1);
+    return (first, last);
+  }
+
+  @override
+  bool shouldRepaint(covariant CachedDrawingPainter oldDelegate) {
+    return !identical(oldDelegate.pagePictures, pagePictures) ||
+        !identical(oldDelegate.strokes, strokes) ||
+        !identical(oldDelegate.currentStroke, currentStroke) ||
+        oldDelegate.pageCount != pageCount ||
+        oldDelegate.backgroundColor != backgroundColor ||
+        oldDelegate.hasPdf != hasPdf ||
+        oldDelegate.viewportSize != viewportSize;
+  }
+}
+
+void _drawStrokeOnCanvas(
+  Canvas canvas,
+  model.Stroke strokeData,
+  Color backgroundColor,
+  bool hasPdf,
+) {
+  if (strokeData.points.isEmpty) return;
+
+  final points = <PointVector>[
+    for (int i = 0; i < strokeData.points.length; i++)
+      PointVector(
+        strokeData.points[i].x,
+        strokeData.points[i].y,
+        i < strokeData.pressure.length ? strokeData.pressure[i] : 1.0,
+      ),
+  ];
+
+  final stroke = getStroke(
+    points,
+    options: StrokeOptions(
+      size: strokeData.strokeWidth,
+      thinning: 0.7,
+      smoothing: 0.5,
+      streamline: 0.5,
+      simulatePressure: false,
+    ),
+  );
+  if (stroke.isEmpty) return;
+
+  final path = Path()..moveTo(stroke.first.dx, stroke.first.dy);
+  for (int i = 1; i < stroke.length - 1; ++i) {
+    final p0 = stroke[i];
+    final p1 = stroke[i + 1];
+    path.quadraticBezierTo(
+      p0.dx,
+      p0.dy,
+      (p0.dx + p1.dx) / 2,
+      (p0.dy + p1.dy) / 2,
+    );
+  }
+
+  Color finalColor = Colors.black;
+  if (strokeData.color.startsWith('#')) {
+    finalColor = Color(int.parse(strokeData.color.substring(1), radix: 16));
+  }
+
+  if (!hasPdf &&
+      backgroundColor == Colors.black &&
+      finalColor == Colors.black) {
+    finalColor = Colors.white;
+  }
+
+  final paint = Paint()
+    ..color = finalColor
+    ..style = PaintingStyle.fill;
+  if (strokeData.color == '#00000000') {
+    paint.blendMode = BlendMode.clear;
+  }
+
+  canvas.drawPath(path, paint);
+}
+
 class StrokePainter extends CustomPainter {
   final List<model.Stroke> strokes;
   final List<model.TextData>? texts;
@@ -2468,11 +6569,6 @@ class StrokePainter extends CustomPainter {
   /// Küçük resim (thumbnail) modunda metnin görünür boyutu için çarpan.
   /// Canvas: 1.0 (model değeri kullanılır). Thumbnail: 3.0 (canvas ile eşleşir).
   final double textScale;
-
-  // Önceki durum: smart repaint için stroke sayısı ve currentStroke referansını sakla
-  int _lastStrokeCount = 0;
-  model.Stroke? _lastCurrentStroke;
-  List<model.TextData>? _lastTexts;
 
   StrokePainter({
     required this.strokes,
@@ -2485,13 +6581,8 @@ class StrokePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    // Sadece silgi varsa saveLayer kullan (masraflı bir operasyon)
-    final hasEraser = strokes.any((s) => s.color == '#00000000') ||
-        (currentStroke != null && currentStroke!.color == '#00000000');
-
-    if (hasEraser) {
-      canvas.saveLayer(Rect.fromLTWH(0, 0, size.width, size.height), Paint());
-    }
+    // We must use a saveLayer if we have erasers, so they erase only drawings and not the background grid.
+    canvas.saveLayer(Rect.fromLTWH(0, 0, size.width, size.height), Paint());
 
     for (final stroke in strokes) {
       _paintStroke(canvas, stroke);
@@ -2507,9 +6598,7 @@ class StrokePainter extends CustomPainter {
       }
     }
 
-    if (hasEraser) {
-      canvas.restore();
-    }
+    canvas.restore();
   }
 
   void _paintText(Canvas canvas, model.TextData textData) {
@@ -2525,7 +6614,7 @@ class StrokePainter extends CustomPainter {
     final textSpan = TextSpan(
       text: textData.text,
       style: TextStyle(
-        fontFamily: 'Calibri',
+        fontFamily: kNoteFontFamily,
         fontWeight: textData.isBold ? FontWeight.bold : FontWeight.normal,
         // textScale=1.0 → canvas render (model boyutu).
         // textScale=3.0 → thumbnail render (canvas ile eşdeğer görsel boyut).
@@ -2539,13 +6628,11 @@ class StrokePainter extends CustomPainter {
       textDirection: TextDirection.ltr,
     );
 
-    // maxWidth: tuvale bağlı — thumbnail'de 280, canvas'ta 800
-    // _paintText size parametresini almıyor; sabit 800 yerine yeterince büyük değer
-    // (metni gereksiz yerde sarmadan sarar). FittedBox zaten sınırın dışını kırpar.
-    textPainter.layout(
-      maxWidth: 800 - textData.x - 16 > 0 ? 800 - textData.x - 16 : 800,
-    );
-    textPainter.paint(canvas, Offset(textData.x, textData.y));
+    // maxWidth: metin kutuları artık sabit [_kTextBoxWidth] genişliğinde —
+    // kullanıcı tarafından yeniden boyutlandırılamaz. (textScale sadece
+    // fontSize'a uygulanır, konum/genişlik model uzayında kalır — bkz. yukarı.)
+    textPainter.layout(maxWidth: _kTextBoxWidth);
+    textPainter.paint(canvas, Offset(_kPageContentLeft, textData.y));
   }
 
   void _paintStroke(Canvas canvas, model.Stroke strokeData) {
@@ -2563,17 +6650,13 @@ class StrokePainter extends CustomPainter {
       );
     }
 
-    // Optimize stroke smoothing for performance:
-    // - thinning: 0.7 → point pressure variation for realistic pens
-    // - smoothing: 0.6 → better curve quality with fewer points
-    // - streamline: 0.65 → aggressive point reduction without losing quality
     final stroke = getStroke(
       points,
       options: StrokeOptions(
         size: strokeData.strokeWidth,
         thinning: 0.7,
-        smoothing: 0.6, // Slightly increased for smoother curves
-        streamline: 0.65, // More aggressive streamline for fewer points
+        smoothing: 0.5,
+        streamline: 0.5,
         simulatePressure:
             false, // Turn off simulation, rely on actual pressure from stylus
       ),
@@ -2619,31 +6702,7 @@ class StrokePainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant StrokePainter oldDelegate) {
-    // Stroke sayısı değişti mi?
-    if (strokes.length != oldDelegate.strokes.length) return true;
-
-    // Çizim halı gelişti mi (yeni noktalar eklendi)?
-    // currentStroke referansı değişmişse veya içeriği değişmişse repaint et.
-    if (currentStroke != oldDelegate.currentStroke) return true;
-    if (currentStroke != null &&
-        oldDelegate.currentStroke != null &&
-        currentStroke!.points.length != oldDelegate.currentStroke!.points.length) {
-      return true;
-    }
-
-    // Metin eklenmiş/silinmiş/değişmiş mi?
-    if (texts?.length != oldDelegate.texts?.length) return true;
-
-    // Arka plan rengi değişti mi?
-    if (backgroundColor != oldDelegate.backgroundColor) return true;
-
-    // PDF durumu değişti mi?
-    if (hasPdf != oldDelegate.hasPdf) return true;
-
-    // Hiçbir şey değişmedi → repaint'e gerek yok
-    return false;
-  }
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => true;
 }
 
 // Background Grid Painter

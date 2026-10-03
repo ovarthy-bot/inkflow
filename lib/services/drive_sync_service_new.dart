@@ -128,7 +128,18 @@ class DriveSyncService {
 
     if (_httpClient != null) {
       _driveApi = drive.DriveApi(_httpClient!);
-      await _initializeFolder();
+      try {
+        await _initializeFolder();
+      } catch (e) {
+        if (e.toString().contains('invalid_grant')) {
+          await signOut();
+          if (!silent) {
+            throw Exception('Oturum süresi dolmuş. Lütfen tekrar Cloud Sync tuşuna basarak giriş yapın.');
+          }
+          return;
+        }
+        rethrow;
+      }
     }
   }
 
@@ -318,8 +329,14 @@ class DriveSyncService {
 
   /// Senkronizasyon Döngüsü
   Future<void> syncNotes(List<InknoteModel> localNotes) async {
-    if (_driveApi == null || _appFolderId == null) {
+    if (_driveApi == null) {
       throw Exception("Lütfen önce Google Drive'a giriş yapın.");
+    }
+    if (_appFolderId == null) {
+      await _initializeFolder();
+      if (_appFolderId == null) {
+        throw Exception("Drive klasörü bulunamadı. Lütfen internet bağlantınızı kontrol edip tekrar deneyin.");
+      }
     }
 
     await _loadMetadata();
