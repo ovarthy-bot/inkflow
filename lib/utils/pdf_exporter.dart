@@ -1,9 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 
 import 'dart:io';
-import 'dart:typed_data';
 import 'package:share_plus/share_plus.dart';
 import 'package:path_provider/path_provider.dart';
 import '../data/models/inknote_model.dart' as model;
@@ -64,11 +64,25 @@ class InknoteModelPdfExporter {
     }
   }
 
+  /// `pw` paketinin varsayılan fontu Helvetica'dır (WinAnsi kodlaması) ve
+  /// ş, ğ, ı, İ gibi Türkçe harfleri içermez; bunlar kutu olarak çıkıyordu.
+  /// Bu yüzden uygulamaya gömülü Carlito (Calibri ile metrik uyumlu, Türkçe
+  /// karakterleri içeren) fontu dokümanın temasına bağlanır.
+  static Future<pw.ThemeData> _buildPdfTheme() async {
+    final regular = pw.Font.ttf(
+      await rootBundle.load('assets/fonts/Carlito-Regular.ttf'),
+    );
+    final bold = pw.Font.ttf(
+      await rootBundle.load('assets/fonts/Carlito-Bold.ttf'),
+    );
+    return pw.ThemeData.withFont(base: regular, bold: bold);
+  }
+
   static Future<Uint8List> generatePdfBytes(
     model.InknoteModel note, {
     bool showPageNumbers = true,
   }) async {
-    final pdf = pw.Document();
+    final pdf = pw.Document(theme: await _buildPdfTheme());
 
     // A4 dimensions at 72 dpi: roughly 595 x 842
     // We used 800 x 1131 in Flutter. Scale factor:

@@ -53,14 +53,14 @@ class TranscriptionService {
     }
 
     try {
-      final modelFile = File(await _controller.getPath(_model));
-      if (!await modelFile.exists()) {
+      final modelPath = await _controller.getPath(_model);
+      if (!await File(modelPath).exists()) {
         onPhase?.call(TranscriptionPhase.downloadingModel);
-        await _controller.downloadModel(_model);
+        await _downloadModel(modelPath);
       }
     } catch (e) {
       throw TranscriptionException(
-        'Model indirilemedi. İnternet bağlantınızı kontrol edip tekrar deneyin.',
+        'Model indirilemedi. İnternet bağlantınızı kontrol edip tekrar deneyin. ($e)',
         retryable: true,
       );
     }
@@ -97,6 +97,42 @@ class TranscriptionService {
         'Transkripsiyon başarısız oldu: $e',
         retryable: true,
       );
+    }
+  }
+
+  /// Modeli `.part` geçici dosyasına indirir, tamamlanınca asıl yola taşır.
+  /// whisper_ggml_plus'ın indiricisi HTTP durum kodunu denetlemez ve tüm
+  /// dosyayı belleğe alıp yazar; hata durumunda yarım veya hata sayfası
+  /// içeren bir model dosyası kalıp sonraki denemeleri bozabilir.
+  Future<void> _downloadModel(String modelPath) async {
+    final partFile = File('$modelPath.part');
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 30);
+    try {
+      final request = await client.getUrl(_model.modelUri);
+      final response =
+          await request.close().timeout(const Duration(seconds: 60));
+      if (response.statusCode != HttpStatus.ok) {
+        await response.drain<void>();
+        throw HttpException(
+          'HTTP ${response.statusCode}',
+          uri: _model.modelUri,
+        );
+      }
+      // Veri akışı sessizce kesilirse sonsuza kadar beklemesin.
+      await response
+          .timeout(const Duration(seconds: 60))
+          .pipe(partFile.openWrite());
+      await partFile.rename(modelPath);
+    } catch (e) {
+      try {
+        await partFile.delete();
+      } on FileSystemException {
+        // Kısmi dosya hiç oluşmadıysa silinecek bir şey yok.
+      }
+      rethrow;
+    } finally {
+      client.close();
     }
   }
 }
