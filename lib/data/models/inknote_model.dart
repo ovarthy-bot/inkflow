@@ -14,6 +14,9 @@ class InknoteModel {
   bool isDeleted;
   DateTime? deletedAt;
   String? pdfPath;
+  /// S Pen hızlı notu (QuickMemoScreen ile oluşturulan not). Not listesindeki
+  /// "Quick Memo" filtresi bu alana göre çalışır.
+  bool isQuickMemo;
 
   String? _imagePath;
   String? get imagePath => images.isNotEmpty ? images.first.path : _imagePath;
@@ -41,6 +44,7 @@ class InknoteModel {
     this.pdfPath,
     this._imagePath,
     this.pageCount = 1,
+    this.isQuickMemo = false,
   }) : tags = tags ?? [],
        strokes = strokes ?? [],
        texts = texts ?? [],
@@ -78,6 +82,7 @@ class InknoteModel {
     'pdfPath': pdfPath,
     'imagePath': imagePath,
     'pageCount': pageCount,
+    'isQuickMemo': isQuickMemo,
   };
 
   factory InknoteModel.fromJson(Map<String, dynamic> json) {
@@ -125,6 +130,12 @@ class InknoteModel {
       pdfPath: json['pdfPath'],
       imagePath: json['imagePath'],
       pageCount: json['pageCount'] ?? 1,
+      // Bayrak eklenmeden önce kaydedilmiş hızlı notlar için başlık ön ekinden
+      // çıkarım yapılır (QuickMemoScreen başlığı 'Quick Memo - ...' biçimindedir).
+      isQuickMemo:
+          json['isQuickMemo'] ??
+          ((json['pdfPath'] == null) &&
+              ((json['title'] as String?) ?? '').startsWith('Quick Memo - ')),
     );
 
     // Migrate existing single imagePath to images list if it exists and list is empty

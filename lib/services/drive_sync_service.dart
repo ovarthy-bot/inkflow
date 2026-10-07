@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:crypto/crypto.dart';
-import 'package:flutter/foundation.dart' show debugPrint;
+import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:googleapis/drive/v3.dart' as drive;
 import 'package:googleapis_auth/auth_io.dart';
@@ -81,6 +81,13 @@ class _SyncMeta {
   /// Drive'a gönderilmesi gereken (yerelde değişmiş) notlar.
   Set<String> dirty = {};
 
+  /// Drive'daki etiket dosyasının (tags.json) id'si ve son eşitlenen MD5'i.
+  String? tagsFileId;
+  String? tagsMd5;
+
+  /// Etiketler yerelde değişti ve Drive'a gönderilmesi gerekiyor.
+  bool tagsDirty = false;
+
   /// Drive'dan silinmesi gereken notlar (noteId -> asset adları).
   Map<String, List<String>> pendingDeletions = {};
 
@@ -95,6 +102,9 @@ class _SyncMeta {
     'assetFileIds': assetFileIds,
     'dirty': dirty.toList(),
     'pendingDeletions': pendingDeletions,
+    'tagsFileId': tagsFileId,
+    'tagsMd5': tagsMd5,
+    'tagsDirty': tagsDirty,
   };
 
   static _SyncMeta fromJson(Map<String, dynamic> json) {
@@ -119,6 +129,9 @@ class _SyncMeta {
           );
         });
       }
+      meta.tagsFileId = json['tagsFileId'] as String?;
+      meta.tagsMd5 = json['tagsMd5'] as String?;
+      meta.tagsDirty = (json['tagsDirty'] as bool?) ?? false;
     } else {
       // v1: { syncedFiles: ["123.inknote"], pendingDeletions: ["123"] }
       final synced = (json['syncedFiles'] as List?) ?? const [];
@@ -174,10 +187,13 @@ class DriveSyncService {
   static const String _folderName = 'Inkflow Notes';
   static const String _noteExt = '.inknote';
   static const String _assetPrefix = 'asset_';
-  static const List<String> _scopes = [
-    drive.DriveApi.driveAppdataScope,
-    drive.DriveApi.driveFileScope,
-  ];
+  /// Etiket tanımlarının (TagsNotifier) tek dosyada tutulduğu Drive dosyası.
+  static const String _tagsFileName = 'tags.json';
+  /// Tam Drive kapsamı. Windows (masaüstü) ve Android farklı OAuth istemcileri
+  /// kullanıyor; `drive.file` yalnızca OLUŞTURAN istemcinin dosyalarını açar. Bu
+  /// yüzden her platform kendi "Inkflow Notes" klasörünü oluşturup diğerinin
+  /// notlarını/etiketlerini hiç görmüyordu.
+  static const List<String> _scopes = [drive.DriveApi.driveScope];
 
   http.Client? _httpClient;
   drive.DriveApi? _driveApi;
@@ -200,6 +216,28 @@ class DriveSyncService {
 
   final Set<String> _changedAcc = {};
   final Set<String> _removedAcc = {};
+
+  /// Testlerde gerçek Google girişi olmadan Drive API'sini ve klasörü verir.
+  @visibleForTesting
+  void useDriveForTesting(drive.DriveApi api, String folderId) {
+    _driveApi = api;
+    _appFolderId = folderId;
+  }
+
+  /// Etiket senkronu köprüsü (TagsNotifier [attachTagSync] ile bağlar).
+  Map<String, dynamic> Function()? _readLocalTags;
+  Future<Map<String, dynamic>> Function(Map<String, dynamic> remote)?
+  _mergeRemoteTags;
+
+  /// Uzaktaki etiket dosyası değişmiş olabilir; sonraki turda okunmalı.
+  bool _tagsRemoteMaybeChanged = false;
+
+  /// Uzaktaki etiket dosyasının bildirilen MD5'i (listeleme / değişiklik akışından).
+  String? _tagsRemoteMd5;
+
+  /// Etiketlerde her yerel değişiklikte artar; yükleme sırasında yapılan
+  /// değişiklikler "dirty" işaretinin yanlışlıkla silinmesini önler.
+  int _tagsDirtyStamp = 0;
 
   bool get isSignedIn => _httpClient != null;
 
@@ -302,8 +340,29 @@ class DriveSyncService {
     return await tokenFile.exists();
   }
 
+  /// Kapsam sürümü işaret dosyasında tutulur. Eski kapsamla (drive.file) alınmış
+  /// oturum yeni kapsamı taşımaz; bu yüzden sürüm değiştiğinde oturum bir kez
+  /// kapatılır ve kullanıcı Cloud Sync ile yeniden giriş yapar. Yerel notlar ve
+  /// etiketler silinmez; meta sıfırlandığı için tam eşitleme yerel veriyi Drive
+  /// klasörüne yükler.
+  static const String _authScopeVersion = 'drive-full-v1';
+  static const String _authScopeMarkerName = 'drive_auth_scope.txt';
+
+  Future<void> _migrateAuthScopeIfNeeded() async {
+    final appDir = await getApplicationDocumentsDirectory();
+    final marker = File(p.join(appDir.path, _authScopeMarkerName));
+    if (await marker.exists() &&
+        (await marker.readAsString()) == _authScopeVersion) {
+      return;
+    }
+    await signOut();
+    await marker.writeAsString(_authScopeVersion);
+  }
+
   Future<void> signIn({bool silent = false}) async {
     if (isSignedIn) return;
+
+    await _migrateAuthScopeIfNeeded();
 
     if (silent && !(await hasStoredToken)) {
       // Don't pop up browser if silent and no token is saved
@@ -669,6 +728,36 @@ class DriveSyncService {
     }
   }
 
+  /// Etiket kayıtları yerelde değişti; bir sonraki senkronizasyonda Drive'a
+  /// gönderilir. Oturum açık değilse değişiklik saklanır.
+  Future<void> markTagsDirty() async {
+    await _loadMeta();
+    _tagsDirtyStamp++;
+    if (!_meta.tagsDirty) {
+      _meta.tagsDirty = true;
+      await _saveMeta();
+    }
+  }
+
+  /// Etiket kayıtlarını yerel durumla eşitlemek için bağlanır. [readLocal]
+  /// tüm kayıtların JSON'unu verir; [mergeRemote] uzak JSON'u yerele katıp
+  /// birleşimin JSON'unu döndürür. Bağlı değilken etiket senkronu atlanır.
+  void attachTagSync({
+    required Map<String, dynamic> Function() readLocal,
+    required Future<Map<String, dynamic>> Function(Map<String, dynamic> remote)
+    mergeRemote,
+  }) {
+    _readLocalTags = readLocal;
+    _mergeRemoteTags = mergeRemote;
+    // Bağlanır bağlanmaz uzak etiket dosyası bir kez okunup birleştirilir.
+    _tagsRemoteMaybeChanged = true;
+  }
+
+  void detachTagSync() {
+    _readLocalTags = null;
+    _mergeRemoteTags = null;
+  }
+
   /// Tek bir senkronizasyon turu: bekleyen silmeleri uygular, uzaktaki
   /// değişiklikleri alır, yerel değişiklikleri gönderir.
   ///
@@ -760,7 +849,9 @@ class DriveSyncService {
       }
     }
 
+    await _pullTags();
     final pushed = await _pushDirty();
+    await _pushTags();
     await _saveMeta();
 
     final result = SyncResult(
@@ -841,6 +932,13 @@ class DriveSyncService {
       final gone = change.removed == true || file?.trashed == true;
 
       if (gone) {
+        // Etiket dosyası silindiyse bir sonraki gönderimde yeniden oluşturulur.
+        if (fileId == _meta.tagsFileId) {
+          _meta.tagsFileId = null;
+          _tagsRemoteMd5 = null;
+          _tagsRemoteMaybeChanged = true;
+          continue;
+        }
         final assetName = _assetNameForFileId(fileId);
         if (assetName != null) {
           _meta.assetFileIds.remove(assetName);
@@ -853,7 +951,14 @@ class DriveSyncService {
       if (file == null) continue;
       if (!(file.parents ?? const <String>[]).contains(folderId)) continue;
       final name = file.name ?? '';
-      if (name.startsWith(_assetPrefix)) {
+      if (name == _tagsFileName) {
+        // Yalnızca kanonik etiket dosyası izlenir (ilk oluşturulan).
+        if (_meta.tagsFileId == null || _meta.tagsFileId == fileId) {
+          _meta.tagsFileId = fileId;
+          _tagsRemoteMd5 = file.md5Checksum;
+          _tagsRemoteMaybeChanged = true;
+        }
+      } else if (name.startsWith(_assetPrefix)) {
         final assetName = name.substring(_assetPrefix.length);
         _meta.assetFileIds[assetName] = fileId;
         newAssets.add(assetName);
@@ -1194,6 +1299,108 @@ class DriveSyncService {
     return pushed;
   }
 
+  // ------------------------------------------------------------------
+  // Etiket kayıtları (tags.json)
+  // ------------------------------------------------------------------
+
+  /// Uzaktaki etiket dosyasını okuyup yerelle birleştirir. Dosya içeriği
+  /// zaten bilinen içerikse (MD5 eşitse) indirme yapılmaz.
+  Future<void> _pullTags() async {
+    final merge = _mergeRemoteTags;
+    if (!_tagsRemoteMaybeChanged || merge == null) return;
+
+    final fileId = _meta.tagsFileId;
+    final remoteMd5 = _tagsRemoteMd5;
+    if (fileId == null || (remoteMd5 != null && remoteMd5 == _meta.tagsMd5)) {
+      _tagsRemoteMaybeChanged = false;
+      return;
+    }
+
+    final bytes = await _withRetry(() => _downloadBytes(fileId));
+    Map<String, dynamic> remote;
+    try {
+      remote = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+    } catch (e) {
+      // Bozuk uzak dosya: yerel etiketlere dokunulmaz, sonraki gönderimde
+      // yerel durum dosyanın üzerine yazılır.
+      debugPrint('Drive etiket dosyası okunamadı: $e');
+      _tagsRemoteMaybeChanged = false;
+      _meta.tagsDirty = true;
+      _tagsDirtyStamp++;
+      return;
+    }
+
+    final merged = await merge(remote);
+    _meta.tagsMd5 = md5.convert(bytes).toString();
+    _tagsRemoteMd5 = _meta.tagsMd5;
+    // Birleşim uzak dosyadan farklıysa (yerelde daha yeni kayıt varsa) geri gönderilir.
+    if (jsonEncode(merged) != jsonEncode(remote)) {
+      _meta.tagsDirty = true;
+      _tagsDirtyStamp++;
+    }
+    _tagsRemoteMaybeChanged = false;
+  }
+
+  /// Yerel etiket kayıtlarını Drive'a yükler. Yükleme sırasında yeni bir
+  /// yerel değişiklik olursa "dirty" kalır ve bir sonraki turda gönderilir.
+  Future<void> _pushTags() async {
+    final readLocal = _readLocalTags;
+    if (readLocal == null) return;
+
+    final stamp = _tagsDirtyStamp;
+    final localJson = readLocal();
+    final hasTags = ((localJson['tags'] as List?) ?? const []).isNotEmpty;
+    // Drive'da etiket dosyası yoksa ve yerelde etiket varsa ilk yükleme yapılır.
+    final needsUpload = _meta.tagsDirty || (_meta.tagsFileId == null && hasTags);
+    if (!needsUpload) return;
+
+    final bytes = utf8.encode(jsonEncode(localJson));
+    final res = await _withRetry(() => _uploadTagsFile(bytes));
+    if (res.id != null) _meta.tagsFileId = res.id;
+    _meta.tagsMd5 = res.md5Checksum ?? md5.convert(bytes).toString();
+    _tagsRemoteMd5 = _meta.tagsMd5;
+    if (_tagsDirtyStamp == stamp) _meta.tagsDirty = false;
+  }
+
+  Future<drive.File> _uploadTagsFile(List<int> bytes) async {
+    final existingId = _meta.tagsFileId;
+    if (existingId != null) {
+      try {
+        return await _api.files.update(
+          drive.File(),
+          existingId,
+          uploadMedia: drive.Media(Stream.value(bytes), bytes.length),
+          $fields: 'id,md5Checksum',
+        );
+      } on drive.DetailedApiRequestError catch (e) {
+        if (e.status != 404) rethrow;
+        // Uzakta silinmiş: aşağıda yeniden oluşturulur.
+        _meta.tagsFileId = null;
+      }
+    }
+
+    final meta = drive.File()
+      ..name = _tagsFileName
+      ..parents = [_appFolderId!];
+    return _api.files.create(
+      meta,
+      uploadMedia: drive.Media(Stream.value(bytes), bytes.length),
+      $fields: 'id,md5Checksum',
+    );
+  }
+
+  /// Küçük bir dosyayı (etiket kayıtları) bellekte indirir.
+  Future<List<int>> _downloadBytes(String fileId) async {
+    final media =
+        await _api.files.get(
+              fileId,
+              downloadOptions: drive.DownloadOptions.fullMedia,
+            )
+            as drive.Media;
+    final chunks = await media.stream.toList();
+    return [for (final chunk in chunks) ...chunk];
+  }
+
   Future<drive.File> _uploadNoteFile(String noteId, File file) {
     return _withRetry(() async {
       final length = await file.length();
@@ -1298,7 +1505,7 @@ class DriveSyncService {
           spaces: 'drive',
           pageSize: 1000,
           pageToken: currentPage,
-          $fields: 'nextPageToken,files(id,name,md5Checksum)',
+          $fields: 'nextPageToken,files(id,name,md5Checksum,createdTime)',
         ),
       );
       remote.addAll(res.files ?? const <drive.File>[]);
@@ -1326,6 +1533,20 @@ class DriveSyncService {
     _meta.noteFileIds = {
       for (final entry in remoteNotes.entries) entry.key: entry.value.id!,
     };
+
+    // Etiket dosyası: birden fazla varsa en eskisi kanonik kabul edilir; tüm
+    // cihazlar aynısını seçer. Etiket verisinin birleşimi TagsNotifier'dadır.
+    final tagsFiles = remote
+        .where((f) => f.name == _tagsFileName && f.id != null)
+        .toList()
+      ..sort(
+        (a, b) => (a.createdTime ?? DateTime(0)).compareTo(
+          b.createdTime ?? DateTime(0),
+        ),
+      );
+    _meta.tagsFileId = tagsFiles.isEmpty ? null : tagsFiles.first.id;
+    _tagsRemoteMd5 = tagsFiles.isEmpty ? null : tagsFiles.first.md5Checksum;
+    _tagsRemoteMaybeChanged = true;
 
     // 3. Yerel not dosyaları.
     final dir = await _notesDir();

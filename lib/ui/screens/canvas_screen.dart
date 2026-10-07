@@ -10,6 +10,7 @@ import '../../utils/text_selection_toolbar_helper.dart';
 import '../../data/models/inknote_model.dart' as model;
 import 'package:file_picker/file_picker.dart' as file_picker;
 import '../widgets/reminder_sheet.dart';
+import '../widgets/note_tag_sheet.dart';
 
 class CanvasScreen extends ConsumerStatefulWidget {
   final model.InknoteModel note;
@@ -226,6 +227,11 @@ class _CanvasScreenState extends ConsumerState<CanvasScreen> {
               ),
             ),
           ],
+        ),
+        IconButton(
+          icon: Icon(note.tags.isEmpty ? Icons.label_outline : Icons.label),
+          tooltip: 'Etiketle',
+          onPressed: () => showNoteTagSheet(context, note),
         ),
         IconButton(
           icon: Icon(

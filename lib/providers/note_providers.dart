@@ -180,6 +180,22 @@ class NotesNotifier extends Notifier<List<InknoteModel>> {
     _runOcrOnNote(note);
   }
 
+  /// Yalnızca etiketleri günceller. [updateNote]'tan farklı olarak OCR
+  /// yeniden çalıştırılmaz; etiket değişikliği metni etkilemez.
+  void updateTags(InknoteModel note, List<String> tagIds) {
+    note.tags = tagIds;
+    _scheduleSave(note);
+    ref.read(syncStateProvider.notifier).noteActivity();
+
+    final exists = state.any((n) => n.id == note.id);
+    state = exists
+        ? [
+            for (final n in state)
+              if (n.id == note.id) note else n,
+          ]
+        : [...state, note];
+  }
+
   Future<void> _runOcrOnNote(InknoteModel note) async {
     try {
       final ocrService = ref.read(ocrServiceProvider);

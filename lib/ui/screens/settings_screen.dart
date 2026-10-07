@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../providers/settings_provider.dart';
+import 'trash_screen.dart';
 
 class SettingsScreen extends ConsumerStatefulWidget {
   const SettingsScreen({super.key});
@@ -107,6 +108,20 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with WidgetsBin
     } catch (_) {}
   }
 
+  /// "İzin Ayarları" klasörünün alt başlığı: kontrol sürüyorsa bunu, aksi
+  /// halde verilmemiş izin sayısını gösterir.
+  String get _permissionSummary {
+    final states = [
+      _accessibilityGranted,
+      _notificationGranted,
+      _fullScreenIntentGranted,
+      _overlayGranted,
+    ];
+    if (states.any((g) => g == null)) return 'Kontrol ediliyor...';
+    final missing = states.where((g) => g != true).length;
+    return missing == 0 ? 'Tüm izinler verildi ✓' : '$missing izin verilmedi';
+  }
+
   @override
   Widget build(BuildContext context) {
     final settings = ref.watch(settingsProvider);
@@ -184,89 +199,96 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with WidgetsBin
           ),
           if (settings.autoLaunchOnSPenRemove) ...[
             const Divider(),
-            // Erişilebilirlik servisi: S Pen yuvaya takılınca ekranı güç tuşu
-            // gibi kapatmak için. (Device admin lockNow() yüz tanımayı bozduğu
-            // için kullanılmıyor.)
-            ListTile(
-              title: const Text('S Pen ekran kapatma izni'),
-              subtitle: Text(
-                _accessibilityGranted == null
-                    ? 'Kontrol ediliyor...'
-                    : _accessibilityGranted!
-                        ? 'Verildi ✓'
-                        : 'Gerekli — S Pen yuvaya takıldığında ekranı kapatmak için dokunun, '
-                            'Ayarlar > Erişilebilirlik > Yüklü uygulamalar > InkFlow\'u açın.',
-              ),
-              leading: Icon(
-                _accessibilityGranted == true ? Icons.check_circle : Icons.warning_amber_rounded,
-                color: _accessibilityGranted == true ? Colors.green : Colors.red,
-              ),
-              onTap: _accessibilityGranted == true ? null : _requestAccessibilityService,
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-              child: Text(
-                'Not: Ekran, S Pen yuvaya takıldığında SADECE memo (hızlı not) '
-                'ekranı aktifken kapatılır. Kapatma işlemi güç tuşuna basmakla '
-                'aynı yoldan yapıldığı için yüz tanıma ve parmak izi ile kilit '
-                'açma normal şekilde çalışmaya devam eder. Bu servis ekran '
-                'içeriğini okumaz ve hiçbir olayı dinlemez; yalnızca ekranı '
-                'kilitleme eylemini tetikler.',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
+            ExpansionTile(
+              leading: const Icon(Icons.folder_outlined),
+              title: const Text('İzin Ayarları'),
+              subtitle: Text(_permissionSummary),
+              children: [
+                // Erişilebilirlik servisi: S Pen yuvaya takılınca ekranı güç tuşu
+                // gibi kapatmak için. (Device admin lockNow() yüz tanımayı bozduğu
+                // için kullanılmıyor.)
+                ListTile(
+                  title: const Text('S Pen ekran kapatma izni'),
+                  subtitle: Text(
+                    _accessibilityGranted == null
+                        ? 'Kontrol ediliyor...'
+                        : _accessibilityGranted!
+                            ? 'Verildi ✓'
+                            : 'Gerekli — S Pen yuvaya takıldığında ekranı kapatmak için dokunun, '
+                                'Ayarlar > Erişilebilirlik > Yüklü uygulamalar > InkFlow\'u açın.',
+                  ),
+                  leading: Icon(
+                    _accessibilityGranted == true ? Icons.check_circle : Icons.warning_amber_rounded,
+                    color: _accessibilityGranted == true ? Colors.green : Colors.red,
+                  ),
+                  onTap: _accessibilityGranted == true ? null : _requestAccessibilityService,
                 ),
-              ),
-            ),
-            const Divider(),
-            // Bildirim izni
-            ListTile(
-              title: const Text('Bildirim İzni'),
-              subtitle: Text(
-                _notificationGranted == null
-                    ? 'Kontrol ediliyor...'
-                    : _notificationGranted!
-                        ? 'Verildi ✓'
-                        : 'Gerekli — S Pen ile arka planda açma için bildirim izni gereklidir. Vermek için dokunun.',
-              ),
-              leading: Icon(
-                _notificationGranted == true ? Icons.check_circle : Icons.warning_amber_rounded,
-                color: _notificationGranted == true ? Colors.green : Colors.red,
-              ),
-              onTap: _notificationGranted == true ? null : _requestNotificationPermission,
-            ),
-            const Divider(),
-            // Tam ekran bildirimi izni
-            ListTile(
-              title: const Text('Tam Ekran Bildirimi İzni'),
-              subtitle: Text(
-                _fullScreenIntentGranted == null
-                    ? 'Kontrol ediliyor...'
-                    : _fullScreenIntentGranted!
-                        ? 'Verildi ✓'
-                        : 'Gerekli — ekran kapalıyken S Pen ile memo açmak için gereklidir. Vermek için dokunun.',
-              ),
-              leading: Icon(
-                _fullScreenIntentGranted == true ? Icons.check_circle : Icons.warning_amber_rounded,
-                color: _fullScreenIntentGranted == true ? Colors.green : Colors.red,
-              ),
-              onTap: _fullScreenIntentGranted == true ? null : _requestFullScreenIntentPermission,
-            ),
-            const Divider(),
-            // Overlay izni
-            ListTile(
-              title: const Text('Diğer Uygulamaların Üzerinde Görüntüleme İzni'),
-              subtitle: Text(
-                _overlayGranted == null
-                    ? 'Kontrol ediliyor...'
-                    : _overlayGranted!
-                        ? 'Verildi ✓'
-                        : 'Önerilir — ek güvenilirlik sağlar. Vermek için dokunun.',
-              ),
-              leading: Icon(
-                _overlayGranted == true ? Icons.check_circle : Icons.warning_amber_rounded,
-                color: _overlayGranted == true ? Colors.green : Colors.orange,
-              ),
-              onTap: _overlayGranted == true ? null : _requestOverlayPermission,
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                  child: Text(
+                    'Not: Ekran, S Pen yuvaya takıldığında SADECE memo (hızlı not) '
+                    'ekranı aktifken kapatılır. Kapatma işlemi güç tuşuna basmakla '
+                    'aynı yoldan yapıldığı için yüz tanıma ve parmak izi ile kilit '
+                    'açma normal şekilde çalışmaya devam eder. Bu servis ekran '
+                    'içeriğini okumaz ve hiçbir olayı dinlemez; yalnızca ekranı '
+                    'kilitleme eylemini tetikler.',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+                const Divider(),
+                // Bildirim izni
+                ListTile(
+                  title: const Text('Bildirim İzni'),
+                  subtitle: Text(
+                    _notificationGranted == null
+                        ? 'Kontrol ediliyor...'
+                        : _notificationGranted!
+                            ? 'Verildi ✓'
+                            : 'Gerekli — S Pen ile arka planda açma için bildirim izni gereklidir. Vermek için dokunun.',
+                  ),
+                  leading: Icon(
+                    _notificationGranted == true ? Icons.check_circle : Icons.warning_amber_rounded,
+                    color: _notificationGranted == true ? Colors.green : Colors.red,
+                  ),
+                  onTap: _notificationGranted == true ? null : _requestNotificationPermission,
+                ),
+                const Divider(),
+                // Tam ekran bildirimi izni
+                ListTile(
+                  title: const Text('Tam Ekran Bildirimi İzni'),
+                  subtitle: Text(
+                    _fullScreenIntentGranted == null
+                        ? 'Kontrol ediliyor...'
+                        : _fullScreenIntentGranted!
+                            ? 'Verildi ✓'
+                            : 'Gerekli — ekran kapalıyken S Pen ile memo açmak için gereklidir. Vermek için dokunun.',
+                  ),
+                  leading: Icon(
+                    _fullScreenIntentGranted == true ? Icons.check_circle : Icons.warning_amber_rounded,
+                    color: _fullScreenIntentGranted == true ? Colors.green : Colors.red,
+                  ),
+                  onTap: _fullScreenIntentGranted == true ? null : _requestFullScreenIntentPermission,
+                ),
+                const Divider(),
+                // Overlay izni
+                ListTile(
+                  title: const Text('Diğer Uygulamaların Üzerinde Görüntüleme İzni'),
+                  subtitle: Text(
+                    _overlayGranted == null
+                        ? 'Kontrol ediliyor...'
+                        : _overlayGranted!
+                            ? 'Verildi ✓'
+                            : 'Önerilir — ek güvenilirlik sağlar. Vermek için dokunun.',
+                  ),
+                  leading: Icon(
+                    _overlayGranted == true ? Icons.check_circle : Icons.warning_amber_rounded,
+                    color: _overlayGranted == true ? Colors.green : Colors.orange,
+                  ),
+                  onTap: _overlayGranted == true ? null : _requestOverlayPermission,
+                ),
+              ],
             ),
           ],
           const Divider(),
@@ -283,6 +305,20 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with WidgetsBin
               notifier.updateVardiyaRaporuEnabled(value);
             },
             activeThumbColor: theme.colorScheme.primary,
+          ),
+          const Divider(),
+          // Çöp kutusu, not listesinin üst çubuğundan buraya taşındı.
+          ListTile(
+            leading: const Icon(Icons.delete_outline),
+            title: const Text('Çöp Kutusu'),
+            subtitle: const Text('Silinen notları geri yükle veya kalıcı olarak sil'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () {
+              Navigator.push(
+                context,
+                MaterialPageRoute(builder: (context) => const TrashScreen()),
+              );
+            },
           ),
         ],
         ),

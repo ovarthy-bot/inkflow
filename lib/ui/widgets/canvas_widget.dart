@@ -12,6 +12,7 @@ import '../../providers/settings_provider.dart';
 import '../../utils/turkish_upper_case_formatter.dart';
 import '../../providers/canvas_history_provider.dart';
 import '../../data/models/inknote_model.dart' as model;
+import '../../data/models/checklist_row_sync.dart';
 import 'package:pdfx/pdfx.dart';
 
 import 'package:flutter/gestures.dart';
@@ -169,6 +170,15 @@ const double _kChecklistDefaultWidth = 780.0; // Neredeyse tam sayfa genişliği
 /// yeniden boyutlandırılamaz.
 const double _kTextBoxWidth = _kChecklistDefaultWidth;
 
+/// Checklist bloğu sütunları: checkbox | metin (satır kırılabilir) | sil.
+/// Görüntü, düzenleyici ve ölçüm bu değerleri birlikte kullanır; blok tam sayfa
+/// genişliğindedir.
+const double _kChecklistBlockWidth = _kPdfCanvasPageWidth;
+const double _kChecklistCheckboxWidth = 44.0;
+const double _kChecklistDeleteWidth = 36.0;
+const double _kChecklistTextWidth =
+    _kChecklistBlockWidth - _kChecklistCheckboxWidth - _kChecklistDeleteWidth;
+
 // Text editor metrics are intentionally shared by measurement, rendering and
 // editing. Keeping these values in one place prevents the classic second-line
 // clipping caused by TextPainter/TextField using different line metrics.
@@ -247,12 +257,22 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
 
   // Checklist State — metin kutusuyla aynı "taze oluşturma / ekran-uzayında
   // düzenleme" desenini paylaşır (bkz. yukarıdaki _newlyCreatedTextId notu).
-  String? _activeEditingChecklistId; // Hangi blok
-  String? _activeEditingRowId; // Blok içindeki hangi satır
-  // Taze oluşturulan (blok içindeki ilk satır DA olabilir), henüz ilk kez
-  // içerik girilmemiş satırın id'si. Hangi tag'in iptal edileceği
-  // (_commitChecklistRowEdit'te) satır sayısına bakılarak belirlenir.
-  String? _newlyCreatedRowId;
+  // Düzenlenen blok. Bir checklist bloğu tek bir çok satırlı metin kutusu gibi
+  // düzenlenir: metin satır satır `rows` ile eşleşir (bkz.
+  // _syncChecklistRowsFromText). Satır başında Backspace bir önceki satıra
+  // birleştirir, Enter yeni satır açar.
+  String? _activeEditingChecklistId;
+  // Blok düzenleme oturumu başlarken alınan satır görüntüsü: oturum sonunda
+  // tek bir geri alma kaydı oluşturmak için kullanılır (bkz. _commitChecklistSession).
+  List<model.ChecklistRow>? _checklistSessionBefore;
+  // Bu oturumda taze oluşturulan (henüz içerik girilmemiş) blok. Hiç içerik
+  // girilmeden vazgeçilirse blok ve oluşturma geri alma kaydı iptal edilir.
+  String? _newlyCreatedChecklistId;
+  int _rowIdSeq = 0;
+  // Söküm sırasında kaydetmek için (bkz. dispose): build'de tutulan son not ve
+  // initState'te alınan notifier.
+  late final NotesNotifier _notesNotifier;
+  model.InknoteModel? _latestNote;
   final TextEditingController _checklistRowController = TextEditingController();
   final FocusNode _checklistRowFocusNode = FocusNode();
   // Kelime önerisi çubuğunun durumu (bkz. _refreshWordSuggestions).
@@ -399,6 +419,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
   @override
   void initState() {
     super.initState();
+    _notesNotifier = ref.read(notesProvider.notifier);
     _penChannel.setMethodCallHandler(_handlePenChannel);
     _transformationController.addListener(_onScrollChanged);
     _textController.addListener(_onTextSuggestionChanged);
@@ -1087,8 +1108,11 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
 
   @override
   void dispose() {
+    // Söküm sırasında `ref` kullanılamaz (Riverpod, widget ağaçtan çıkmaya
+    // başladığında hata verir); bu yüzden kaydetme, build'de tutulan son not
+    // ve initState'te alınan notifier ile yapılır.
     if (_activeEditingTextId != null) {
-      final activeNote = ref.read(activeNoteProvider);
+      final activeNote = _latestNote;
       if (activeNote != null) {
         try {
           final currentText = activeNote.texts.firstWhere(
@@ -1100,26 +1124,30 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
             currentText.text = _textController.text;
           }
           activeNote.updatedAt = DateTime.now();
-          ref.read(notesProvider.notifier).updateNote(activeNote);
+          _notesNotifier.updateNote(activeNote);
         } catch (_) {}
       }
     }
-    if (_activeEditingRowId != null) {
-      final activeNote = ref.read(activeNoteProvider);
+    if (_activeEditingChecklistId != null) {
+      // Satırlar düzenleme sırasında zaten canlı eşleniyor; burada yalnızca
+      // boş kalan satır/bloğu temizleyip kaydederiz.
+      final activeNote = _latestNote;
       final c = activeNote == null
           ? null
-          : _findChecklist(activeNote, _activeEditingChecklistId ?? '');
-      final row = c?.rows.where((r) => r.id == _activeEditingRowId).firstOrNull;
-      if (activeNote != null && c != null && row != null) {
-        if (_checklistRowController.text.trim().isEmpty) {
-          c.rows.remove(row);
-          if (c.rows.isEmpty) activeNote.checklists.remove(c);
-        } else {
-          row.text = _checklistRowController.text;
+          : _findChecklist(activeNote, _activeEditingChecklistId!);
+      if (activeNote != null && c != null) {
+        _removeTrailingEmptyRows(c);
+        if (c.rows.every((r) => r.text.trim().isEmpty)) {
+          activeNote.checklists.remove(c);
         }
         activeNote.updatedAt = DateTime.now();
-        ref.read(notesProvider.notifier).updateNote(activeNote);
+        _notesNotifier.updateNote(activeNote);
       }
+      // Metin denetleyicisine dokunulmaz: değişiklik dinleyicileri (ref kullanan)
+      // burada tetiklenmesin diye yalnızca durum alanları sıfırlanır.
+      _activeEditingChecklistId = null;
+      _checklistSessionBefore = null;
+      _newlyCreatedChecklistId = null;
     }
     _textController.removeListener(_onTextSuggestionChanged);
     _checklistRowController.removeListener(_onChecklistSuggestionChanged);
@@ -1152,7 +1180,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
   @override
   void didChangeMetrics() {
     super.didChangeMetrics();
-    if (_activeEditingTextId == null && _activeEditingRowId == null) {
+    if (_activeEditingTextId == null && _activeEditingChecklistId == null) {
       if (_preKeyboardShiftTransform != null) {
         final restore = _preKeyboardShiftTransform!;
         _preKeyboardShiftTransform = null;
@@ -1185,16 +1213,17 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
           .where((t) => t.id == _activeEditingTextId)
           .firstOrNull;
       if (t != null) localPos = Offset(t.x, t.y);
-    } else if (_activeEditingRowId != null &&
-        _activeEditingChecklistId != null) {
+    } else if (_activeEditingChecklistId != null) {
       final c = _findChecklist(activeNote, _activeEditingChecklistId!);
-      final rowIndex =
-          c?.rows.indexWhere((r) => r.id == _activeEditingRowId) ?? -1;
-      if (c != null && rowIndex != -1) {
-        localPos = Offset(
-          c.x,
-          c.y + _kChecklistHeaderHeight + rowIndex * _kChecklistRowHeight,
-        );
+      if (c != null) {
+        // İmlecin bulunduğu satırın üstündeki tüm satırların toplam yüksekliği.
+        final caretLine = _caretLineIndex();
+        final heights = _measureChecklistRowHeights(c);
+        var offsetY = 0.0;
+        for (var i = 0; i < caretLine && i < heights.length; i++) {
+          offsetY += heights[i];
+        }
+        localPos = Offset(c.x, c.y + offsetY);
       }
     }
     if (localPos == null) return;
@@ -1264,6 +1293,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
   @override
   Widget build(BuildContext context) {
     final activeNote = ref.watch(activeNoteProvider);
+    _latestNote = activeNote;
 
     if (activeNote == null) {
       return const Center(
@@ -1884,7 +1914,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
 
                                                     if (_activeEditingTextId !=
                                                             null ||
-                                                        _activeEditingRowId !=
+                                                        _activeEditingChecklistId !=
                                                             null) {
                                                       return;
                                                     }
@@ -2302,7 +2332,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                             canvasBackgroundColor,
                             _hasPdf,
                           ),
-                          _buildActiveChecklistRowEditorOverlay(activeNote),
+                          _buildActiveChecklistEditorOverlay(activeNote),
                           _buildBulkSelectionActionBar(activeNote),
                           _buildWordSuggestionBar(activeNote),
 
@@ -2783,17 +2813,20 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
     return spans;
   }
 
-  /// Checklist bloklarını çizer: sürükleme başlığı + satırlar (checkbox +
-  /// metin + sil) + "madde ekle" alt satırı. Düzenlenmekte olan satırın
-  /// metni burada GİZLİ tutulur; gerçek TextField ekran-uzayında
-  /// `_buildActiveChecklistRowEditorOverlay` tarafından çizilir (metin
-  /// kutusuyla aynı sebep — bkz. o metodun dokümantasyonu).
+  /// Checklist bloklarını çizer: her satır (checkbox + wrap'li metin + sil) ve
+  /// en altta boş "satır ekle" alanı. Düzenlenmekte olan blok burada GİZLENİR;
+  /// yerine `_buildActiveChecklistEditorOverlay` ekran-uzayında tek bir metin
+  /// kutusu olarak çizilir (bkz. o metodun dokümantasyonu).
   Widget _buildChecklistOverlays(model.InknoteModel activeNote) {
     final theme = Theme.of(context);
     return Positioned.fill(
       child: Stack(
         clipBehavior: Clip.none,
         children: activeNote.checklists.map((c) {
+          if (c.id == _activeEditingChecklistId) {
+            return const SizedBox.shrink();
+          }
+          final heights = _measureChecklistRowHeights(c);
           return Positioned(
             left: 0,
             right: 0,
@@ -2827,41 +2860,41 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                   _deleteChecklistBlock(activeNote, c.id);
                 }
               },
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  // Satırlar
-                  for (final row in c.rows)
-                    _buildChecklistRow(activeNote, c, row, theme),
-                  // Samsung Notes tarzı boş satır: görünür bir "madde ekle"
-                  // butonu yok — listenin sonundaki boş alana dokunmak yeni
-                  // bir madde oluşturur ve klavyeyi açar.
-                  InkWell(
-                    onTap: () => _addRowToChecklist(activeNote, c.id),
-                    child: SizedBox(
-                      height: _kChecklistFooterHeight,
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.center,
-                        children: [
-                          SizedBox(
-                            width: 44,
-                            height: 44,
-                            child: Center(
-                              child: Icon(
-                                Icons.check_box_outline_blank,
-                                size: 20,
-                                color: theme.colorScheme.onSurfaceVariant
-                                    .withValues(alpha: 0.35),
+              child: SizedBox(
+                width: _kChecklistBlockWidth,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (var i = 0; i < c.rows.length; i++)
+                      _buildChecklistRow(activeNote, c, i, heights[i], theme),
+                    // Samsung Notes tarzı boş alan: dokunmak listenin sonuna
+                    // yeni bir satır ekler ve düzenlemeyi açar.
+                    InkWell(
+                      onTap: () => _addRowToChecklist(activeNote, c.id),
+                      child: SizedBox(
+                        height: _kChecklistFooterHeight,
+                        child: Row(
+                          children: [
+                            SizedBox(
+                              width: _kChecklistCheckboxWidth,
+                              height: _kChecklistFooterHeight,
+                              child: Center(
+                                child: Icon(
+                                  Icons.check_box_outline_blank,
+                                  size: 20,
+                                  color: theme.colorScheme.onSurfaceVariant
+                                      .withValues(alpha: 0.35),
+                                ),
                               ),
                             ),
-                          ),
-                          const Expanded(child: SizedBox.shrink()),
-                        ],
+                            const Expanded(child: SizedBox.shrink()),
+                          ],
+                        ),
                       ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           );
@@ -2870,74 +2903,63 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
     );
   }
 
+  /// Görüntüdeki tek bir checklist satırı. [height] satırın wrap sonrası
+  /// ölçülmüş yüksekliğidir; checkbox ve sil düğmesi ilk görsel satır hizasında
+  /// durur, metin birden çok satıra kırılabilir.
   Widget _buildChecklistRow(
     model.InknoteModel activeNote,
     model.ChecklistData c,
-    model.ChecklistRow row,
+    int index,
+    double height,
     ThemeData theme,
   ) {
-    final isEditing =
-        _activeEditingChecklistId == c.id && _activeEditingRowId == row.id;
+    final row = c.rows[index];
     return SizedBox(
-      height: _kChecklistRowHeight,
+      height: height,
       child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Kare checkbox - Samsung Notes benzeri
           SizedBox(
-            width: 44,
-            height: 44,
-            child: Checkbox(
-              value: row.checked,
-              shape: const RoundedRectangleBorder(
-                borderRadius: BorderRadius.zero,
+            width: _kChecklistCheckboxWidth,
+            height: _kChecklistRowHeight,
+            child: Center(
+              child: Checkbox(
+                value: row.checked,
+                shape: const RoundedRectangleBorder(
+                  borderRadius: BorderRadius.zero,
+                ),
+                visualDensity: VisualDensity.standard,
+                materialTapTargetSize: MaterialTapTargetSize.padded,
+                onChanged: (_) => _toggleChecklistRow(activeNote, c.id, row.id),
               ),
-              visualDensity: VisualDensity.standard,
-              materialTapTargetSize: MaterialTapTargetSize.padded,
-              onChanged: (_) => _toggleChecklistRow(activeNote, c.id, row.id),
             ),
           ),
-          // Metin
           Expanded(
-            child: isEditing
-                ? const SizedBox.shrink()
-                : GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTap: () =>
-                        _startEditingChecklistRow(activeNote, c.id, row),
-                    child: Align(
-                      alignment: Alignment.centerLeft,
-                      child: Text(
-                        row.text.isEmpty ? ' ' : row.text,
-                        style: TextStyle(
-                          fontFamily: kNoteFontFamily,
-                          fontSize: _getVisualFontSize(12.0),
-                          decoration: row.checked
-                              ? TextDecoration.lineThrough
-                              : null,
-                          decorationColor: theme.colorScheme.onSurfaceVariant,
-                          color: row.checked
-                              ? theme.colorScheme.onSurfaceVariant.withValues(
-                                  alpha: 0.5,
-                                )
-                              : theme.colorScheme.onSurface,
-                        ),
-                      ),
-                    ),
-                  ),
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => _startEditingChecklistAt(activeNote, c, index),
+              child: Text(
+                row.text.isEmpty ? ' ' : row.text,
+                strutStyle: _checklistStrutStyle(),
+                style: _checklistTextStyle().copyWith(
+                  decoration: row.checked ? TextDecoration.lineThrough : null,
+                  decorationColor: theme.colorScheme.onSurfaceVariant,
+                  color: row.checked
+                      ? theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.5)
+                      : theme.colorScheme.onSurface,
+                ),
+              ),
+            ),
           ),
-          // Satır silme butonu - daha ince, sağda
           GestureDetector(
             onTap: () => _deleteChecklistRow(activeNote, c.id, row.id),
             child: SizedBox(
-              width: 36,
-              height: 44,
+              width: _kChecklistDeleteWidth,
+              height: _kChecklistRowHeight,
               child: Icon(
                 Icons.close,
                 size: 16,
-                color: theme.colorScheme.onSurfaceVariant.withValues(
-                  alpha: 0.4,
-                ),
+                color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.4),
               ),
             ),
           ),
@@ -3217,24 +3239,18 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
     ref.read(notesProvider.notifier).updateNote(activeNote);
   }
 
-  /// Aktif düzenlenen checklist satırı için TextField'ı ekran uzayında çizer
-  /// — `_buildActiveTextEditorOverlay` ile aynı sebep/desen (bkz. o metodun
-  /// dokümantasyonu): seçim araç çubuğu ambient canvas ölçeğiyle çakışmasın.
-  Widget _buildActiveChecklistRowEditorOverlay(model.InknoteModel activeNote) {
+  /// Düzenlenen checklist bloğunu ekran uzayında TEK bir çok satırlı metin
+  /// kutusu olarak çizer — metin kutusuyla aynı sebep/desen (bkz.
+  /// _buildActiveTextEditorOverlay): seçim araç çubuğu ambient canvas ölçeğiyle
+  /// çakışmasın. Satır başındaki checkbox'lar ve sil düğmeleri, metnin her
+  /// satırının (wrap sonrası) yüksekliğine göre yan kolonlarda hizalanır.
+  Widget _buildActiveChecklistEditorOverlay(model.InknoteModel activeNote) {
     final checklistId = _activeEditingChecklistId;
-    final rowId = _activeEditingRowId;
-    if (checklistId == null || rowId == null) return const SizedBox.shrink();
+    if (checklistId == null) return const SizedBox.shrink();
     final c = _findChecklist(activeNote, checklistId);
     if (c == null) return const SizedBox.shrink();
-    final rowIndex = c.rows.indexWhere((r) => r.id == rowId);
-    if (rowIndex == -1) return const SizedBox.shrink();
-
-    // x=44: kare checkbox genişliği kadar sağa kaydır
-    // y: header kaldırıldı (_kChecklistHeaderHeight=0), sadece satır offset
-    final localOffset = Offset(
-      44.0, // checkbox genişliği
-      c.y + rowIndex * _kChecklistRowHeight,
-    );
+    final theme = Theme.of(context);
+    final localOffset = Offset(c.x, c.y);
 
     return AnimatedBuilder(
       animation: _transformationController,
@@ -3250,88 +3266,154 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
             scale: scale,
             alignment: Alignment.topLeft,
             child: SizedBox(
-              width: (800.0 - 44.0 - 36.0).clamp(
-                60.0,
-                800.0,
-              ), // canvas - checkbox - sil butonu
-              height: _kChecklistRowHeight,
+              width: _kChecklistBlockWidth,
               child: TapRegion(
                 onTapOutside: (_) {
                   if (!_checklistRowFocusNode.hasFocus) return;
                   WidgetsBinding.instance.addPostFrameCallback((_) {
                     if (!mounted || _checklistRowFocusNode.hasFocus) return;
-                    _commitChecklistRowEdit(activeNote);
+                    _commitChecklistSession(activeNote);
                   });
                 },
-                child: Container(
-                  alignment: Alignment.centerLeft,
-                  color: Theme.of(context).colorScheme.surface,
-                  // Madde 12: Boş checklist satırında Backspace → satırı/bloğu sil.
-                  // KeyboardListener fiziksel klavye (Windows) ve Android yazılım
-                  // klavyesi için aynı şekilde çalışır.
-                  child: KeyboardListener(
-                    focusNode: FocusNode(skipTraversal: true),
-                    onKeyEvent: (KeyEvent event) {
-                      if (event is! KeyDownEvent &&
-                          event is! KeyRepeatEvent) { return; }
-                      if (event.logicalKey !=
-                          LogicalKeyboardKey.backspace) { return; }
-                      // Sadece alan gerçekten boşsa nesne silme devreye girer.
-                      if (_checklistRowController.text.isNotEmpty) { return; }
-                      // Odak bu alanda mı? Yoksa başka alandaki Backspace'e
-                      // karışma.
-                      if (!_checklistRowFocusNode.hasFocus) { return; }
-
-                      // Alan boş → satırı (veya tek satır ise bloğu) sil.
-                      // _deleteChecklistRow zaten undo/redo'ya kaydeder (madde 14).
-                      _deleteChecklistRow(
-                        activeNote,
-                        checklistId,
-                        rowId,
-                      );
-                    },
-                    child: TextField(
-                      controller: _checklistRowController,
-                      focusNode: _checklistRowFocusNode,
-                      autofocus: true,
-                      maxLines: 1,
-                      // Bkz. ana metin kutusu TextField'ındaki aynı ayarın
-                      // yorumu: otomatik düzeltme composing bölgesi Backspace'i
-                      // yutabiliyor.
-                      autocorrect: false,
-                      enableSuggestions: true,
-                      textCapitalization:
-                          ref.read(settingsProvider).isVardiyaRaporuEnabled
-                          ? TextCapitalization.characters
-                          : TextCapitalization.none,
-                      inputFormatters: [
-                        if (ref.read(settingsProvider).isVardiyaRaporuEnabled)
-                          const TurkishUpperCaseFormatter(),
-                      ],
-                      contextMenuBuilder: (menuContext, editableTextState) =>
-                          buildEnlargedTextSelectionToolbar(
-                            menuContext,
-                            editableTextState,
-                            extraScale: scale <= 0 ? 1.0 : 1.0 / scale,
+                child: ValueListenableBuilder<TextEditingValue>(
+                  valueListenable: _checklistRowController,
+                  builder: (context, value, _) {
+                    final current = _findChecklist(activeNote, checklistId);
+                    if (current == null) return const SizedBox.shrink();
+                    final lineHeights = _measureChecklistTextHeights(value.text);
+                    final rows = current.rows;
+                    return Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        // Sol kolon: satır işaretleri
+                        Column(
+                          children: [
+                            for (var i = 0; i < lineHeights.length; i++)
+                              SizedBox(
+                                width: _kChecklistCheckboxWidth,
+                                height: lineHeights[i],
+                                child: Align(
+                                  alignment: Alignment.topCenter,
+                                  child: SizedBox(
+                                    width: _kChecklistCheckboxWidth,
+                                    height: _kChecklistRowHeight,
+                                    child: Center(
+                                      child: Checkbox(
+                                        value: i < rows.length && rows[i].checked,
+                                        shape: const RoundedRectangleBorder(
+                                          borderRadius: BorderRadius.zero,
+                                        ),
+                                        visualDensity: VisualDensity.standard,
+                                        materialTapTargetSize:
+                                            MaterialTapTargetSize.padded,
+                                        onChanged: i < rows.length
+                                            ? (_) => _toggleChecklistRowInSession(
+                                                activeNote,
+                                                i,
+                                              )
+                                            : null,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                        // Orta: tek çok satırlı metin kutusu
+                        Expanded(
+                          child: Focus(
+                            canRequestFocus: false,
+                            skipTraversal: true,
+                            // Metin tamamen boşken Backspace bloğu siler; dolu
+                            // metinde Backspace normal silmedir ve satırları birleştirir.
+                            onKeyEvent: (node, event) {
+                              if (event is! KeyDownEvent &&
+                                  event is! KeyRepeatEvent) {
+                                return KeyEventResult.ignored;
+                              }
+                              if (event.logicalKey !=
+                                  LogicalKeyboardKey.backspace) {
+                                return KeyEventResult.ignored;
+                              }
+                              if (_checklistRowController.text.isNotEmpty) {
+                                return KeyEventResult.ignored;
+                              }
+                              _deleteChecklistBlock(activeNote, checklistId);
+                              return KeyEventResult.handled;
+                            },
+                            child: TextField(
+                              controller: _checklistRowController,
+                              focusNode: _checklistRowFocusNode,
+                              autofocus: true,
+                              minLines: 1,
+                              maxLines: null,
+                              keyboardType: TextInputType.multiline,
+                              // Bkz. ana metin kutusu TextField'ındaki aynı ayarın
+                              // yorumu: otomatik düzeltme composing bölgesi Backspace'i
+                              // yutabiliyor.
+                              autocorrect: false,
+                              enableSuggestions: true,
+                              textCapitalization:
+                                  ref.read(settingsProvider).isVardiyaRaporuEnabled
+                                  ? TextCapitalization.characters
+                                  : TextCapitalization.none,
+                              inputFormatters: [
+                                if (ref
+                                    .read(settingsProvider)
+                                    .isVardiyaRaporuEnabled)
+                                  const TurkishUpperCaseFormatter(),
+                              ],
+                              textAlignVertical: TextAlignVertical.top,
+                              scrollPadding: EdgeInsets.zero,
+                              strutStyle: _checklistStrutStyle(),
+                              style: _checklistTextStyle().copyWith(
+                                color: theme.colorScheme.onSurface,
+                              ),
+                              contextMenuBuilder:
+                                  (menuContext, editableTextState) =>
+                                      buildEnlargedTextSelectionToolbar(
+                                        menuContext,
+                                        editableTextState,
+                                        extraScale: scale <= 0 ? 1.0 : 1.0 / scale,
+                                      ),
+                              decoration: const InputDecoration(
+                                border: InputBorder.none,
+                                isDense: true,
+                                contentPadding: EdgeInsets.zero,
+                              ),
+                            ),
                           ),
-                      style: TextStyle(
-                        fontFamily: kNoteFontFamily,
-                        fontSize: _getVisualFontSize(12.0),
-                      ),
-                      decoration: const InputDecoration(
-                        border: InputBorder.none,
-                        isDense: true,
-                        contentPadding: EdgeInsets.zero,
-                      ),
-                      onSubmitted: (value) {
-                        final shouldAddNext = value.trim().isNotEmpty;
-                        _commitChecklistRowEdit(activeNote);
-                        if (shouldAddNext) {
-                          _addRowToChecklist(activeNote, checklistId);
-                        }
-                      },
-                    ),
-                  ),
+                        ),
+                        // Sağ kolon: satır silme düğmeleri
+                        Column(
+                          children: [
+                            for (var i = 0; i < lineHeights.length; i++)
+                              SizedBox(
+                                width: _kChecklistDeleteWidth,
+                                height: lineHeights[i],
+                                child: Align(
+                                  alignment: Alignment.topCenter,
+                                  child: SizedBox(
+                                    height: _kChecklistRowHeight,
+                                    child: Center(
+                                      child: GestureDetector(
+                                        onTap: () => _removeLineInSession(i),
+                                        child: Icon(
+                                          Icons.close,
+                                          size: 16,
+                                          color: theme.colorScheme.onSurfaceVariant
+                                              .withValues(alpha: 0.4),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ],
+                    );
+                  },
                 ),
               ),
             ),
@@ -3569,16 +3651,64 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
     );
   }
 
-  /// Bir checklist bloğunun render edilmiş alanı: satır sayısına göre
-  /// büyüyen sabit-genişlikli kutu (bkz. `_ChecklistBlockOverlay`'da aynı
-  /// sabitler).
+  /// Checklist metninin yazı stili. Düzenleyici (TextField), görüntü (Text) ve
+  /// ölçüm (TextPainter) AYNI stil ve strut'ı kullanır; böylece satır
+  /// kırılmaları ve yükseklikler üçünde birebir aynı olur. Her görsel satır
+  /// [_kChecklistRowHeight] yüksekliğindedir (forceStrutHeight).
+  double get _checklistFontSize => _getVisualFontSize(12.0);
+
+  TextStyle _checklistTextStyle() => TextStyle(
+    fontFamily: kNoteFontFamily,
+    fontSize: _checklistFontSize,
+    height: _kChecklistRowHeight / _checklistFontSize,
+  );
+
+  StrutStyle _checklistStrutStyle() => StrutStyle(
+    fontFamily: kNoteFontFamily,
+    fontSize: _checklistFontSize,
+    height: _kChecklistRowHeight / _checklistFontSize,
+    forceStrutHeight: true,
+  );
+
+  /// Tek bir metnin wrap sonrası kaç görsel satıra kırıldığı.
+  int _checklistWrappedLineCount(String text) {
+    final painter = TextPainter(
+      text: TextSpan(
+        text: text.isEmpty ? ' ' : text,
+        style: _checklistTextStyle(),
+      ),
+      textDirection: TextDirection.ltr,
+      strutStyle: _checklistStrutStyle(),
+    )..layout(maxWidth: _kChecklistTextWidth);
+    return math.max(1, painter.computeLineMetrics().length);
+  }
+
+  /// Bir checklist bloğunun her satırının render yüksekliği (wrap dahil).
+  List<double> _measureChecklistRowHeights(model.ChecklistData c) => [
+    for (final row in c.rows)
+      _checklistWrappedLineCount(row.text) * _kChecklistRowHeight,
+  ];
+
+  /// Düzenleyici metnindeki her satırın render yüksekliği (wrap dahil);
+  /// checkbox ve sil kolonlarını metinle hizalamak için kullanılır.
+  List<double> _measureChecklistTextHeights(String text) => [
+    for (final line in text.split('\n'))
+      _checklistWrappedLineCount(line) * _kChecklistRowHeight,
+  ];
+
+  /// Bir checklist bloğunun render edilmiş alanı: satırların (wrap dahil)
+  /// toplam yüksekliği + alt boş alan. Genişlik sayfa genişliğidir.
   Rect _measureChecklistBounds(model.ChecklistData c) {
-    final height =
-        _kChecklistVerticalPadding +
-        _kChecklistHeaderHeight +
-        c.rows.length * _kChecklistRowHeight +
-        _kChecklistFooterHeight;
-    return Rect.fromLTWH(c.x, c.y, c.width, height);
+    final rowsHeight = _measureChecklistRowHeights(c).fold<double>(
+      0.0,
+      (sum, h) => sum + h,
+    );
+    return Rect.fromLTWH(
+      c.x,
+      c.y,
+      _kChecklistBlockWidth,
+      rowsHeight + _kChecklistFooterHeight,
+    );
   }
 
   /// [proposed] konumunda [size] boyutunda yeni bir kutu mevcut içerikle
@@ -3726,26 +3856,15 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
     // Madde 11: Hızlı/çoklu tıklama koruması.
     // (a) Race condition: aynı aksiyon zaten işleniyorsa erken dön.
     if (_isChecklistCreating) return;
-    // (b) Mevcut aktif, henüz boş (freshly-created) satır varsa yeni blok açma.
-    //     Kullanıcı daha yazmamış; ikinci basış anlamsız.
-    if (_activeEditingChecklistId != null && _activeEditingRowId != null) {
-      final isFreshAndEmpty =
-          _newlyCreatedRowId != null && _checklistRowController.text.isEmpty;
-      // Oluşturulan satır hâlâ düzenleme modunda ve boş → tekrar basma engeli
-      if (isFreshAndEmpty) return;
-      // Aktif satırda (yeni ya da mevcut) henüz commit edilmemiş metin var —
-      // `_checklistRowController` tüm satırlar arasında paylaşıldığı için,
-      // onu commit etmeden yeni checklist'e geçmek yazılan metni sessizce
-      // kaybederdi. Yeni bloğu oluşturmadan önce mevcut satırı kaydet.
-      _commitChecklistRowEdit(activeNote);
+    // (b) Açık, henüz içerik girilmemiş taze bir blok varsa yenisini açma.
+    if (_activeEditingChecklistId != null &&
+        _newlyCreatedChecklistId != null &&
+        _checklistRowController.text.trim().isEmpty) {
+      return;
     }
-    // Metin aracında açık kalmış bir düzenleme varsa (kullanıcı kutuyu
-    // kapatmadan doğrudan Yapılacaklar'a geçti) odağın eski kutuda takılı
-    // kalmaması için önce onu kaydedip bırak.
-    if (_activeEditingTextId != null) {
-      _commitActiveTextEdit(activeNote);
-      _textFocusNode.unfocus();
-    }
+    // Aktif düzenleme (metin kutusu veya checklist) önce kaydedilir: yazılan
+    // metin sessizce kaybolmasın, odak eski alanda takılı kalmasın.
+    _commitAnyActiveEdit(activeNote);
 
     _isChecklistCreating = true;
     try {
@@ -3759,10 +3878,6 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
       );
       final placed = _findFreeSpot(snapped, estimatedSize, activeNote);
 
-      final firstRow = model.ChecklistRow(
-        id: '${DateTime.now().millisecondsSinceEpoch}_0',
-        text: '',
-      );
       // Inline tasarım: her zaman sayfa sol kenarından başla, tam genişlikte.
       // Y için `snapped.dy` DEĞİL `placed.dy` kullanılır — aksi hâlde çakışma
       // kontrolü (_findFreeSpot) hesaplanıp tamamen göz ardı edilir ve yeni
@@ -3773,14 +3888,14 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
         y: placed.dy,
         width: _kChecklistDefaultWidth, // 780 - tam sayfa genişliği
         colorValue: _selectedColor.toARGB32(),
-        rows: [firstRow],
+        rows: [model.ChecklistRow(id: _newChecklistRowId(), text: '')],
       );
 
       setState(() {
         activeNote.checklists.add(newChecklist);
+        _newlyCreatedChecklistId = newChecklist.id;
         _activeEditingChecklistId = newChecklist.id;
-        _activeEditingRowId = firstRow.id;
-        _newlyCreatedRowId = firstRow.id;
+        _checklistSessionBefore = _copyChecklistRows(newChecklist.rows);
         _checklistRowController.text = '';
       });
       _focusChecklistRow();
@@ -3804,9 +3919,9 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
     }
   }
 
-  /// Aktif düzenlenen metin kutusunu tek satırlık bir checklist bloğuna
-  /// çevirir ve düzenlemeye checklist satırı olarak devam eder (madde: düz
-  /// metin/checklist tek tıkla dönüştürülebilmeli).
+  /// Aktif düzenlenen metin kutusunu checklist bloğuna çevirir: her metin
+  /// satırı ayrı bir checklist satırı olur ve düzenlemeye blok içinde devam
+  /// edilir (madde: düz metin/checklist tek tıkla dönüştürülebilmeli).
   void _convertActiveTextToChecklist(model.InknoteModel activeNote) {
     final id = _activeEditingTextId;
     if (id == null) return;
@@ -3829,17 +3944,17 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
 
     activeNote.texts.removeWhere((t) => t.id == id);
 
-    final firstRow = model.ChecklistRow(
-      id: '${DateTime.now().millisecondsSinceEpoch}_0',
-      text: snapshotText.text,
-    );
+    final rows = [
+      for (final line in snapshotText.text.split('\n'))
+        model.ChecklistRow(id: _newChecklistRowId(), text: line),
+    ];
     final newChecklist = model.ChecklistData(
       id: DateTime.now().millisecondsSinceEpoch.toString(),
       x: 0.0,
       y: snapshotText.y,
       width: _kChecklistDefaultWidth,
       colorValue: snapshotText.colorValue,
-      rows: [firstRow],
+      rows: rows,
     );
 
     setState(() {
@@ -3847,12 +3962,16 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
       _activeEditingTextId = null;
       _newlyCreatedTextId = null;
       _activeEditingChecklistId = newChecklist.id;
-      _activeEditingRowId = firstRow.id;
-      // Boş bir metin kutusu çevrilirse yeni satır da "taze/boş" sayılmalı,
-      // aksi hâlde hiçbir şey yazmadan uzaklaşınca hayalet bir checklist
-      // bloğu geride kalır (bkz. _commitChecklistRowEdit'teki temizlik).
-      _newlyCreatedRowId = firstRow.text.trim().isEmpty ? firstRow.id : null;
-      _checklistRowController.text = firstRow.text;
+      _checklistSessionBefore = _copyChecklistRows(rows);
+      // Boş bir metin kutusu çevrilirse blok "taze" sayılır; hiçbir şey
+      // yazmadan uzaklaşınca hayalet bir checklist bloğu kalmaz.
+      _newlyCreatedChecklistId = snapshotText.text.trim().isEmpty
+          ? newChecklist.id
+          : null;
+      _checklistRowController.value = TextEditingValue(
+        text: snapshotText.text,
+        selection: TextSelection.collapsed(offset: snapshotText.text.length),
+      );
       activeNote.updatedAt = DateTime.now();
     });
     _textFocusNode.unfocus();
@@ -3875,30 +3994,24 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
         );
   }
 
-  /// Ters yön: aktif düzenlenen checklist bloğunu (tüm satırları yeni
-  /// satırla birleştirilerek) tek bir metin kutusuna çevirir.
+  /// Ters yön: aktif düzenlenen checklist bloğunu tek bir metin kutusuna
+  /// çevirir (satırlar yeni satırlarla birleştirilir).
   void _convertActiveChecklistToText(model.InknoteModel activeNote) {
     final checklistId = _activeEditingChecklistId;
     if (checklistId == null) return;
+    // Oturum önce kaydedilir: son metin, satırlar ve geri alma kaydı tamamlanır.
+    _commitChecklistSession(activeNote);
     final c = _findChecklist(activeNote, checklistId);
     if (c == null) return;
 
-    // Aktif satırdaki henüz commit edilmemiş metni de dahil et.
-    final joinedText = c.rows
-        .map(
-          (r) => r.id == _activeEditingRowId ? _checklistRowController.text : r.text,
-        )
-        .join('\n');
-
+    final joinedText = c.rows.map((r) => r.text).join('\n');
     final snapshotChecklist = model.ChecklistData(
       id: c.id,
       x: c.x,
       y: c.y,
       width: c.width,
       colorValue: c.colorValue,
-      rows: c.rows
-          .map((r) => model.ChecklistRow(id: r.id, text: r.text, checked: r.checked))
-          .toList(),
+      rows: _copyChecklistRows(c.rows),
     );
 
     activeNote.checklists.removeWhere((x) => x.id == checklistId);
@@ -3915,14 +4028,9 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
 
     setState(() {
       activeNote.texts.add(newText);
-      _activeEditingChecklistId = null;
-      _activeEditingRowId = null;
-      _newlyCreatedRowId = null;
-      _checklistRowController.text = '';
       _activeEditingTextId = newText.id;
-      // Tüm satırlar boşsa yeni kutu da "taze/boş" sayılmalı, aksi hâlde
-      // hiçbir şey yazmadan uzaklaşınca hayalet bir metin kutusu kalır
-      // (bkz. _commitActiveTextEdit'teki temizlik).
+      // Tüm satırlar boşsa yeni kutu da "taze/boş" sayılmalı; aksi hâlde
+      // hiçbir şey yazmadan uzaklaşınca hayalet bir metin kutusu kalır.
       _newlyCreatedTextId = joinedText.trim().isEmpty ? newText.id : null;
       _setTextEditorValue(newText.text, placeCaretAtEnd: true);
       activeNote.updatedAt = DateTime.now();
@@ -3965,10 +4073,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
     if (!mounted) return;
     setState(() {
       activeNote.checklists.removeWhere((c) => c.id == id);
-      if (_activeEditingChecklistId == id) {
-        _activeEditingChecklistId = null;
-        _activeEditingRowId = null;
-      }
+      if (_activeEditingChecklistId == id) _finishChecklistSessionState();
       activeNote.updatedAt = DateTime.now();
     });
     ref.read(notesProvider.notifier).updateNote(activeNote);
@@ -4033,20 +4138,17 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
         );
   }
 
-  void _setChecklistRowText(
+  /// Bir bloğun satırlarını verilen görüntüye çevirir (geri alma / yineleme).
+  void _setChecklistRows(
     model.InknoteModel activeNote,
     String checklistId,
-    String rowId,
-    String value,
+    List<model.ChecklistRow> rows,
   ) {
     if (!mounted) return;
-    final row = _findChecklist(
-      activeNote,
-      checklistId,
-    )?.rows.where((r) => r.id == rowId).firstOrNull;
-    if (row == null) return;
+    final c = _findChecklist(activeNote, checklistId);
+    if (c == null) return;
     setState(() {
-      row.text = value;
+      c.rows = _copyChecklistRows(rows);
       activeNote.updatedAt = DateTime.now();
     });
     ref.read(notesProvider.notifier).updateNote(activeNote);
@@ -4080,47 +4182,32 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
     if (c == null) return;
     setState(() {
       c.rows.removeWhere((r) => r.id == rowId);
-      if (_activeEditingRowId == rowId) {
-        _activeEditingChecklistId = null;
-        _activeEditingRowId = null;
-      }
       activeNote.updatedAt = DateTime.now();
     });
     ref.read(notesProvider.notifier).updateNote(activeNote);
   }
 
-  /// Bloğa yeni (boş) bir satır ekler ve düzenlemeye açar — mevcut son
-  /// satırın hemen altına.
+  /// Bloğun sonuna yeni bir satır ekler ve düzenlemeyi açar (listenin altındaki
+  /// boş alana dokunulunca). Son satır zaten boşsa yalnızca oraya imleç konur.
   void _addRowToChecklist(model.InknoteModel activeNote, String checklistId) {
     final c = _findChecklist(activeNote, checklistId);
     if (c == null) return;
-    final newRow = model.ChecklistRow(
-      id: '${DateTime.now().millisecondsSinceEpoch}_${c.rows.length}',
-      text: '',
-    );
-    final index = c.rows.length;
-    setState(() {
-      c.rows.add(newRow);
-      _activeEditingChecklistId = checklistId;
-      _activeEditingRowId = newRow.id;
-      _newlyCreatedRowId = newRow.id;
-      _checklistRowController.text = '';
-      activeNote.updatedAt = DateTime.now();
-    });
-    ref.read(notesProvider.notifier).updateNote(activeNote);
+    if (_activeEditingChecklistId != checklistId) {
+      _commitAnyActiveEdit(activeNote);
+      _startChecklistSession(c);
+    }
+    final text = _checklistRowController.text;
+    if (text.split('\n').last.trim().isEmpty) {
+      _checklistRowController.selection = TextSelection.collapsed(
+        offset: text.length,
+      );
+    } else {
+      _checklistRowController.value = TextEditingValue(
+        text: '$text\n',
+        selection: TextSelection.collapsed(offset: text.length + 1),
+      );
+    }
     _focusChecklistRow();
-
-    ref
-        .read(canvasHistoryProvider.notifier)
-        .push(
-          UndoableAction(
-            tag: newRow.id,
-            undo: () =>
-                _removeChecklistRowOnly(activeNote, checklistId, newRow.id),
-            redo: () =>
-                _insertChecklistRow(activeNote, checklistId, newRow, index),
-          ),
-        );
   }
 
   /// Bir satırı açıkça siler (madde 1: "silinebilmeli"). Silinen tek satırsa
@@ -4187,94 +4274,205 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
         );
   }
 
-  void _startEditingChecklistRow(
+  /// Görüntüdeki bir satıra dokunulunca bloğu düzenlemeye açar; imleç o
+  /// satırın sonuna gelir.
+  void _startEditingChecklistAt(
     model.InknoteModel activeNote,
-    String checklistId,
-    model.ChecklistRow row,
+    model.ChecklistData c,
+    int rowIndex,
   ) {
+    var offset = 0;
+    for (var i = 0; i < rowIndex && i < c.rows.length; i++) {
+      offset += c.rows[i].text.length + 1; // +1: satır sonu ('\n')
+    }
+    if (rowIndex < c.rows.length) offset += c.rows[rowIndex].text.length;
     _commitAnyActiveEdit(activeNote);
+    _startChecklistSession(c, caretOffset: offset);
+  }
+
+  /// Bir checklist bloğunda düzenleme oturumu başlatır: bloğun satırları tek
+  /// bir metin olarak düzenleyiciye ([_checklistRowController]) yüklenir.
+  void _startChecklistSession(model.ChecklistData c, {int? caretOffset}) {
+    final text = c.rows.map((r) => r.text).join('\n');
+    final caret = math.min(caretOffset ?? text.length, text.length);
     setState(() {
-      _activeEditingChecklistId = checklistId;
-      _activeEditingRowId = row.id;
-      _checklistRowController.text = row.text;
+      _activeEditingChecklistId = c.id;
+      _checklistSessionBefore = _copyChecklistRows(c.rows);
+      _checklistRowController.value = TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: caret),
+      );
     });
     _focusChecklistRow();
   }
 
-  void _commitChecklistRowEdit(model.InknoteModel activeNote) {
+  /// Düzenleme oturumunu kaydeder. Sondaki boş satırlar atılır; tüm metin
+  /// silinmişse blok kaldırılır. Oturumdaki değişiklikler TEK bir geri alma
+  /// kaydı olarak işlenir.
+  void _commitChecklistSession(model.InknoteModel activeNote) {
     _hideWordSuggestions();
     final checklistId = _activeEditingChecklistId;
-    final rowId = _activeEditingRowId;
-    if (checklistId == null || rowId == null) return;
-    try {
-      final c = _findChecklist(activeNote, checklistId);
-      final row = c?.rows.where((r) => r.id == rowId).firstOrNull;
-      if (c == null || row == null) return;
+    if (checklistId == null) return;
+    final before = _checklistSessionBefore;
+    final wasFresh = _newlyCreatedChecklistId == checklistId;
+    final c = _findChecklist(activeNote, checklistId);
+    if (mounted) setState(_finishChecklistSessionState);
+    _restoreKeyboardShiftIfNeeded();
+    if (c == null) return;
 
-      final isFreshlyCreated = _newlyCreatedRowId == rowId;
-      final oldValue = row.text;
-      final newValue = _checklistRowController.text;
-      _learnWords(rowId, newValue);
+    _removeTrailingEmptyRows(c);
+    _learnWords(checklistId, c.rows.map((r) => r.text).join('\n'));
 
-      if (isFreshlyCreated) {
-        if (newValue.trim().isEmpty) {
-          // Hiç içerik girilmeden vazgeçildi — "hayalet" satır/blok bırakma.
-          if (c.rows.length == 1) {
-            activeNote.checklists.removeWhere((x) => x.id == checklistId);
-            ref.read(canvasHistoryProvider.notifier).cancelIfLast(checklistId);
-          } else {
-            c.rows.removeWhere((r) => r.id == rowId);
-            ref.read(canvasHistoryProvider.notifier).cancelIfLast(rowId);
-          }
-        } else {
-          row.text = newValue;
-        }
-      } else if (newValue != oldValue) {
-        row.text = newValue;
+    if (c.rows.every((r) => r.text.trim().isEmpty)) {
+      if (wasFresh) {
+        // Hiç içerik girilmeden vazgeçildi — hayalet blok bırakma.
+        activeNote.checklists.removeWhere((x) => x.id == checklistId);
+        ref.read(canvasHistoryProvider.notifier).cancelIfLast(checklistId);
+      } else {
+        // Tüm metin silindi: bloğu kaldır; geri alınabilir olsun.
+        final snapshot = model.ChecklistData(
+          id: c.id,
+          x: c.x,
+          y: c.y,
+          width: c.width,
+          colorValue: c.colorValue,
+          rows: before ?? _copyChecklistRows(c.rows),
+        );
+        activeNote.checklists.removeWhere((x) => x.id == checklistId);
         ref
             .read(canvasHistoryProvider.notifier)
             .push(
               UndoableAction(
-                undo: () => _setChecklistRowText(
-                  activeNote,
-                  checklistId,
-                  rowId,
-                  oldValue,
-                ),
-                redo: () => _setChecklistRowText(
-                  activeNote,
-                  checklistId,
-                  rowId,
-                  newValue,
-                ),
+                undo: () => _addChecklistBlock(activeNote, snapshot),
+                redo: () => _removeChecklistBlockById(activeNote, checklistId),
               ),
             );
       }
-
-      _restoreKeyboardShiftIfNeeded();
-      setState(() {
-        _activeEditingChecklistId = null;
-        _activeEditingRowId = null;
-        _newlyCreatedRowId = null;
-        activeNote.updatedAt = DateTime.now();
-      });
-      ref.read(notesProvider.notifier).updateNote(activeNote);
-    } catch (_) {}
+    } else if (before != null && !_checklistRowsEqual(before, c.rows)) {
+      final undoRows = _copyChecklistRows(before);
+      final redoRows = _copyChecklistRows(c.rows);
+      ref
+          .read(canvasHistoryProvider.notifier)
+          .push(
+            UndoableAction(
+              undo: () => _setChecklistRows(activeNote, checklistId, undoRows),
+              redo: () => _setChecklistRows(activeNote, checklistId, redoRows),
+            ),
+          );
+    }
+    activeNote.updatedAt = DateTime.now();
+    ref.read(notesProvider.notifier).updateNote(activeNote);
   }
 
-  /// Aktif metin ya da checklist satırı düzenlemesi varsa kaydeder ve odağı
-  /// bırakır. `_textController`/`_checklistRowController` tüm kutular
-  /// arasında paylaşıldığı için, yeni bir düzenleme (yeni/mevcut metin
-  /// kutusu, yeni/mevcut checklist satırı, yeni checklist bloğu) başlatan
-  /// HER yol önce bunu çağırmalı — aksi hâlde önceki kutudaki henüz
-  /// kaydedilmemiş metin sessizce kaybolur ve odak eski alanda takılı kalır.
+  /// Düzenleme durumunu sıfırlar. setState dışından da çağrılabilir.
+  void _finishChecklistSessionState() {
+    _activeEditingChecklistId = null;
+    _checklistSessionBefore = null;
+    _newlyCreatedChecklistId = null;
+    _checklistRowController.text = '';
+  }
+
+  /// Düzenleyici metni ile satır modelini eşler. Ortak önek ve sonek satırları
+  /// olduğu gibi kalır; aradaki değişen satırlar sırayla eşlenir: mevcut satırın
+  /// kimliği ve işareti korunur, fazla yeni satırlar eklenir, fazla eski satırlar
+  /// kaldırılır. Böylece iki satırı birleştirmek ilk satırın işaretini korur.
+  void _syncChecklistRowsFromText(model.InknoteModel activeNote) {
+    final checklistId = _activeEditingChecklistId;
+    if (checklistId == null) return;
+    final c = _findChecklist(activeNote, checklistId);
+    if (c == null) return;
+
+    final next = reconcileChecklistRows(
+      rows: c.rows,
+      text: _checklistRowController.text,
+      newRowId: _newChecklistRowId,
+    );
+    if (_checklistRowsEqual(c.rows, next)) return;
+    c.rows = next;
+    activeNote.updatedAt = DateTime.now();
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+  }
+
+  String _newChecklistRowId() => '${DateTime.now().microsecondsSinceEpoch}_${_rowIdSeq++}';
+
+  List<model.ChecklistRow> _copyChecklistRows(List<model.ChecklistRow> rows) => [
+    for (final r in rows)
+      model.ChecklistRow(id: r.id, text: r.text, checked: r.checked),
+  ];
+
+  bool _checklistRowsEqual(
+    List<model.ChecklistRow> a,
+    List<model.ChecklistRow> b,
+  ) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].id != b[i].id ||
+          a[i].text != b[i].text ||
+          a[i].checked != b[i].checked) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Sondaki boş satırları atar (en az bir satır kalır).
+  void _removeTrailingEmptyRows(model.ChecklistData c) {
+    while (c.rows.length > 1 && c.rows.last.text.trim().isEmpty) {
+      c.rows.removeLast();
+    }
+  }
+
+  /// Düzenleyicide imlecin bulunduğu satırın dizini.
+  int _caretLineIndex() {
+    final text = _checklistRowController.text;
+    final offset = _checklistRowController.selection.baseOffset;
+    if (offset < 0) return 0;
+    final before = text.substring(0, math.min(offset, text.length));
+    return '\n'.allMatches(before).length;
+  }
+
+  /// Düzenleme sırasında bir satırın işaretini değiştirir. Geri alma kaydı
+  /// oturum sonunda tek seferde yazılır.
+  void _toggleChecklistRowInSession(model.InknoteModel activeNote, int index) {
+    final checklistId = _activeEditingChecklistId;
+    final c = checklistId == null
+        ? null
+        : _findChecklist(activeNote, checklistId);
+    if (c == null || index >= c.rows.length) return;
+    setState(() {
+      c.rows[index].checked = !c.rows[index].checked;
+    });
+  }
+
+  /// Düzenleyicide i. satırı (metnin ilgili satırını) kaldırır.
+  void _removeLineInSession(int index) {
+    final lines = _checklistRowController.text.split('\n');
+    if (index < 0 || index >= lines.length) return;
+    lines.removeAt(index);
+    final text = lines.join('\n');
+    final caret = math.max(
+      0,
+      math.min(_checklistRowController.selection.baseOffset, text.length),
+    );
+    _checklistRowController.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: caret),
+    );
+    _focusChecklistRow();
+  }
+
+  /// Aktif metin kutusu ya da checklist bloğu düzenlemesi varsa kaydeder ve
+  /// odağı bırakır. `_textController`/`_checklistRowController` tüm kutular
+  /// arasında paylaşıldığı için, yeni bir düzenleme başlatan HER yol önce bunu
+  /// çağırmalı — aksi hâlde önceki kutudaki henüz kaydedilmemiş metin sessizce
+  /// kaybolur ve odak eski alanda takılı kalır.
   void _commitAnyActiveEdit(model.InknoteModel activeNote) {
     if (_activeEditingTextId != null) {
       _commitActiveTextEdit(activeNote);
       _textFocusNode.unfocus();
     }
-    if (_activeEditingRowId != null) {
-      _commitChecklistRowEdit(activeNote);
+    if (_activeEditingChecklistId != null) {
+      _commitChecklistSession(activeNote);
       _checklistRowFocusNode.unfocus();
     }
   }
@@ -4316,7 +4514,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
       );
       return;
     }
-    if (_activeEditingRowId != null && _checklistRowFocusNode.hasFocus) {
+    if (_activeEditingChecklistId != null && _checklistRowFocusNode.hasFocus) {
       _checklistRowController.selection = TextSelection(
         baseOffset: 0,
         extentOffset: _checklistRowController.text.length,
@@ -4401,9 +4599,14 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
   }
 
   void _onChecklistSuggestionChanged() {
+    // Her metin değişikliğinde satır modeli düzenleyiciyle eşlenir (bkz.
+    // _syncChecklistRowsFromText); aynı dinleyici öneri çubuğunu da günceller.
+    final activeNote = ref.read(activeNoteProvider);
+    if (activeNote != null) _syncChecklistRowsFromText(activeNote);
     _refreshWordSuggestions(
       _checklistRowController,
-      isEditing: _activeEditingRowId != null && _checklistRowFocusNode.hasFocus,
+      isEditing:
+          _activeEditingChecklistId != null && _checklistRowFocusNode.hasFocus,
     );
   }
 
@@ -5200,7 +5403,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
 
               // Checklist -> Metin dönüştürme: sadece bir checklist satırı
               // düzenlenirken görünür (ters yön).
-              if (_activeEditingRowId != null)
+              if (_activeEditingChecklistId != null)
                 IconButton(
                   icon: const Icon(Icons.notes),
                   color: theme.colorScheme.onSurfaceVariant,

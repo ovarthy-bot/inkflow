@@ -4,11 +4,14 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../providers/note_providers.dart';
+import '../../providers/tag_provider.dart';
 import '../../data/models/inknote_model.dart' as model;
+import '../../data/models/note_filter.dart';
+import '../../data/models/note_tag.dart';
 import '../widgets/canvas_widget.dart';
+import '../widgets/note_filter_sheet.dart';
 import 'canvas_screen.dart';
 import 'settings_screen.dart';
-import 'trash_screen.dart';
 import '../../utils/pdf_exporter.dart';
 import '../../utils/file_storage_helper.dart';
 import '../../utils/text_selection_toolbar_helper.dart';
@@ -29,6 +32,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   final TextEditingController _searchController = TextEditingController();
   String _searchQuery = '';
   final Set<String> _selectedNotes = {};
+  NoteFilter _filter = const NoteFilter();
 
   @override
   void initState() {
@@ -91,6 +95,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       },
     );
     return result ?? false;
+  }
+
+  Future<void> _openFilterSheet() async {
+    final result = await showNoteFilterSheet(context, _filter);
+    if (result != null && mounted) setState(() => _filter = result);
   }
 
   /// Seçili notlar için tek bir "Paylaş" menüsü: PDF veya not (metin) olarak.
@@ -199,8 +208,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final allNotes = ref.watch(notesProvider).toList()
       ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
 
-    // Arama filtresi: Başlıkta veya içerikte (metinler veya OCR content) arama yap
+    final tagById = {for (final tag in ref.watch(tagsProvider)) tag.id: tag};
+    final filter = _filter.retainingTags(tagById.keys.toSet());
+    final now = DateTime.now();
+
+    // Etiket / tarih / Quick Memo filtresi, ardından arama filtresi:
+    // Başlıkta veya içerikte (metinler veya OCR content) arama yap
     final filteredNotes = allNotes.where((note) {
+      if (!filter.matches(note, now)) return false;
       if (_searchQuery.isEmpty) return true;
 
       final query = _searchQuery.toLowerCase();
@@ -411,16 +426,16 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   ],
                 ),
                 IconButton(
-                  icon: const Icon(Icons.delete_outline),
-                  tooltip: 'Çöp Kutusu',
-                  onPressed: () {
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (context) => const TrashScreen(),
-                      ),
-                    );
-                  },
+                  icon: Badge(
+                    isLabelVisible: filter.isActive,
+                    child: Icon(
+                      filter.isActive
+                          ? Icons.filter_alt
+                          : Icons.filter_alt_outlined,
+                    ),
+                  ),
+                  tooltip: 'Filtrele',
+                  onPressed: _openFilterSheet,
                 ),
                 IconButton(
                   icon: const Icon(Icons.settings),
@@ -437,7 +452,24 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               ],
             ),
       body: filteredNotes.isEmpty
-          ? const Center(child: Text('Not bulunamadı. Yeni bir not oluşturun!'))
+          ? Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    filter.isActive
+                        ? 'Filtreye uyan not bulunamadı.'
+                        : 'Not bulunamadı. Yeni bir not oluşturun!',
+                  ),
+                  if (filter.isActive)
+                    TextButton(
+                      onPressed: () =>
+                          setState(() => _filter = const NoteFilter()),
+                      child: const Text('Filtreleri temizle'),
+                    ),
+                ],
+              ),
+            )
           : Scrollbar(
               child: GridView.builder(
                 padding: const EdgeInsets.all(16),
@@ -453,6 +485,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   final isSelected = _selectedNotes.contains(note.id);
                   return _NoteCard(
                     note: note,
+                    tags: [
+                      for (final id in note.tags)
+                        if (tagById[id] != null) tagById[id]!,
+                    ],
                     isSelected: isSelected,
                     onTap: () {
                       if (_selectedNotes.isNotEmpty) {
@@ -546,14 +582,60 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 }
 
+/// Kart köşesinde etiket renklerini gösterir. Sığmayan etiketler "+N" ile
+/// özetlenir; etiket adları filtre panelinde renklerle birlikte görülebilir.
+class _TagDots extends StatelessWidget {
+  static const int _maxDots = 3;
+
+  final List<NoteTag> tags;
+
+  const _TagDots({required this.tags});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final visible = tags.take(_maxDots).toList();
+    final hidden = tags.length - visible.length;
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (final tag in visible)
+          Container(
+            width: 12,
+            height: 12,
+            margin: const EdgeInsets.only(left: 4),
+            decoration: BoxDecoration(
+              color: tag.color,
+              shape: BoxShape.circle,
+              border: Border.all(color: theme.colorScheme.surface, width: 1.5),
+            ),
+          ),
+        if (hidden > 0)
+          Padding(
+            padding: const EdgeInsets.only(left: 4),
+            child: Text(
+              '+$hidden',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
 class _NoteCard extends StatefulWidget {
   final model.InknoteModel note;
+  final List<NoteTag> tags;
   final bool isSelected;
   final VoidCallback onTap;
   final VoidCallback onLongPress;
 
   const _NoteCard({
     required this.note,
+    required this.tags,
     required this.isSelected,
     required this.onTap,
     required this.onLongPress,
@@ -777,22 +859,34 @@ class _NoteCardState extends State<_NoteCard> {
                 ),
                 Padding(
                   padding: const EdgeInsets.all(12),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.end,
                     children: [
-                      Text(
-                        note.title,
-                        style: theme.textTheme.titleMedium,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        '${note.updatedAt.day}/${note.updatedAt.month}/${note.updatedAt.year}',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant,
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              note.title,
+                              style: theme.textTheme.titleMedium,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              '${note.updatedAt.day}/${note.updatedAt.month}/${note.updatedAt.year}',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
                         ),
                       ),
+                      // Etiketler kartın sağ alt köşesinde sabit durur.
+                      if (widget.tags.isNotEmpty) ...[
+                        const SizedBox(width: 8),
+                        _TagDots(tags: widget.tags),
+                      ],
                     ],
                   ),
                 ),

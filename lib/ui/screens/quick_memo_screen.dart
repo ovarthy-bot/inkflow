@@ -62,6 +62,7 @@ class _QuickMemoScreenState extends ConsumerState<QuickMemoScreen>
         createdAt: now,
         updatedAt: now,
         strokes: [],
+        isQuickMemo: true,
       );
 
       // Not: memo burada kasıtlı olarak notesProvider'a (repository'ye)
