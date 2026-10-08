@@ -27,6 +27,7 @@ import 'voice/inline_voice_recorder_panel.dart';
 import '../../providers/suggestion_provider.dart';
 import '../../services/canvas_clipboard_service.dart';
 import '../../services/suggestion/turkish_text.dart';
+import '../../utils/shape_recognition.dart' as shape_recognition;
 
 class SearchResultItem {
   final bool isPdf;
@@ -179,6 +180,19 @@ const double _kChecklistDeleteWidth = 36.0;
 const double _kChecklistTextWidth =
     _kChecklistBlockWidth - _kChecklistCheckboxWidth - _kChecklistDeleteWidth;
 
+/// Tuval metninin (checklist satırları VE metin kutuları) satır kırma
+/// noktası, cihazın sistem yazı tipi ölçeğinden (Android erişilebilirlik
+/// "yazı boyutu" / Windows ekran ölçeklemesi) TAMAMEN bağımsız olmalı: aksi
+/// hâlde gerçek düzenleyici TextField (ambient MediaQuery textScaler'ı miras
+/// alır) farklı bir noktada satır kırar, offline ölçüm TextPainter'ı ise
+/// varsayılan ölçekte hesaplayıp hem checkbox/sil kolonlarını yanlış satıra
+/// hizalar (bkz. _checklistWrappedLineCount) hem de imleç-takip/klavye kaçırma
+/// mantığının (_adjustForKeyboard) kullandığı imleç konumunu yanlış hesaplar.
+/// Düzenleyici, görüntü Text'i ve ölçüm TextPainter'ı HER ZAMAN bu sabiti
+/// kullanır — tuval zaten kendi yakınlaştırmasını yönetiyor, OS yazı tipi
+/// ölçeğine ayrıca uymasına gerek yok.
+const TextScaler _kCanvasTextScaler = TextScaler.noScaling;
+
 // Text editor metrics are intentionally shared by measurement, rendering and
 // editing. Keeping these values in one place prevents the classic second-line
 // clipping caused by TextPainter/TextField using different line metrics.
@@ -219,7 +233,7 @@ class CanvasWidget extends ConsumerStatefulWidget {
 }
 
 class _CanvasWidgetState extends ConsumerState<CanvasWidget>
-    with WidgetsBindingObserver {
+    with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   model.Stroke? _currentStroke;
   final GlobalKey _canvasKey = GlobalKey();
 
@@ -235,6 +249,11 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
   // Toolbar State
   bool _isTextMode = false;
   bool _isTextBold = false;
+  bool _isTextItalic = false;
+  // Yeni metin kutusu için başlık ön seçimi (bkz. _kHeadingFontSizePresets ve
+  // toolbar'daki "Başlık" düğmesi) — model birimi, _getVisualFontSize ile
+  // ekrana ölçeklenir. Varsayılan "Normal" (eski sabit 12.0 davranışıyla aynı).
+  double _textFontSize = 12.0;
   // Checklist aracı da metin aracıyla aynı şekilde çalışır: aktifken sayfada
   // dokunulan satıra yeni bir checklist bloğu açar (bkz. _isTextMode ile
   // aynı desen, pointerDown handler'daki kullanım).
@@ -392,6 +411,15 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
   // kaydırılan transform'un eski hâli (madde 7) — klavye kapanınca geri
   // uygulanır. null = şu anda kaydırma yapılmamış.
   Matrix4? _preKeyboardShiftTransform;
+  // _adjustForKeyboard'ın imleç-takip kaydırmasını ANINDA sıçratmak yerine
+  // yumuşak bir tween ile uygular (bkz. _animateCanvasShiftTo) — aksi hâlde
+  // her tuş vuruşunda tuval göz kırpar gibi zıplardı. Kaydırma her zaman SAF
+  // bir Y-ötelemesi olduğundan (yalnızca entry(1,3) değişir), tüm Matrix4'ü
+  // değil sadece bu tek bileşeni tween ediyoruz — Matrix4Tween'in
+  // rotasyon/ölçek ayrıştırmasına hiç ihtiyaç yok ve daha öngörülebilir.
+  late final AnimationController _keyboardShiftAnimController;
+  Animation<double>? _keyboardShiftAnim;
+  Matrix4? _keyboardShiftBaseMatrix;
 
   bool _isSearchMode = false;
   String _searchQuery = '';
@@ -425,6 +453,17 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
     _textController.addListener(_onTextSuggestionChanged);
     _checklistRowController.addListener(_onChecklistSuggestionChanged);
     WidgetsBinding.instance.addObserver(this);
+    _keyboardShiftAnimController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 180),
+    )..addListener(() {
+        final ty = _keyboardShiftAnim?.value;
+        final base = _keyboardShiftBaseMatrix;
+        if (ty == null || base == null) return;
+        final m = base.clone();
+        m.setEntry(1, 3, ty);
+        _transformationController.value = m;
+      });
   }
 
   String _normalizePdfSearchText(String value) {
@@ -1169,6 +1208,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
     _viewportRepaintTick.dispose();
     _transformationController.removeListener(_onScrollChanged);
     _transformationController.dispose();
+    _keyboardShiftAnimController.dispose();
     _penChannel.setMethodCallHandler(null);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -1196,23 +1236,75 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
     WidgetsBinding.instance.addPostFrameCallback((_) => _adjustForKeyboard());
   }
 
+  /// Aktif düzenlenen metin kutusunda imlecin (caret) kutu içindeki yerel
+  /// (dx, dy) konumu — gerçek düzenleyici TextField'la BİREBİR aynı
+  /// stil/strut/genişlik/textScaler ile ölçülür (bkz. _measureTextContentHeight
+  /// ve _kCanvasTextScaler dokümanı) ki kırılma noktaları hiç sapmasın.
+  /// Checklist'teki satır-bazlı `_caretLineIndex` eşdeğeridir; ama burada
+  /// metin `\n` olmadan da sarmalanabildiğinden tam piksel ofseti gerekir.
+  Offset _textCaretLocalOffset(model.TextData t, String text, int caretOffset) {
+    final painter = TextPainter(
+      text: TextSpan(
+        text: text.isEmpty ? ' ' : text,
+        style: _noteTextStyle(t),
+      ),
+      textDirection: TextDirection.ltr,
+      textScaler: _kCanvasTextScaler,
+      strutStyle: StrutStyle(
+        fontFamily: kNoteFontFamily,
+        fontSize: _getVisualFontSize(t.fontSize),
+        height: _kTextLineHeightMultiplier,
+        forceStrutHeight: true,
+      ),
+    )..layout(
+        maxWidth: (_kTextBoxWidth - 2 * _kTextHorizontalPadding).clamp(
+          1.0,
+          double.infinity,
+        ),
+      );
+    final clamped = caretOffset.clamp(0, text.length);
+    return painter.getOffsetForCaret(
+      TextPosition(offset: clamped),
+      Rect.zero,
+    );
+  }
+
   /// Aktif düzenleyicinin ekran konumunu geçerli görünür yüksekliğe
   /// ([_viewportHeight]) göre kontrol eder; klavye tarafından
   /// kapatılıyorsa tuvali yukarı kaydırır, artık kapatılmıyorsa (klavye
   /// kapandı) önceki konuma döner. Kıyaslama her zaman kaydırma öncesi
   /// (orijinal) matrise göre yapılır — aksi hâlde kendi düzeltmemizin
   /// etkisini ölçüp yanlışlıkla geri alırız.
+  ///
+  /// Her iki dal da (metin kutusu VE checklist) imlecin bulunduğu SATIRI
+  /// hedefler, bloğun tamamını değil — eskiden metin kutusu dalı kutunun
+  /// TEPESİNİ ve TÜM yüksekliğini kullanıyordu, bu da uzun/çok satırlı
+  /// kutularda her tuş vuruşunda alakasız, büyük ve ANINDA (animasyonsuz)
+  /// bir kaydırmaya yol açıyordu — bildirilen "imleç zıplıyor" hatasının
+  /// kök nedeni buydu.
   void _adjustForKeyboard() {
     if (!mounted) return;
     final activeNote = ref.read(activeNoteProvider);
     if (activeNote == null) return;
 
     Offset? localPos;
+    double lineHeight = _kChecklistRowHeight;
     if (_activeEditingTextId != null) {
       final t = activeNote.texts
           .where((t) => t.id == _activeEditingTextId)
           .firstOrNull;
-      if (t != null) localPos = Offset(t.x, t.y);
+      if (t != null) {
+        final caret = _textCaretLocalOffset(
+          t,
+          _textController.text,
+          _textController.selection.baseOffset,
+        );
+        localPos = Offset(
+          t.x + _kTextHorizontalPadding + caret.dx,
+          t.y + _kTextVerticalPadding + caret.dy,
+        );
+        lineHeight = _getVisualFontSize(t.fontSize) * _kTextLineHeightMultiplier;
+      }
     } else if (_activeEditingChecklistId != null) {
       final c = _findChecklist(activeNote, _activeEditingChecklistId!);
       if (c != null) {
@@ -1224,6 +1316,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
           offsetY += heights[i];
         }
         localPos = Offset(c.x, c.y + offsetY);
+        lineHeight = _kChecklistRowHeight;
       }
     }
     if (localPos == null) return;
@@ -1231,27 +1324,44 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
     final baseMatrix =
         _preKeyboardShiftTransform ?? _transformationController.value;
     final screenPos = MatrixUtils.transformPoint(baseMatrix, localPos);
-    final activeText = _activeEditingTextId == null
-        ? null
-        : activeNote.texts.where((t) => t.id == _activeEditingTextId).firstOrNull;
-    final estimatedFieldHeight = activeText != null
-        ? _requiredTextHeight(activeText)
-        : _kChecklistRowHeight;
     final editorScale = baseMatrix.entry(1, 1).abs().clamp(0.5, 4.0);
-    final fieldBottom = screenPos.dy + estimatedFieldHeight * editorScale;
+    final fieldBottom = screenPos.dy + lineHeight * editorScale;
 
     if (fieldBottom > _viewportHeight) {
       final overlap = fieldBottom - _viewportHeight + 12.0;
       final shifted = baseMatrix.clone();
       shifted.setEntry(1, 3, baseMatrix.entry(1, 3) - overlap);
       _preKeyboardShiftTransform ??= baseMatrix.clone();
-      _transformationController.value = shifted;
+      _animateCanvasShiftTo(shifted);
     } else if (_preKeyboardShiftTransform != null) {
-      setState(() {
-        _transformationController.value = _preKeyboardShiftTransform!;
-        _preKeyboardShiftTransform = null;
-      });
+      final restore = _preKeyboardShiftTransform!;
+      _preKeyboardShiftTransform = null;
+      _animateCanvasShiftTo(restore);
     }
+  }
+
+  /// [target]'a (yalnızca Y-ötelemesi farklı bir matrise) yumuşak geçiş —
+  /// bkz. _keyboardShiftAnimController dokümanı. Zaten devam eden bir
+  /// animasyon varsa onun güncel (henüz tamamlanmamış) konumundan devam eder,
+  /// böylece art arda hızlı tuş vuruşları animasyonu sıfırlayıp tekrar
+  /// başlatmaz — pürüzsüz tek bir hareket gibi hissettirir.
+  void _animateCanvasShiftTo(Matrix4 target) {
+    final currentTy = _transformationController.value.entry(1, 3);
+    final targetTy = target.entry(1, 3);
+    if ((currentTy - targetTy).abs() < 0.5) {
+      _transformationController.value = target;
+      return;
+    }
+    _keyboardShiftBaseMatrix = target;
+    _keyboardShiftAnim = Tween<double>(begin: currentTy, end: targetTy).animate(
+      CurvedAnimation(
+        parent: _keyboardShiftAnimController,
+        curve: Curves.easeOutCubic,
+      ),
+    );
+    _keyboardShiftAnimController
+      ..stop()
+      ..forward(from: 0.0);
   }
 
   /// Düzenleme commit edilirken (klavye henüz `didChangeMetrics` ile
@@ -2718,6 +2828,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                       hasPdf,
                     ),
                   ),
+                  textScaler: _kCanvasTextScaler,
                   textHeightBehavior: const TextHeightBehavior(
                     applyHeightToFirstAscent: true,
                     applyHeightToLastDescent: true,
@@ -2767,6 +2878,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
     final baseStyle = TextStyle(
       fontFamily: kNoteFontFamily,
       fontWeight: textData.isBold ? FontWeight.bold : FontWeight.normal,
+      fontStyle: textData.isItalic ? FontStyle.italic : FontStyle.normal,
       fontSize: _getVisualFontSize(textData.fontSize),
     );
     final text = textData.text;
@@ -2914,6 +3026,9 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
     ThemeData theme,
   ) {
     final row = c.rows[index];
+    // Madde işaretli listede "checked" anlamsızdır: çizgi/soluklaştırma yok,
+    // checkbox yerine bir madde noktası gösterilir (bkz. ChecklistData.isBulletList).
+    final showChecked = !c.isBulletList && row.checked;
     return SizedBox(
       height: height,
       child: Row(
@@ -2923,15 +3038,18 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
             width: _kChecklistCheckboxWidth,
             height: _kChecklistRowHeight,
             child: Center(
-              child: Checkbox(
-                value: row.checked,
-                shape: const RoundedRectangleBorder(
-                  borderRadius: BorderRadius.zero,
-                ),
-                visualDensity: VisualDensity.standard,
-                materialTapTargetSize: MaterialTapTargetSize.padded,
-                onChanged: (_) => _toggleChecklistRow(activeNote, c.id, row.id),
-              ),
+              child: c.isBulletList
+                  ? _buildBulletMarker(theme)
+                  : Checkbox(
+                      value: row.checked,
+                      shape: const RoundedRectangleBorder(
+                        borderRadius: BorderRadius.zero,
+                      ),
+                      visualDensity: VisualDensity.standard,
+                      materialTapTargetSize: MaterialTapTargetSize.padded,
+                      onChanged: (_) =>
+                          _toggleChecklistRow(activeNote, c.id, row.id),
+                    ),
             ),
           ),
           Expanded(
@@ -2941,10 +3059,11 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
               child: Text(
                 row.text.isEmpty ? ' ' : row.text,
                 strutStyle: _checklistStrutStyle(),
+                textScaler: _kCanvasTextScaler,
                 style: _checklistTextStyle().copyWith(
-                  decoration: row.checked ? TextDecoration.lineThrough : null,
+                  decoration: showChecked ? TextDecoration.lineThrough : null,
                   decorationColor: theme.colorScheme.onSurfaceVariant,
-                  color: row.checked
+                  color: showChecked
                       ? theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.5)
                       : theme.colorScheme.onSurface,
                 ),
@@ -2964,6 +3083,19 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  /// Madde işaretli liste (bkz. ChecklistData.isBulletList) satırı için
+  /// checkbox yerine gösterilen sabit madde noktası.
+  Widget _buildBulletMarker(ThemeData theme) {
+    return Container(
+      width: 6,
+      height: 6,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: theme.colorScheme.onSurface,
       ),
     );
   }
@@ -3034,60 +3166,78 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                       decoration: BoxDecoration(
                         color: canvasBackgroundColor.withValues(alpha: 0.001),
                       ),
-                      child: TextField(
-                        controller: _textController,
-                        focusNode: _textFocusNode,
-                        autofocus: true,
-                        minLines: 1,
-                        maxLines: null,
-                        autocorrect: false,
-                        // Klavye önerileri açık: Android klavyesi kelime
-                        // tamamlama gösterebilsin (uygulama içi öneri çubuğuyla
-                        // birlikte çalışır).
-                        enableSuggestions: true,
-                        // VARDİYA RAPORU açıkken yazılan harfler anında büyük harfe çevrilir.
-                        // Harfleri klavye büyütür (tahmin çubuğu bozulmaz); formatter
-                        // yalnızca kelime bittikten sonra kalan küçük harfleri düzeltir.
-                        textCapitalization:
-                            ref.read(settingsProvider).isVardiyaRaporuEnabled
-                            ? TextCapitalization.characters
-                            : TextCapitalization.none,
-                        inputFormatters: [
-                          if (ref.read(settingsProvider).isVardiyaRaporuEnabled)
-                            const TurkishUpperCaseFormatter(),
-                        ],
-                        keyboardType: TextInputType.multiline,
-                        textAlignVertical: TextAlignVertical.top,
-                        strutStyle: StrutStyle(
-                          fontFamily: kNoteFontFamily,
-                          fontSize: _getVisualFontSize(textData.fontSize),
-                          height: _kTextLineHeightMultiplier,
-                          forceStrutHeight: true,
+                      // MediaQuery override: bkz. _kCanvasTextScaler dokümanı —
+                      // TextField'ın kendi textScaler parametresi yok, ambient
+                      // MediaQuery'den miras alır; bu sarmalama olmadan ölçüm
+                      // (_measureTextContentHeight) ve imleç takibi
+                      // (_adjustForKeyboard) cihazın sistem yazı tipi
+                      // ölçeğinde sapabilir.
+                      child: MediaQuery(
+                        data: MediaQuery.of(
+                          context,
+                        ).copyWith(textScaler: _kCanvasTextScaler),
+                        child: TextField(
+                          controller: _textController,
+                          focusNode: _textFocusNode,
+                          autofocus: true,
+                          minLines: 1,
+                          maxLines: null,
+                          autocorrect: false,
+                          // Klavye önerileri açık: Android klavyesi kelime
+                          // tamamlama gösterebilsin (uygulama içi öneri çubuğuyla
+                          // birlikte çalışır).
+                          enableSuggestions: true,
+                          // VARDİYA RAPORU açıkken yazılan harfler anında büyük harfe çevrilir.
+                          // Harfleri klavye büyütür (tahmin çubuğu bozulmaz); formatter
+                          // yalnızca kelime bittikten sonra kalan küçük harfleri düzeltir.
+                          textCapitalization:
+                              ref.read(settingsProvider).isVardiyaRaporuEnabled
+                              ? TextCapitalization.characters
+                              : TextCapitalization.none,
+                          inputFormatters: [
+                            if (ref
+                                .read(settingsProvider)
+                                .isVardiyaRaporuEnabled)
+                              const TurkishUpperCaseFormatter(),
+                          ],
+                          keyboardType: TextInputType.multiline,
+                          textAlignVertical: TextAlignVertical.top,
+                          strutStyle: StrutStyle(
+                            fontFamily: kNoteFontFamily,
+                            fontSize: _getVisualFontSize(textData.fontSize),
+                            height: _kTextLineHeightMultiplier,
+                            forceStrutHeight: true,
+                          ),
+                          scrollPadding: EdgeInsets.zero,
+                          contextMenuBuilder: (menuContext, editableTextState) =>
+                              _buildTextEditorContextMenu(
+                                menuContext,
+                                editableTextState,
+                                activeNote,
+                                scale,
+                              ),
+                          style: _noteTextStyle(textData).copyWith(
+                            color:
+                                (!hasPdf &&
+                                    canvasBackgroundColor == Colors.black &&
+                                    textData.colorValue ==
+                                        Colors.black.toARGB32())
+                                ? Colors.white
+                                : Color(textData.colorValue),
+                          ),
+                          decoration: const InputDecoration(
+                            border: InputBorder.none,
+                            isDense: true,
+                            contentPadding: EdgeInsets.zero,
+                          ),
+                          onChanged: (value) => _handleActiveTextChanged(
+                            activeNote,
+                            textData,
+                            value,
+                          ),
+                          onSubmitted: (_) =>
+                              _commitActiveTextEdit(activeNote),
                         ),
-                        scrollPadding: EdgeInsets.zero,
-                        contextMenuBuilder: (menuContext, editableTextState) =>
-                            _buildTextEditorContextMenu(
-                              menuContext,
-                              editableTextState,
-                              activeNote,
-                              scale,
-                            ),
-                        style: _noteTextStyle(textData).copyWith(
-                          color:
-                              (!hasPdf &&
-                                  canvasBackgroundColor == Colors.black &&
-                                  textData.colorValue == Colors.black.toARGB32())
-                              ? Colors.white
-                              : Color(textData.colorValue),
-                        ),
-                        decoration: const InputDecoration(
-                          border: InputBorder.none,
-                          isDense: true,
-                          contentPadding: EdgeInsets.zero,
-                        ),
-                        onChanged: (value) =>
-                            _handleActiveTextChanged(activeNote, textData, value),
-                        onSubmitted: (_) => _commitActiveTextEdit(activeNote),
                       ),
                     );
                   },
@@ -3298,21 +3448,27 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                                     width: _kChecklistCheckboxWidth,
                                     height: _kChecklistRowHeight,
                                     child: Center(
-                                      child: Checkbox(
-                                        value: i < rows.length && rows[i].checked,
-                                        shape: const RoundedRectangleBorder(
-                                          borderRadius: BorderRadius.zero,
-                                        ),
-                                        visualDensity: VisualDensity.standard,
-                                        materialTapTargetSize:
-                                            MaterialTapTargetSize.padded,
-                                        onChanged: i < rows.length
-                                            ? (_) => _toggleChecklistRowInSession(
-                                                activeNote,
-                                                i,
-                                              )
-                                            : null,
-                                      ),
+                                      child: current.isBulletList
+                                          ? _buildBulletMarker(theme)
+                                          : Checkbox(
+                                              value:
+                                                  i < rows.length &&
+                                                  rows[i].checked,
+                                              shape: const RoundedRectangleBorder(
+                                                borderRadius: BorderRadius.zero,
+                                              ),
+                                              visualDensity:
+                                                  VisualDensity.standard,
+                                              materialTapTargetSize:
+                                                  MaterialTapTargetSize.padded,
+                                              onChanged: i < rows.length
+                                                  ? (_) =>
+                                                        _toggleChecklistRowInSession(
+                                                          activeNote,
+                                                          i,
+                                                        )
+                                                  : null,
+                                            ),
                                     ),
                                   ),
                                 ),
@@ -3341,45 +3497,60 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                               _deleteChecklistBlock(activeNote, checklistId);
                               return KeyEventResult.handled;
                             },
-                            child: TextField(
-                              controller: _checklistRowController,
-                              focusNode: _checklistRowFocusNode,
-                              autofocus: true,
-                              minLines: 1,
-                              maxLines: null,
-                              keyboardType: TextInputType.multiline,
-                              // Bkz. ana metin kutusu TextField'ındaki aynı ayarın
-                              // yorumu: otomatik düzeltme composing bölgesi Backspace'i
-                              // yutabiliyor.
-                              autocorrect: false,
-                              enableSuggestions: true,
-                              textCapitalization:
-                                  ref.read(settingsProvider).isVardiyaRaporuEnabled
-                                  ? TextCapitalization.characters
-                                  : TextCapitalization.none,
-                              inputFormatters: [
-                                if (ref
-                                    .read(settingsProvider)
-                                    .isVardiyaRaporuEnabled)
-                                  const TurkishUpperCaseFormatter(),
-                              ],
-                              textAlignVertical: TextAlignVertical.top,
-                              scrollPadding: EdgeInsets.zero,
-                              strutStyle: _checklistStrutStyle(),
-                              style: _checklistTextStyle().copyWith(
-                                color: theme.colorScheme.onSurface,
-                              ),
-                              contextMenuBuilder:
-                                  (menuContext, editableTextState) =>
-                                      buildEnlargedTextSelectionToolbar(
-                                        menuContext,
-                                        editableTextState,
-                                        extraScale: scale <= 0 ? 1.0 : 1.0 / scale,
-                                      ),
-                              decoration: const InputDecoration(
-                                border: InputBorder.none,
-                                isDense: true,
-                                contentPadding: EdgeInsets.zero,
+                            // MediaQuery override: TextField kendi textScaler
+                            // parametresine sahip değil, ambient MediaQuery'den
+                            // miras alır — bu yüzden sarmalamak, ölçüm
+                            // TextPainter'ı ve görüntü Text'leriyle aynı sabit
+                            // ölçeği (_kCanvasTextScaler) garanti etmenin tek
+                            // yolu (bkz. o sabitin dokümantasyonu).
+                            child: MediaQuery(
+                              data: MediaQuery.of(
+                                context,
+                              ).copyWith(textScaler: _kCanvasTextScaler),
+                              child: TextField(
+                                controller: _checklistRowController,
+                                focusNode: _checklistRowFocusNode,
+                                autofocus: true,
+                                minLines: 1,
+                                maxLines: null,
+                                keyboardType: TextInputType.multiline,
+                                // Bkz. ana metin kutusu TextField'ındaki aynı ayarın
+                                // yorumu: otomatik düzeltme composing bölgesi Backspace'i
+                                // yutabiliyor.
+                                autocorrect: false,
+                                enableSuggestions: true,
+                                textCapitalization:
+                                    ref
+                                        .read(settingsProvider)
+                                        .isVardiyaRaporuEnabled
+                                    ? TextCapitalization.characters
+                                    : TextCapitalization.none,
+                                inputFormatters: [
+                                  if (ref
+                                      .read(settingsProvider)
+                                      .isVardiyaRaporuEnabled)
+                                    const TurkishUpperCaseFormatter(),
+                                ],
+                                textAlignVertical: TextAlignVertical.top,
+                                scrollPadding: EdgeInsets.zero,
+                                strutStyle: _checklistStrutStyle(),
+                                style: _checklistTextStyle().copyWith(
+                                  color: theme.colorScheme.onSurface,
+                                ),
+                                contextMenuBuilder:
+                                    (menuContext, editableTextState) =>
+                                        buildEnlargedTextSelectionToolbar(
+                                          menuContext,
+                                          editableTextState,
+                                          extraScale: scale <= 0
+                                              ? 1.0
+                                              : 1.0 / scale,
+                                        ),
+                                decoration: const InputDecoration(
+                                  border: InputBorder.none,
+                                  isDense: true,
+                                  contentPadding: EdgeInsets.zero,
+                                ),
                               ),
                             ),
                           ),
@@ -3543,6 +3714,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
     return TextStyle(
       fontFamily: kNoteFontFamily,
       fontWeight: t.isBold ? FontWeight.bold : FontWeight.normal,
+      fontStyle: t.isItalic ? FontStyle.italic : FontStyle.normal,
       fontSize: _getVisualFontSize(t.fontSize),
       height: _kTextLineHeightMultiplier,
     );
@@ -3558,6 +3730,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
         style: _noteTextStyle(textData),
       ),
       textDirection: TextDirection.ltr,
+      textScaler: _kCanvasTextScaler,
       textHeightBehavior: const TextHeightBehavior(
         applyHeightToFirstAscent: true,
         applyHeightToLastDescent: true,
@@ -3596,10 +3769,11 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
   /// 800px genişliğindeki sanal tuvalde ve mobil ekran ölçeklemesinde
   /// metnin rahat ve belirgin okunabilmesi için görsel tasarım boyutu ölçeklendirilir.
   double _getVisualFontSize(double modelFontSize) {
-    if (modelFontSize <= 14.0) {
-      return modelFontSize * 3.0; // 12.0 * 3.0 = 36.0 px
-    }
-    return 36.0;
+    // Eskiden 14pt üstü her değer düz 36px'e sabitlenirdi (bu dal hiçbir
+    // zaman tetiklenmiyordu — mevcut notların fontSize'ı her zaman 12.0'dır).
+    // Başlık ön ayarları (bkz. _kHeadingFontSizePresets) artık gerçekten
+    // büyük render edilsin diye ölçek her değerde doğrusal uygulanır.
+    return modelFontSize * 3.0;
   }
 
   void _focusTextNode() {
@@ -3679,6 +3853,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
       ),
       textDirection: TextDirection.ltr,
       strutStyle: _checklistStrutStyle(),
+      textScaler: _kCanvasTextScaler,
     )..layout(maxWidth: _kChecklistTextWidth);
     return math.max(1, painter.computeLineMetrics().length);
   }
@@ -3805,8 +3980,9 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
       width: _kTextBoxWidth,
       height: defaultHeight,
       colorValue: _selectedColor.toARGB32(),
-      fontSize: 12.0, // Gerçekte Calibri 12 boyutunda
+      fontSize: _textFontSize,
       isBold: _isTextBold,
+      isItalic: _isTextItalic,
     );
     setState(() {
       activeNote.texts.add(newText);
@@ -3922,7 +4098,12 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
   /// Aktif düzenlenen metin kutusunu checklist bloğuna çevirir: her metin
   /// satırı ayrı bir checklist satırı olur ve düzenlemeye blok içinde devam
   /// edilir (madde: düz metin/checklist tek tıkla dönüştürülebilmeli).
-  void _convertActiveTextToChecklist(model.InknoteModel activeNote) {
+  /// [asBulletList] true ise blok checkbox yerine madde işaretli liste olarak
+  /// açılır (bkz. toolbar'daki "Liste" düğmesi).
+  void _convertActiveTextToChecklist(
+    model.InknoteModel activeNote, {
+    bool asBulletList = false,
+  }) {
     final id = _activeEditingTextId;
     if (id == null) return;
     final textData = activeNote.texts.where((t) => t.id == id).firstOrNull;
@@ -3940,6 +4121,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
       colorValue: textData.colorValue,
       fontSize: textData.fontSize,
       isBold: textData.isBold,
+      isItalic: textData.isItalic,
     );
 
     activeNote.texts.removeWhere((t) => t.id == id);
@@ -3955,6 +4137,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
       width: _kChecklistDefaultWidth,
       colorValue: snapshotText.colorValue,
       rows: rows,
+      isBulletList: asBulletList,
     );
 
     setState(() {
@@ -3992,6 +4175,44 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
             },
           ),
         );
+  }
+
+  /// Aktif düzenlenen checklist bloğunu checkbox-listesi ⇄ madde işaretli
+  /// liste arasında yerinde çevirir (bkz. toolbar'daki "Liste" düğmesi).
+  void _toggleActiveChecklistBulletList(model.InknoteModel activeNote) {
+    final checklistId = _activeEditingChecklistId;
+    if (checklistId == null) return;
+    final c = _findChecklist(activeNote, checklistId);
+    if (c == null) return;
+    final next = !c.isBulletList;
+    setState(() {
+      c.isBulletList = next;
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+    ref
+        .read(canvasHistoryProvider.notifier)
+        .push(
+          UndoableAction(
+            undo: () => _setChecklistBulletList(activeNote, checklistId, !next),
+            redo: () => _setChecklistBulletList(activeNote, checklistId, next),
+          ),
+        );
+  }
+
+  void _setChecklistBulletList(
+    model.InknoteModel activeNote,
+    String checklistId,
+    bool value,
+  ) {
+    if (!mounted) return;
+    final c = _findChecklist(activeNote, checklistId);
+    if (c == null) return;
+    setState(() {
+      c.isBulletList = value;
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
   }
 
   /// Ters yön: aktif düzenlenen checklist bloğunu tek bir metin kutusuna
@@ -4866,6 +5087,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
             colorValue: t.colorValue,
             fontSize: t.fontSize,
             isBold: t.isBold,
+            isItalic: t.isItalic,
           ),
         )
         .toList();
@@ -4886,6 +5108,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                   ),
                 )
                 .toList(),
+            isBulletList: c.isBulletList,
           ),
         )
         .toList();
@@ -5134,43 +5357,125 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
   /// Silgi butonuna, silgi zaten aktifken tekrar basıldığında kalınlık
   /// menüsünü butonun hemen altında açar (madde 6). Silgi modu menü açıkken
   /// de aktif kalmaya devam eder.
-  Future<void> _showEraserThicknessMenu(BuildContext anchorContext) async {
-    final position = _menuPositionBelow(anchorContext);
-    if (position == null) return;
-
-    final selected = await showMenu<double>(
-      context: anchorContext,
-      position: position,
-      items: [
-        PopupMenuItem(
-          value: 10.0,
-          child: const Center(
-            child: Icon(Icons.crop_square, size: 10, color: Colors.grey),
-          ),
-        ),
-        PopupMenuItem(
-          value: 20.0,
-          child: const Center(
-            child: Icon(Icons.crop_square, size: 20, color: Colors.grey),
-          ),
-        ),
-        PopupMenuItem(
-          value: 40.0,
-          child: const Center(
-            child: Icon(Icons.crop_square, size: 40, color: Colors.grey),
-          ),
-        ),
-      ],
+  Future<void> _showEraserThicknessMenu(BuildContext anchorContext) {
+    return _showThicknessSliderMenu(
+      anchorContext: anchorContext,
+      initial: _eraserSize,
+      min: 5.0,
+      max: 80.0,
+      previewBuilder: (size) => Icon(
+        Icons.crop_square,
+        size: size.clamp(6.0, 56.0),
+        color: Colors.grey,
+      ),
+      onChanged: (v) => setState(() => _eraserSize = v),
     );
-    if (selected != null && mounted) {
-      setState(() => _eraserSize = selected);
-    }
   }
 
   /// El Yazısı butonuna, kalem modu zaten aktifken tekrar basıldığında
   /// çizgi kalınlığı menüsünü butonun hemen altında açar (madde 6) — daha
   /// önce toolbar'da ayrı duran çizgi kalınlığı seçicisinin yerini alır.
-  Future<void> _showPenThicknessMenu(BuildContext anchorContext) async {
+  Future<void> _showPenThicknessMenu(BuildContext anchorContext) {
+    return _showThicknessSliderMenu(
+      anchorContext: anchorContext,
+      initial: _strokeSize,
+      min: 0.5,
+      max: 20.0,
+      previewBuilder: (size) => Container(
+        width: 56,
+        height: size.clamp(0.5, 20.0),
+        color: Colors.grey,
+      ),
+      onChanged: (v) => setState(() => _strokeSize = v),
+    );
+  }
+
+  /// Kalem/silgi kalınlığı için ondalıklı (0.5 adımlı), hassas bir Slider
+  /// içeren popup menü — eskiden her biri yalnızca 3 sabit kademeden (ör.
+  /// 2/5/10) seçim yaptıran `showMenu<double>` çağrılarının yerini alır.
+  /// [PopupMenuItem.enabled]`false` olduğundan item'ın kendi InkWell'i
+  /// Slider'ın sürükleme jestiyle çakışmaz (Slider kendi GestureDetector'ını
+  /// normal şekilde kazanır); menü yalnızca dışarı dokunulunca kapanır, bu
+  /// sırada her sürükleme adımı [onChanged] ile canlı uygulanır.
+  Future<void> _showThicknessSliderMenu({
+    required BuildContext anchorContext,
+    required double initial,
+    required double min,
+    required double max,
+    required Widget Function(double size) previewBuilder,
+    required ValueChanged<double> onChanged,
+  }) async {
+    final position = _menuPositionBelow(anchorContext);
+    if (position == null) return;
+
+    // `current`, StatefulBuilder'ın DIŞINDA tutulur: builder her
+    // setMenuState'te yeniden çağrılsa da bu değişken showMenu çağrısı
+    // boyunca TEK seferlik oluşturulur — builder içinde olsaydı her
+    // yeniden çizimde `initial`e sıfırlanır, Slider hiç hareket edemezdi.
+    var current = initial;
+    await showMenu<void>(
+      context: anchorContext,
+      position: position,
+      items: [
+        PopupMenuItem<void>(
+          enabled: false,
+          child: StatefulBuilder(
+            builder: (context, setMenuState) {
+              return SizedBox(
+                width: 260,
+                child: Row(
+                  children: [
+                    SizedBox(
+                      width: 56,
+                      height: 44,
+                      child: Center(child: previewBuilder(current)),
+                    ),
+                    Expanded(
+                      child: Slider(
+                        value: current,
+                        min: min,
+                        max: max,
+                        divisions: ((max - min) / 0.5).round(),
+                        label: current.toStringAsFixed(1),
+                        onChanged: (v) {
+                          setMenuState(() => current = v);
+                          onChanged(v);
+                        },
+                      ),
+                    ),
+                    SizedBox(
+                      width: 36,
+                      child: Text(
+                        current.toStringAsFixed(1),
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// Başlık ön ayarları: model birimi fontSize (bkz. _getVisualFontSize).
+  /// İlk değer ("Normal") notların her zaman sahip olduğu eski sabit 12.0.
+  static const List<(String, double)> _kHeadingFontSizePresets = [
+    ('Normal', 12.0),
+    ('Başlık', 16.0),
+    ('Büyük Başlık', 20.0),
+  ];
+
+  /// "Başlık" butonuna basınca açılan ön ayar menüsü (madde: Markdown tarzı
+  /// başlık biçimlendirmesi, ham sözdizimi olmadan tek tıkla). Aktif
+  /// düzenlenen bir metin kutusu varsa doğrudan onun fontSize'ını değiştirir;
+  /// yoksa bir sonraki YENİ metin kutusu için ön seçim olarak saklanır.
+  Future<void> _showHeadingMenu(
+    BuildContext anchorContext,
+    model.InknoteModel activeNote,
+  ) async {
     final position = _menuPositionBelow(anchorContext);
     if (position == null) return;
 
@@ -5178,29 +5483,34 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
       context: anchorContext,
       position: position,
       items: [
-        PopupMenuItem(
-          value: 2.0,
-          child: Center(
-            child: Container(width: 40, height: 2.0, color: Colors.grey),
+        for (final (label, size) in _kHeadingFontSizePresets)
+          PopupMenuItem(
+            value: size,
+            child: Text(
+              label,
+              style: TextStyle(
+                fontSize: 14 + (size - 12.0),
+                fontWeight: size > 12.0 ? FontWeight.bold : FontWeight.normal,
+              ),
+            ),
           ),
-        ),
-        PopupMenuItem(
-          value: 5.0,
-          child: Center(
-            child: Container(width: 40, height: 5.0, color: Colors.grey),
-          ),
-        ),
-        PopupMenuItem(
-          value: 10.0,
-          child: Center(
-            child: Container(width: 40, height: 10.0, color: Colors.grey),
-          ),
-        ),
       ],
     );
-    if (selected != null && mounted) {
-      setState(() => _strokeSize = selected);
-    }
+    if (selected == null || !mounted) return;
+    setState(() {
+      final activeId = _activeEditingTextId;
+      if (activeId != null) {
+        final text = activeNote.texts.where((t) => t.id == activeId).firstOrNull;
+        if (text != null) {
+          text.fontSize = selected;
+          text.height = _requiredTextHeight(text);
+          activeNote.updatedAt = DateTime.now();
+          ref.read(notesProvider.notifier).updateNote(activeNote);
+        }
+      } else {
+        _textFontSize = selected;
+      }
+    });
   }
 
   Widget _buildToolbar(
@@ -5387,6 +5697,77 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                         _isTextBold = !_isTextBold;
                       }
                     });
+                  },
+                ),
+
+              // Italic Toggle — Bold ile birebir aynı desen.
+              if (_isTextMode || _activeEditingTextId != null)
+                IconButton(
+                  icon: const Icon(Icons.format_italic),
+                  color:
+                      _isTextItalic ||
+                          (activeNote.texts
+                                  .where((t) => t.id == _activeEditingTextId)
+                                  .firstOrNull
+                                  ?.isItalic ??
+                              false)
+                      ? theme.colorScheme.primary
+                      : theme.colorScheme.onSurfaceVariant,
+                  tooltip: 'İtalik Yazı',
+                  onPressed: () {
+                    setState(() {
+                      if (_activeEditingTextId != null) {
+                        final text = activeNote.texts.firstWhere(
+                          (t) => t.id == _activeEditingTextId,
+                        );
+                        text.isItalic = !text.isItalic;
+                        activeNote.updatedAt = DateTime.now();
+                        ref.read(notesProvider.notifier).updateNote(activeNote);
+                      } else {
+                        _isTextItalic = !_isTextItalic;
+                      }
+                    });
+                  },
+                ),
+
+              // Başlık ön ayarları (madde: Markdown tarzı başlık, tek tıkla).
+              if (_isTextMode || _activeEditingTextId != null)
+                Builder(
+                  builder: (btnContext) => IconButton(
+                    icon: const Icon(Icons.title),
+                    color: theme.colorScheme.onSurfaceVariant,
+                    tooltip: 'Başlık',
+                    onPressed: () => _showHeadingMenu(btnContext, activeNote),
+                  ),
+                ),
+
+              // Liste: metin kutusunu/checklist bloğunu madde işaretli
+              // listeye çevirir ya da (hâlihazırda bir checklist
+              // düzenleniyorsa) checkbox ⇄ madde noktası arasında geçiş yapar.
+              if (_isTextMode ||
+                  _activeEditingTextId != null ||
+                  _activeEditingChecklistId != null)
+                IconButton(
+                  icon: const Icon(Icons.format_list_bulleted),
+                  color:
+                      (_activeEditingChecklistId != null &&
+                          (_findChecklist(
+                                    activeNote,
+                                    _activeEditingChecklistId!,
+                                  )?.isBulletList ??
+                              false))
+                      ? theme.colorScheme.primary
+                      : theme.colorScheme.onSurfaceVariant,
+                  tooltip: 'Liste',
+                  onPressed: () {
+                    if (_activeEditingChecklistId != null) {
+                      _toggleActiveChecklistBulletList(activeNote);
+                    } else {
+                      _convertActiveTextToChecklist(
+                        activeNote,
+                        asBulletList: true,
+                      );
+                    }
                   },
                 ),
 
@@ -6486,6 +6867,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
     }
 
     final completedStroke = _currentStroke!;
+    _tryAutoRecognizeShape(completedStroke);
     setState(() {
       activeNote.strokes.add(completedStroke);
       activeNote.updatedAt = DateTime.now();
@@ -6508,6 +6890,35 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
             redo: () => _restoreStroke(activeNote, completedStroke),
           ),
         );
+  }
+
+  /// Otomatik şekil algılama (madde 3): kalemle her çizimde, strok daha
+  /// `activeNote.strokes`'a eklenmeden/çizim önbelleğine/undo yığınına
+  /// girmeden HEMEN ÖNCE [stroke]'u yerinde (in place) kontrol eder — bir
+  /// daire/kare/üçgen/yıldıza yeterince benziyorsa noktalarını o şeklin temiz
+  /// vektör karşılığıyla DEĞİŞTİRİR; benzemiyorsa stroke dokunulmadan kalır.
+  /// Bu sayede geri kalan tüm boru hattı (undo/redo, çizim önbelleği,
+  /// serileştirme) hiç değişmeden tek bir Stroke'u işlemeye devam eder — ve
+  /// istenmeyen bir düzeltme, her zamanki gibi tek bir Geri Al ile iptal
+  /// edilebilir. Silgi ve fosforlu kalem strokları (bkz. sabit renk kodları,
+  /// _onPointerDown) hariç tutulur — yalnızca gerçek kalem/el yazısı
+  /// çizimleri denenir.
+  void _tryAutoRecognizeShape(model.Stroke stroke) {
+    if (stroke.color == '#00000000' || stroke.color == '#66FFF200') return;
+    final recognized = shape_recognition.recognizeShape([
+      for (final p in stroke.points) ui.Offset(p.x, p.y),
+    ]);
+    if (recognized == null) return;
+
+    final avgPressure = stroke.pressure.isEmpty
+        ? 0.5
+        : stroke.pressure.reduce((a, b) => a + b) / stroke.pressure.length;
+    stroke.points
+      ..clear()
+      ..addAll(recognized.points.map((o) => model.Point(o.dx, o.dy)));
+    stroke.pressure
+      ..clear()
+      ..addAll(List.filled(stroke.points.length, avgPressure));
   }
 
   void _removeLastStroke(model.InknoteModel activeNote, model.Stroke stroke) {
@@ -6819,6 +7230,7 @@ class StrokePainter extends CustomPainter {
       style: TextStyle(
         fontFamily: kNoteFontFamily,
         fontWeight: textData.isBold ? FontWeight.bold : FontWeight.normal,
+        fontStyle: textData.isItalic ? FontStyle.italic : FontStyle.normal,
         // textScale=1.0 → canvas render (model boyutu).
         // textScale=3.0 → thumbnail render (canvas ile eşdeğer görsel boyut).
         fontSize: textData.fontSize * textScale,

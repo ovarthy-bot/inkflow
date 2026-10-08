@@ -357,6 +357,7 @@ class TextData {
   int colorValue;
   double fontSize;
   bool isBold;
+  bool isItalic;
   // Selected-text coloring (see TextColorRange doc): ranges override
   // [colorValue] for the substring they cover; everything else renders in
   // [colorValue] as before. Empty for every block that was never recolored.
@@ -374,6 +375,7 @@ class TextData {
     required this.colorValue,
     required this.fontSize,
     this.isBold = false,
+    this.isItalic = false,
     List<TextColorRange>? colorRanges,
   }) : colorRanges = colorRanges ?? [];
 
@@ -412,6 +414,7 @@ class TextData {
     'colorValue': colorValue,
     'fontSize': fontSize,
     'isBold': isBold,
+    'isItalic': isItalic,
     'colorRanges': colorRanges.map((r) => r.toJson()).toList(),
   };
 
@@ -431,6 +434,7 @@ class TextData {
       colorValue: json['colorValue'],
       fontSize: (json['fontSize'] as num).toDouble(),
       isBold: json['isBold'] ?? false,
+      isItalic: json['isItalic'] ?? false,
       colorRanges: (json['colorRanges'] as List<dynamic>?)
           ?.map((r) => TextColorRange.fromJson(r as Map<String, dynamic>))
           .toList(),
@@ -468,6 +472,11 @@ class ChecklistData {
   double width;
   int colorValue;
   List<ChecklistRow> rows;
+  // true ise bu blok bir madde işaretli LİSTE'dir: satırlar checkbox yerine
+  // bir madde noktasıyla gösterilir ve "checked" alanı yok sayılır (bkz.
+  // toolbar'daki "Liste" düğmesi). Eski notlarda bu alan yoktur ve varsayılan
+  // false, yani her zamanki yapılacaklar-listesi davranışı değişmez.
+  bool isBulletList;
 
   ChecklistData({
     required this.id,
@@ -476,6 +485,7 @@ class ChecklistData {
     this.width = 260.0,
     this.colorValue = 0xFF000000,
     List<ChecklistRow>? rows,
+    this.isBulletList = false,
   }) : rows = rows ?? [];
 
   Map<String, dynamic> toJson() => {
@@ -485,6 +495,7 @@ class ChecklistData {
     'width': width,
     'colorValue': colorValue,
     'rows': rows.map((r) => r.toJson()).toList(),
+    'isBulletList': isBulletList,
   };
 
   factory ChecklistData.fromJson(Map<String, dynamic> json) => ChecklistData(
@@ -498,6 +509,7 @@ class ChecklistData {
             ?.map((r) => ChecklistRow.fromJson(r as Map<String, dynamic>))
             .toList() ??
         [],
+    isBulletList: json['isBulletList'] ?? false,
   );
 }
 

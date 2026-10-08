@@ -206,12 +206,13 @@ class InknoteModelPdfExporter {
                                 child: pw.Text(
                                   textData.text,
                                   style: pw.TextStyle(
-                                    fontSize: textData.fontSize <= 14.0
-                                        ? textData.fontSize
-                                        : 12.0,
+                                    fontSize: textData.fontSize,
                                     fontWeight: textData.isBold
                                         ? pw.FontWeight.bold
                                         : pw.FontWeight.normal,
+                                    fontStyle: textData.isItalic
+                                        ? pw.FontStyle.italic
+                                        : pw.FontStyle.normal,
                                     color: PdfColor.fromInt(
                                       textData.colorValue,
                                     ),
@@ -241,31 +242,47 @@ class InknoteModelPdfExporter {
                                     crossAxisAlignment:
                                         pw.CrossAxisAlignment.center,
                                     children: [
-                                      pw.Container(
-                                        width: 14,
-                                        height: 14,
-                                        margin: const pw.EdgeInsets.only(
-                                          right: 10,
-                                        ),
-                                        decoration: pw.BoxDecoration(
-                                          border: pw.Border.all(
-                                            color: PdfColors.black,
-                                            width: 1,
+                                      if (c.isBulletList)
+                                        pw.Container(
+                                          width: 6,
+                                          height: 6,
+                                          margin: const pw.EdgeInsets.only(
+                                            left: 4,
+                                            right: 14,
                                           ),
-                                          color: row.checked
-                                              ? PdfColors.black
-                                              : null,
+                                          decoration: const pw.BoxDecoration(
+                                            shape: pw.BoxShape.circle,
+                                            color: PdfColors.black,
+                                          ),
+                                        )
+                                      else
+                                        pw.Container(
+                                          width: 14,
+                                          height: 14,
+                                          margin: const pw.EdgeInsets.only(
+                                            right: 10,
+                                          ),
+                                          decoration: pw.BoxDecoration(
+                                            border: pw.Border.all(
+                                              color: PdfColors.black,
+                                              width: 1,
+                                            ),
+                                            color: row.checked
+                                                ? PdfColors.black
+                                                : null,
+                                          ),
                                         ),
-                                      ),
                                       pw.Expanded(
                                         child: pw.Text(
                                           row.text,
                                           style: pw.TextStyle(
                                             fontSize: 12.0,
-                                            decoration: row.checked
+                                            decoration:
+                                                !c.isBulletList && row.checked
                                                 ? pw.TextDecoration.lineThrough
                                                 : pw.TextDecoration.none,
-                                            color: row.checked
+                                            color:
+                                                !c.isBulletList && row.checked
                                                 ? PdfColors.grey600
                                                 : PdfColors.black,
                                           ),
