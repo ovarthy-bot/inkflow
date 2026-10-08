@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -22,6 +23,19 @@ final StreamController<String> spenEvents =
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+
+  // Windows'a özgü: bazı dijitizer/sürücü kombinasyonlarında (örn. Samsung
+  // Galaxy Book S-Pen) kalem, ekranın yenileme hızıyla örtüşmeyen bir
+  // frekansta pointer event üretir; bu da UI thread'de çizim takılmasına
+  // (stutter) yol açar. GestureBinding'in resampling özelliği, ham pointer
+  // örneklerini kaybetmeden event işlenmesini frame/VSync zamanına göre
+  // yeniden örnekler ve bu uyumsuzluğu giderir. Diğer platformlardaki
+  // (Android S-Pen dahil) ve diğer Windows cihazlarındaki (örn. Asus Duo)
+  // mevcut davranışı etkilememesi için yalnızca Windows'ta açılır.
+  if (Platform.isWindows) {
+    GestureBinding.instance.resamplingEnabled = true;
+  }
+
   await dotenv.load(fileName: ".env");
 
   runApp(const ProviderScope(child: InkFlowApp()));
