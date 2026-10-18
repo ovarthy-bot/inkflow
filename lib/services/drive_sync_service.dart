@@ -1130,15 +1130,47 @@ class DriveSyncService {
     _removedAcc.remove(noteId);
   }
 
+  /// [target] üzerinde yarım kalmış bir dosya varsa (önceki deneme ağ
+  /// hatası/uygulama arka plana alınması yüzünden tamamlanamadıysa), indirme
+  /// baştan değil kaldığı yerden (HTTP Range) devam eder. Büyük PDF gibi
+  /// dosyalarda her denemenin sıfırdan başlaması yüzünden indirmenin hiç
+  /// tamamlanamamasını önler.
   Future<void> _downloadTo(String fileId, File target) async {
+    var existingLength = 0;
+    if (await target.exists()) {
+      existingLength = await target.length();
+    }
+
+    var downloadOptions = drive.DownloadOptions.fullMedia;
+    if (existingLength > 0) {
+      final meta = await _api.files.get(fileId, $fields: 'size') as drive.File;
+      final totalSize = int.tryParse(meta.size ?? '') ?? 0;
+      if (totalSize > 0 && existingLength >= totalSize) {
+        return; // Önceki denemede zaten tamamen indirilmiş.
+      } else if (totalSize > existingLength) {
+        downloadOptions = drive.PartialDownloadOptions(
+          drive.ByteRange(existingLength, totalSize - 1),
+        );
+      } else {
+        // Boyut alınamadı ya da yerel parça tutarsız: baştan indirilir.
+        existingLength = 0;
+      }
+    }
+
     final media =
-        await _api.files.get(
-              fileId,
-              downloadOptions: drive.DownloadOptions.fullMedia,
-            )
+        await _api.files.get(fileId, downloadOptions: downloadOptions)
             as drive.Media;
-    final sink = target.openWrite();
-    await media.stream.pipe(sink);
+    final sink = target.openWrite(
+      mode: existingLength > 0 ? FileMode.append : FileMode.write,
+    );
+    try {
+      await media.stream.pipe(sink);
+    } catch (e) {
+      // Zaten yazılmış parça diskte kalsın; bir sonraki deneme kaldığı
+      // yerden devam edebilsin.
+      await sink.close();
+      rethrow;
+    }
   }
 
   Future<void> _removeLocalNote(String noteId) async {
@@ -1186,13 +1218,13 @@ class DriveSyncService {
     final dir = await _assetsDir();
     final target = File(p.join(dir.path, name));
     final tmp = File('${target.path}.tmp');
-    try {
-      await _withRetry(() => _downloadTo(fileId, tmp));
-      await _replaceFile(tmp, target);
-    } catch (e) {
-      await _deleteQuietly(tmp);
-      rethrow;
-    }
+    // Hata halinde tmp silinmez: asset adları (bkz. file_storage_helper.dart)
+    // zaman damgalı ve kalıcıdır, aynı ad hiçbir zaman farklı içerikle
+    // yeniden yüklenmez. Böylece büyük bir PDF indirilirken bağlantı
+    // kesilse veya uygulama arka plana alınsa bile bir sonraki deneme
+    // kaldığı yerden devam eder.
+    await _withRetry(() => _downloadTo(fileId, tmp));
+    await _replaceFile(tmp, target);
   }
 
   /// Tam eşitlemede: uzaktaki asset'lerden yerelde olmayanları indirir,

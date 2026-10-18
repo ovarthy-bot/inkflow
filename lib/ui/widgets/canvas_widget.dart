@@ -3,6 +3,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:perfect_freehand/perfect_freehand.dart';
@@ -23,10 +24,13 @@ import '../../utils/file_storage_helper.dart';
 import '../../services/pdf_text_index_service.dart';
 import '../../services/ocr_eta_estimator.dart';
 import '../../utils/text_selection_toolbar_helper.dart';
+import '../../utils/duplicate_code_detector.dart';
 import 'voice/inline_voice_recorder_panel.dart';
 import '../../providers/suggestion_provider.dart';
+import '../../providers/phrase_snippet_provider.dart';
 import '../../services/canvas_clipboard_service.dart';
 import '../../services/suggestion/turkish_text.dart';
+import '../../services/suggestion/suggestion_service.dart';
 import '../../utils/shape_recognition.dart' as shape_recognition;
 
 class SearchResultItem {
@@ -169,7 +173,16 @@ const double _kChecklistDefaultWidth = 780.0; // Neredeyse tam sayfa genişliği
 /// genişlik" tasarımı (bkz. yukarıdaki not): her metin kutusu her zaman
 /// [_kPageContentLeft]'te başlar ve bu genişliktedir, kullanıcı tarafından
 /// yeniden boyutlandırılamaz.
-const double _kTextBoxWidth = _kChecklistDefaultWidth;
+///
+/// [_kChecklistDefaultWidth]'ten (780) KASITLI olarak daha dar: sayfanın sağ
+/// kenarına ([_kPdfCanvasPageWidth]=800) kadar dolduran bir metin kutusunda,
+/// Android'de sağdaki sistem kaydırma çubuğu/kenar jesti ile metin seçimi
+/// çakışıyor, kullanıcı kelime seçmeye çalışırken istemsizce scrollbar'a
+/// dokunuyordu. 36'lık boşluk, checklist'in sağdaki sil düğmesi sütunuyla
+/// ([_kChecklistDeleteWidth]) aynı genişlikte — sayfada tutarlı bir sağ kenar
+/// boşluğu oluşturur.
+const double _kTextBoxWidth =
+    _kPdfCanvasPageWidth - _kPageContentLeft - _kChecklistDeleteWidth;
 
 /// Checklist bloğu sütunları: checkbox | metin (satır kırılabilir) | sil.
 /// Görüntü, düzenleyici ve ölçüm bu değerleri birlikte kullanır; blok tam sayfa
@@ -193,11 +206,80 @@ const double _kChecklistTextWidth =
 /// ölçeğine ayrıca uymasına gerek yok.
 const TextScaler _kCanvasTextScaler = TextScaler.noScaling;
 
+/// Backspace/Delete'i bu süre kadar basılı tutmak sayfadaki TÜM metin
+/// kutularını siler (bkz. [_CanvasWidgetState._deleteAllHoldTimer]).
+const Duration _kDeleteAllHoldDuration = Duration(milliseconds: 600);
+
 // Text editor metrics are intentionally shared by measurement, rendering and
 // editing. Keeping these values in one place prevents the classic second-line
 // clipping caused by TextPainter/TextField using different line metrics.
 const double _kTextHorizontalPadding = 4.0;
 const double _kTextVerticalPadding = 8.0;
+
+/// VARDİYA RAPORU'nda mükerrer bakım kodlarını (NRC/A330/A320/EO) işaretlemek
+/// için kullanılan sabit renk — kullanıcı isteğiyle kırmızı (bkz.
+/// DuplicateCodeDetector). Kullanıcının elle seçtiği metin renginin ÜZERİNE
+/// geçer; bu geçersiz kılma yalnızca GÖRÜNTÜLEME anındadır, nota kalıcı
+/// olarak yazılmaz (bkz. _buildColoredTextSpans/_buildDuplicateHighlightedSpans/
+/// _HighlightingTextEditingController).
+const Color _kDuplicateCodeColor = Colors.redAccent;
+
+/// Mükerrer bakım kodlarını (bkz. [_kDuplicateCodeColor]) yalnızca
+/// GÖRÜNTÜLEME sırasında (düzenlenmeyen kutularda) değil, kullanıcı YAZARKEN
+/// de canlı olarak kırmızı gösterebilmek için kullanılan denetleyici.
+///
+/// Normal bir `TextField.style` tek bir renk uygular; `EditableText`in metni
+/// nasıl çizdiğini özelleştirmenin tek yolu denetleyicinin `buildTextSpan`
+/// metodunu geçersiz kılmaktır (bkz. "Renk" özelliğinin aynı kısıtı — o da
+/// yalnızca düzenleme bitince görünür; burada canlı önizleme istendiği için
+/// bu yöntem seçildi). [duplicateCodes], not değiştikçe
+/// `CanvasWidget._refreshDuplicateHighlighting` tarafından güncellenir.
+class _HighlightingTextEditingController extends TextEditingController {
+  Set<String> _duplicateCodes = const <String>{};
+
+  /// [codes] öncekiyle aynıysa hiçbir şey yapmaz (gereksiz yeniden çizimi
+  /// önler); farklıysa denetleyiciyi dinleyen `EditableText`i yeniden çizer.
+  void setDuplicateCodes(Set<String> codes) {
+    if (setEquals(_duplicateCodes, codes)) return;
+    _duplicateCodes = codes;
+    notifyListeners();
+  }
+
+  @override
+  TextSpan buildTextSpan({
+    required BuildContext context,
+    TextStyle? style,
+    required bool withComposing,
+  }) {
+    final text = this.text;
+    final ranges = DuplicateCodeDetector.matchRangesIn(text, _duplicateCodes);
+    if (ranges.isEmpty) {
+      return super.buildTextSpan(
+        context: context,
+        style: style,
+        withComposing: withComposing,
+      );
+    }
+    final spans = <TextSpan>[];
+    var cursor = 0;
+    for (final r in ranges) {
+      if (r.start > cursor) {
+        spans.add(TextSpan(text: text.substring(cursor, r.start)));
+      }
+      spans.add(
+        TextSpan(
+          text: text.substring(r.start, r.end),
+          style: const TextStyle(color: _kDuplicateCodeColor),
+        ),
+      );
+      cursor = r.end;
+    }
+    if (cursor < text.length) {
+      spans.add(TextSpan(text: text.substring(cursor)));
+    }
+    return TextSpan(style: style, children: spans);
+  }
+}
 
 /// Kelime önerisi çubuğunun içeriği: hangi düzenleyici ([controller]), hangi
 /// yarım kelime ([prefix]) ve hangi öneriler ([words]) gösterilecek.
@@ -242,6 +324,23 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
   bool _multiTouchGesture = false;
   bool _isStylusActive = false;
 
+  // --- Windows dokunmatik (parmak) kaydırma fiziği ---
+  // InteractiveViewer'ın varsayılan sürtünme katsayısı (_kDrag = 0.0000135,
+  // Flutter framework sabiti) parmak kaldırıldığında kaydırmayı çok hızlı
+  // durdurur; atalet (momentum) hissedilmez. Bu, SADECE Windows'ta ve
+  // SADECE tek parmak dokunmatik kaydırmada devreye giren, flick hızına
+  // göre dinamik ölçeklenen daha düşük bir katsayı ile telafi edilir.
+  // Fare tekerleği (ayrı bir onPointerSignal yolu kullanır), kalem/S-Pen
+  // çizimi ve iki parmaklı pinch/zoom bundan etkilenmez; diğer platformlarda
+  // _isWindowsTouchPan hiçbir zaman true olmadığından davranış değişmez.
+  static const double _kDefaultPanFriction = 0.0000135; // InteractiveViewer._kDrag
+  static const double _kWindowsTouchMinFriction = 0.0016;
+  static const double _kWindowsTouchMaxFriction = 0.022;
+  static const double _kWindowsTouchRefVelocity = 3000.0; // px/s "hızlı flick" referansı
+  VelocityTracker? _winTouchVelocityTracker;
+  bool _isWindowsTouchPan = false;
+  double _winTouchFriction = _kDefaultPanFriction;
+
   String _pullStatus = "none";
   double _viewportHeight = 1000.0;
   double _viewportWidth = 800.0;
@@ -271,7 +370,8 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
   // İlk commit'te normal "edit" action'ı push ETMEMEK, boş bırakılıp vazgeçilirse
   // ise create action'ını history'den iptal etmek için kullanılır.
   String? _newlyCreatedTextId;
-  final TextEditingController _textController = TextEditingController();
+  final _HighlightingTextEditingController _textController =
+      _HighlightingTextEditingController();
   final FocusNode _textFocusNode = FocusNode();
 
   // Checklist State — metin kutusuyla aynı "taze oluşturma / ekran-uzayında
@@ -292,7 +392,8 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
   // initState'te alınan notifier.
   late final NotesNotifier _notesNotifier;
   model.InknoteModel? _latestNote;
-  final TextEditingController _checklistRowController = TextEditingController();
+  final _HighlightingTextEditingController _checklistRowController =
+      _HighlightingTextEditingController();
   final FocusNode _checklistRowFocusNode = FocusNode();
   // Kelime önerisi çubuğunun durumu (bkz. _refreshWordSuggestions).
   final ValueNotifier<_WordSuggestions?> _wordSuggestions = ValueNotifier(null);
@@ -387,6 +488,12 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
   // tek etkileşim dokunmadır: "seçili" (ilk dokunuş) ile "düzenleniyor"
   // (_activeEditingTextId, ikinci dokunuş, klavye açık) birbirini dışlar.
   String? _selectedTextObjectId;
+  // Backspace/Delete basılı tutma algısı: tuş bırakılmadan [_kDeleteAllHoldDuration]
+  // geçerse sayfadaki TÜM metin kutuları silinir (bkz. _buildKeyboardShortcuts
+  // civarındaki Focus.onKeyEvent); erken bırakılırsa normal (tek seçili nesne)
+  // silme davranışı korunur.
+  Timer? _deleteAllHoldTimer;
+  bool _deleteAllHoldTriggered = false;
   bool _isManipulatingTextObject = false;
   bool _textPressActive = false;
   String? _textDragId;
@@ -1199,6 +1306,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
     _searchController.dispose();
     _searchFocusNode.dispose();
     _scrollDebounceTimer?.cancel();
+    _deleteAllHoldTimer?.cancel();
     _pdfGeneration++;
     final oldDocument = _pdfDocument;
     _pdfDocument = null;
@@ -1555,16 +1663,41 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
             child: Focus(
               autofocus: true,
               onKeyEvent: (node, event) {
-                if (event is KeyDownEvent &&
-                    !_textFocusNode.hasFocus &&
-                    !_checklistRowFocusNode.hasFocus &&
-                    _selectedTextObjectId != null &&
-                    (event.logicalKey == LogicalKeyboardKey.delete ||
-                        event.logicalKey == LogicalKeyboardKey.backspace)) {
-                  _deleteSelectedTextObject(activeNote);
+                final isDeleteKey =
+                    event.logicalKey == LogicalKeyboardKey.delete ||
+                    event.logicalKey == LogicalKeyboardKey.backspace;
+                if (!isDeleteKey ||
+                    _textFocusNode.hasFocus ||
+                    _checklistRowFocusNode.hasFocus) {
+                  return KeyEventResult.ignored;
+                }
+                // Basılı tutma algısı: tuş bırakılmadan _kDeleteAllHoldDuration
+                // geçerse sayfadaki TÜM metin kutuları silinir (bkz.
+                // _deleteAllHoldTimer dokümanı). Kısa (hızlı) basışta ise
+                // önceki davranış korunur: yalnızca seçili tek nesne silinir.
+                if (event is KeyDownEvent) {
+                  _deleteAllHoldTimer?.cancel();
+                  _deleteAllHoldTriggered = false;
+                  _deleteAllHoldTimer = Timer(_kDeleteAllHoldDuration, () {
+                    _deleteAllHoldTriggered = true;
+                    _deleteAllTextsOnPage(activeNote);
+                  });
                   return KeyEventResult.handled;
                 }
-                return KeyEventResult.ignored;
+                if (event is KeyUpEvent) {
+                  _deleteAllHoldTimer?.cancel();
+                  _deleteAllHoldTimer = null;
+                  if (!_deleteAllHoldTriggered &&
+                      _selectedTextObjectId != null) {
+                    _deleteSelectedTextObject(activeNote);
+                  }
+                  _deleteAllHoldTriggered = false;
+                  return KeyEventResult.handled;
+                }
+                // KeyRepeatEvent: platformun kendi tuş tekrarı yoksayılır —
+                // "basılı tutma" yalnızca yukarıdaki Timer ile algılanır,
+                // tekrarlanan olaylar ek silme tetiklemesin.
+                return KeyEventResult.handled;
               },
               child: Container(
                 color: Theme.of(context).colorScheme.surfaceContainerHighest,
@@ -1634,6 +1767,17 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                                   _transformationController,
                               minScale: minScale,
                               maxScale: 20.0,
+                              // Yalnızca Windows'ta tek parmak dokunmatik
+                              // kaydırma sırasında (_isWindowsTouchPan)
+                              // dinamik/düşük bir sürtünme katsayısı
+                              // kullanılır; her başka durumda (fare
+                              // tekerleği, kalem, Android/iOS dokunmatik,
+                              // pinch/zoom) InteractiveViewer'ın varsayılan
+                              // davranışı korunur.
+                              interactionEndFrictionCoefficient:
+                                  _isWindowsTouchPan
+                                  ? _winTouchFriction
+                                  : _kDefaultPanFriction,
                               // Lock left, top, and right to prevent scrolling outside the page bounds.
                               // Allow only bottom margin for the "pull-to-add-page" gesture.
                               boundaryMargin: const EdgeInsets.only(
@@ -1946,6 +2090,25 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                                                     if (event.kind ==
                                                         PointerDeviceKind
                                                             .touch) {
+                                                      if (Platform.isWindows &&
+                                                          _activeTouchPointers
+                                                              .isEmpty) {
+                                                        // Tek parmak kaydırma
+                                                        // başlıyor: bkz.
+                                                        // _trackWindowsTouchVelocity.
+                                                        _isWindowsTouchPan =
+                                                            true;
+                                                        _winTouchVelocityTracker =
+                                                            VelocityTracker.withKind(
+                                                              PointerDeviceKind
+                                                                  .touch,
+                                                            );
+                                                        _winTouchVelocityTracker!
+                                                            .addPosition(
+                                                              event.timeStamp,
+                                                              event.position,
+                                                            );
+                                                      }
                                                       _activeTouchPointers.add(
                                                         event.pointer,
                                                       );
@@ -1954,6 +2117,15 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                                                           2) {
                                                         _multiTouchGesture =
                                                             true;
+                                                        // İki parmak = pinch/
+                                                        // zoom; özel kaydırma
+                                                        // fiziğimiz yalnızca
+                                                        // tek parmak kaydırma
+                                                        // için geçerli.
+                                                        _isWindowsTouchPan =
+                                                            false;
+                                                        _winTouchVelocityTracker =
+                                                            null;
                                                         _currentStroke = null;
                                                         return;
                                                       }
@@ -2056,6 +2228,14 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                                                     if (_multiTouchGesture) {
                                                       return;
                                                     }
+                                                    if (_isWindowsTouchPan &&
+                                                        event.kind ==
+                                                            PointerDeviceKind
+                                                                .touch) {
+                                                      _trackWindowsTouchVelocity(
+                                                        event,
+                                                      );
+                                                    }
                                                     if (!_shouldDraw(event)) {
                                                       return;
                                                     }
@@ -2092,6 +2272,22 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                                                           .isEmpty) {
                                                         _multiTouchGesture =
                                                             false;
+                                                        // Parmak kaldırıldı:
+                                                        // izleyiciyi temizle.
+                                                        // InteractiveViewer'ın
+                                                        // kendi fling animasyonu
+                                                        // bu event ile aynı anda
+                                                        // zaten son build'teki
+                                                        // _winTouchFriction
+                                                        // değerini kullanmış
+                                                        // olacak; bu reset bir
+                                                        // sonraki jest içindir.
+                                                        _isWindowsTouchPan =
+                                                            false;
+                                                        _winTouchVelocityTracker =
+                                                            null;
+                                                        _winTouchFriction =
+                                                            _kDefaultPanFriction;
                                                       }
                                                     } else if (event.kind ==
                                                             PointerDeviceKind
@@ -2139,6 +2335,22 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                                                           .isEmpty) {
                                                         _multiTouchGesture =
                                                             false;
+                                                        // Parmak kaldırıldı:
+                                                        // izleyiciyi temizle.
+                                                        // InteractiveViewer'ın
+                                                        // kendi fling animasyonu
+                                                        // bu event ile aynı anda
+                                                        // zaten son build'teki
+                                                        // _winTouchFriction
+                                                        // değerini kullanmış
+                                                        // olacak; bu reset bir
+                                                        // sonraki jest içindir.
+                                                        _isWindowsTouchPan =
+                                                            false;
+                                                        _winTouchVelocityTracker =
+                                                            null;
+                                                        _winTouchFriction =
+                                                            _kDefaultPanFriction;
                                                       }
                                                     } else if (event.kind ==
                                                             PointerDeviceKind
@@ -2792,6 +3004,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
     Color canvasBackgroundColor,
     bool hasPdf,
   ) {
+    final duplicateCodes = _duplicateCodesInNote(activeNote);
     return Positioned.fill(
       child: IgnorePointer(
         child: Stack(
@@ -2826,6 +3039,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                       textData,
                       canvasBackgroundColor,
                       hasPdf,
+                      duplicateCodes,
                     ),
                   ),
                   textScaler: _kCanvasTextScaler,
@@ -2848,6 +3062,53 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
     );
   }
 
+  /// Notun tüm metin kutuları ve checklist satırları arasında TOPLAMDA birden
+  /// fazla yerde geçen bakım kodlarını (bkz. DuplicateCodeDetector) döndürür.
+  /// Yalnızca VARDİYA RAPORU açıkken hesaplanır; kapalıyken boş küme döner ve
+  /// hiçbir şey kırmızı gösterilmez.
+  Set<String> _duplicateCodesInNote(model.InknoteModel note) {
+    if (!ref.read(settingsProvider).isVardiyaRaporuEnabled) {
+      return const <String>{};
+    }
+    final allTexts = <String>[
+      for (final t in note.texts) t.text,
+      for (final c in note.checklists)
+        for (final r in c.rows) r.text,
+    ];
+    return DuplicateCodeDetector.findDuplicates(allTexts);
+  }
+
+  /// Sabit tek stilli bir metni, [duplicateCodes] ile eşleşen alt dizileri
+  /// [_kDuplicateCodeColor] olacak şekilde bölen `TextSpan` listesi
+  /// (checklist satırları için — bunların [TextData.colorRanges] gibi elle
+  /// renklendirme özelliği yok, bkz. _buildColoredTextSpans).
+  List<TextSpan> _buildDuplicateHighlightedSpans(
+    String text,
+    TextStyle style,
+    Set<String> duplicateCodes,
+  ) {
+    final ranges = DuplicateCodeDetector.matchRangesIn(text, duplicateCodes);
+    if (ranges.isEmpty) return [TextSpan(text: text, style: style)];
+    final spans = <TextSpan>[];
+    var cursor = 0;
+    for (final r in ranges) {
+      if (r.start > cursor) {
+        spans.add(TextSpan(text: text.substring(cursor, r.start), style: style));
+      }
+      spans.add(
+        TextSpan(
+          text: text.substring(r.start, r.end),
+          style: style.copyWith(color: _kDuplicateCodeColor),
+        ),
+      );
+      cursor = r.end;
+    }
+    if (cursor < text.length) {
+      spans.add(TextSpan(text: text.substring(cursor), style: style));
+    }
+    return spans;
+  }
+
   /// [TextData.colorValue] (ve karanlık arka planda siyah→beyaz tersine
   /// çevirme kuralı) tek bir karakter aralığı için uygulanır — hem tüm blok
   /// tek renkliyken hem de [TextColorRange] ile kısmen renklendirilmişken
@@ -2868,12 +3129,15 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
   /// Bir metin kutusunu, [TextData.colorRanges] ile boyanmış alt
   /// aralıklarını kendi renginde, kalanını [TextData.colorValue] ile
   /// gösterecek `TextSpan` listesine böler (bkz. requirements: "Seçili
-  /// Metin Rengini Değiştirme"). Aralıklar `setColorForRange` tarafından
-  /// hep çakışmasız ve sıralı tutulur; yine de savunma amaçlı sıralanır.
+  /// Metin Rengini Değiştirme"). [duplicateCodes] boş değilse, eşleşen
+  /// mükerrer kod aralıkları (bkz. DuplicateCodeDetector) bu rengin ÜZERİNE
+  /// geçerek [_kDuplicateCodeColor] ile çizilir — elle seçilmiş renk bile
+  /// olsa, mükerrer kod uyarısı önceliklidir.
   List<TextSpan> _buildColoredTextSpans(
     model.TextData textData,
     Color canvasBackgroundColor,
     bool hasPdf,
+    Set<String> duplicateCodes,
   ) {
     final baseStyle = TextStyle(
       fontFamily: kNoteFontFamily,
@@ -2887,36 +3151,54 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
       canvasBackgroundColor,
       hasPdf,
     );
-    if (textData.colorRanges.isEmpty || text.isEmpty) {
+    final duplicateRanges = DuplicateCodeDetector.matchRangesIn(
+      text,
+      duplicateCodes,
+    );
+    if (text.isEmpty) {
+      return [TextSpan(text: text, style: baseStyle.copyWith(color: baseColor))];
+    }
+    if (textData.colorRanges.isEmpty && duplicateRanges.isEmpty) {
       return [TextSpan(text: text, style: baseStyle.copyWith(color: baseColor))];
     }
 
-    final ranges = [...textData.colorRanges]
-      ..sort((a, b) => a.start.compareTo(b.start));
-    final spans = <TextSpan>[];
-    var cursor = 0;
-    for (final r in ranges) {
-      final s = r.start.clamp(0, text.length);
-      final e = r.end.clamp(0, text.length);
-      if (e <= s || s < cursor) continue;
-      if (s > cursor) {
-        spans.add(
-          TextSpan(text: text.substring(cursor, s), style: baseStyle.copyWith(color: baseColor)),
-        );
+    Color colorAt(int offset) {
+      for (final r in textData.colorRanges) {
+        if (offset >= r.start && offset < r.end) {
+          return _resolveRenderedTextColor(
+            r.colorValue,
+            canvasBackgroundColor,
+            hasPdf,
+          );
+        }
       }
-      spans.add(
-        TextSpan(
-          text: text.substring(s, e),
-          style: baseStyle.copyWith(
-            color: _resolveRenderedTextColor(r.colorValue, canvasBackgroundColor, hasPdf),
-          ),
-        ),
-      );
-      cursor = e;
+      return baseColor;
     }
-    if (cursor < text.length) {
+
+    bool isDuplicateAt(int offset) =>
+        duplicateRanges.any((r) => offset >= r.start && offset < r.end);
+
+    // Sınır noktaları: colorRanges + duplicateRanges sınırları (+ 0/uzunluk).
+    // Her aralık, bu sınırlar arasında TEK bir renge sahiptir.
+    final cuts = <int>{0, text.length};
+    for (final r in textData.colorRanges) {
+      cuts.add(r.start.clamp(0, text.length));
+      cuts.add(r.end.clamp(0, text.length));
+    }
+    for (final r in duplicateRanges) {
+      cuts.add(r.start);
+      cuts.add(r.end);
+    }
+    final sortedCuts = cuts.toList()..sort();
+
+    final spans = <TextSpan>[];
+    for (var i = 0; i < sortedCuts.length - 1; i++) {
+      final s = sortedCuts[i];
+      final e = sortedCuts[i + 1];
+      if (e <= s) continue;
+      final color = isDuplicateAt(s) ? _kDuplicateCodeColor : colorAt(s);
       spans.add(
-        TextSpan(text: text.substring(cursor), style: baseStyle.copyWith(color: baseColor)),
+        TextSpan(text: text.substring(s, e), style: baseStyle.copyWith(color: color)),
       );
     }
     if (spans.isEmpty) {
@@ -2931,6 +3213,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
   /// kutusu olarak çizilir (bkz. o metodun dokümantasyonu).
   Widget _buildChecklistOverlays(model.InknoteModel activeNote) {
     final theme = Theme.of(context);
+    final duplicateCodes = _duplicateCodesInNote(activeNote);
     return Positioned.fill(
       child: Stack(
         clipBehavior: Clip.none,
@@ -2979,7 +3262,14 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     for (var i = 0; i < c.rows.length; i++)
-                      _buildChecklistRow(activeNote, c, i, heights[i], theme),
+                      _buildChecklistRow(
+                        activeNote,
+                        c,
+                        i,
+                        heights[i],
+                        theme,
+                        duplicateCodes,
+                      ),
                     // Samsung Notes tarzı boş alan: dokunmak listenin sonuna
                     // yeni bir satır ekler ve düzenlemeyi açar.
                     InkWell(
@@ -3024,6 +3314,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
     int index,
     double height,
     ThemeData theme,
+    Set<String> duplicateCodes,
   ) {
     final row = c.rows[index];
     // Madde işaretli listede "checked" anlamsızdır: çizgi/soluklaştırma yok,
@@ -3056,17 +3347,22 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTap: () => _startEditingChecklistAt(activeNote, c, index),
-              child: Text(
-                row.text.isEmpty ? ' ' : row.text,
+              child: Text.rich(
+                TextSpan(
+                  children: _buildDuplicateHighlightedSpans(
+                    row.text.isEmpty ? ' ' : row.text,
+                    _checklistTextStyle().copyWith(
+                      decoration: showChecked ? TextDecoration.lineThrough : null,
+                      decorationColor: theme.colorScheme.onSurfaceVariant,
+                      color: showChecked
+                          ? theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.5)
+                          : theme.colorScheme.onSurface,
+                    ),
+                    duplicateCodes,
+                  ),
+                ),
                 strutStyle: _checklistStrutStyle(),
                 textScaler: _kCanvasTextScaler,
-                style: _checklistTextStyle().copyWith(
-                  decoration: showChecked ? TextDecoration.lineThrough : null,
-                  decorationColor: theme.colorScheme.onSurfaceVariant,
-                  color: showChecked
-                      ? theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.5)
-                      : theme.colorScheme.onSurface,
-                ),
               ),
             ),
           ),
@@ -3209,12 +3505,12 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                             forceStrutHeight: true,
                           ),
                           scrollPadding: EdgeInsets.zero,
+                          selectionControls: EnlargedTextSelectionControls(),
                           contextMenuBuilder: (menuContext, editableTextState) =>
                               _buildTextEditorContextMenu(
                                 menuContext,
                                 editableTextState,
                                 activeNote,
-                                scale,
                               ),
                           style: _noteTextStyle(textData).copyWith(
                             color:
@@ -3252,18 +3548,14 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
 
   /// Aktif metin kutusu için seçim araç çubuğu: standart Kes/Kopyala/
   /// Yapıştır/Tümünü Seç düğmelerine, bir seçim varken "Renk" düğmesi ekler
-  /// (bkz. requirements: "Seçili Metin Rengini Değiştirme"). [zoomScale]
-  /// geçerli tuval yakınlaştırma seviyesidir — araç çubuğu, kutuyu saran
-  /// Transform.scale'in İÇİNDE DEĞİL ekran uzayında konumlanır ama o
-  /// transform'un ambient ölçeğinden etkilenmeye devam eder; `1/zoomScale`
-  /// ile bu telafi edilir (bkz. buildEnlargedTextSelectionToolbar
-  /// dokümantasyonu) — aksi halde sayfa uzaklaştırılmışken araç çubuğu da
-  /// küçülür, yakınlaştırılmışken büyür.
+  /// (bkz. requirements: "Seçili Metin Rengini Değiştirme"). Araç çubuğu
+  /// kök `Overlay`'e eklenir ve tuvalin zoom'undan etkilenmez (bkz.
+  /// buildFixedSizeSelectionToolbar dokümantasyonu) — bu yüzden zoom'a göre
+  /// boyut telafisi GEREKMEZ.
   Widget _buildTextEditorContextMenu(
     BuildContext context,
     EditableTextState editableTextState,
     model.InknoteModel activeNote,
-    double zoomScale,
   ) {
     final selection = editableTextState.textEditingValue.selection;
     final items = List<ContextMenuButtonItem>.of(
@@ -3294,15 +3586,10 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
         ),
       );
     }
-    final safeZoom = zoomScale <= 0 ? 1.0 : zoomScale;
-    return MediaQuery(
-      data: MediaQuery.of(context).copyWith(
-        textScaler: TextScaler.linear(kToolbarMagnification / safeZoom),
-      ),
-      child: AdaptiveTextSelectionToolbar.buttonItems(
-        anchors: editableTextState.contextMenuAnchors,
-        buttonItems: items,
-      ),
+    return buildFixedSizeSelectionToolbar(
+      context,
+      editableTextState.contextMenuAnchors,
+      items,
     );
   }
 
@@ -3537,15 +3824,9 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                                 style: _checklistTextStyle().copyWith(
                                   color: theme.colorScheme.onSurface,
                                 ),
-                                contextMenuBuilder:
-                                    (menuContext, editableTextState) =>
-                                        buildEnlargedTextSelectionToolbar(
-                                          menuContext,
-                                          editableTextState,
-                                          extraScale: scale <= 0
-                                              ? 1.0
-                                              : 1.0 / scale,
-                                        ),
+                                selectionControls:
+                                    EnlargedTextSelectionControls(),
+                                contextMenuBuilder: buildEnlargedTextSelectionToolbar,
                                 decoration: const InputDecoration(
                                   border: InputBorder.none,
                                   isDense: true,
@@ -3692,6 +3973,55 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
     setState(() {
       if (!activeNote.texts.any((t) => t.id == text.id)) {
         activeNote.texts.add(text);
+      }
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+  }
+
+  /// Backspace/Delete basılı tutulunca (bkz. _deleteAllHoldTimer) sayfadaki
+  /// TÜM metin kutularını tek bir undo/redo adımıyla siler — checklist
+  /// blokları kasıtlı olarak etkilenmez (kullanıcı talebi yalnızca "metin
+  /// kutuları" içindi).
+  void _deleteAllTextsOnPage(model.InknoteModel activeNote) {
+    if (activeNote.texts.isEmpty) return;
+    final deleted = List<model.TextData>.of(activeNote.texts);
+    _removeAllTexts(activeNote, deleted);
+    ref
+        .read(canvasHistoryProvider.notifier)
+        .push(
+          UndoableAction(
+            undo: () => _reinsertAllTexts(activeNote, deleted),
+            redo: () => _removeAllTexts(activeNote, deleted),
+          ),
+        );
+  }
+
+  void _removeAllTexts(
+    model.InknoteModel activeNote,
+    List<model.TextData> texts,
+  ) {
+    if (!mounted) return;
+    final ids = texts.map((t) => t.id).toSet();
+    setState(() {
+      activeNote.texts.removeWhere((t) => ids.contains(t.id));
+      if (ids.contains(_activeEditingTextId)) _activeEditingTextId = null;
+      if (ids.contains(_selectedTextObjectId)) _selectedTextObjectId = null;
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+  }
+
+  void _reinsertAllTexts(
+    model.InknoteModel activeNote,
+    List<model.TextData> texts,
+  ) {
+    if (!mounted) return;
+    setState(() {
+      for (final text in texts) {
+        if (!activeNote.texts.any((t) => t.id == text.id)) {
+          activeNote.texts.add(text);
+        }
       }
       activeNote.updatedAt = DateTime.now();
     });
@@ -4817,6 +5147,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
       _textController,
       isEditing: _activeEditingTextId != null && _textFocusNode.hasFocus,
     );
+    _refreshDuplicateHighlighting();
   }
 
   void _onChecklistSuggestionChanged() {
@@ -4829,6 +5160,57 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
       isEditing:
           _activeEditingChecklistId != null && _checklistRowFocusNode.hasFocus,
     );
+    _refreshDuplicateHighlighting();
+  }
+
+  /// Mükerrer bakım kodu kümesini (bkz. DuplicateCodeDetector) yeniden
+  /// hesaplayıp HER İKİ düzenleyiciye de uygular — bir kutuda yazılan bir kod,
+  /// DİĞER kutudaki bir eşini de mükerrer hâle getirebileceğinden ikisi
+  /// birlikte güncellenir. Aktif düzenlenen kutunun içeriği henüz modele
+  /// (`activeNote.texts`/`checklists`) yazılmamış olabileceğinden, o kutu
+  /// için modelin yerine düzenleyicinin CANLI metni kullanılır.
+  void _refreshDuplicateHighlighting() {
+    final note = ref.read(activeNoteProvider);
+    final enabled =
+        note != null && ref.read(settingsProvider).isVardiyaRaporuEnabled;
+    if (!enabled) {
+      _textController.setDuplicateCodes(const {});
+      _checklistRowController.setDuplicateCodes(const {});
+      return;
+    }
+    final allTexts = <String>[
+      for (final t in note.texts)
+        t.id == _activeEditingTextId ? _textController.text : t.text,
+      for (final c in note.checklists)
+        for (final r in c.rows) r.text,
+    ];
+    final duplicates = DuplicateCodeDetector.findDuplicates(allTexts);
+    _textController.setDuplicateCodes(duplicates);
+    _checklistRowController.setDuplicateCodes(duplicates);
+  }
+
+  /// [typedPrefix] için öneri listesi: önce kullanıcının Ayarlar'da
+  /// tanımladığı kısayollar (bkz. [phraseSnippetProvider] — "FLO" →
+  /// "FLOOR PANELLER" gibi), sonra genel sözlük/kullanım geçmişi önerileri
+  /// (bkz. SuggestionService). Kısayollar her zaman öncelikli ve sayı
+  /// sınırı olmadan gösterilir; aynı kısayola birden fazla tam metin
+  /// tanımlıysa (örn. iki ayrı "KAP" girdisi) hepsi ayrı birer öneri
+  /// olarak çubukta yan yana listelenir.
+  List<String> _suggestWords(String typedPrefix) {
+    final folded = TurkishText.foldKey(typedPrefix.trim());
+    final snippetWords = <String>[];
+    if (folded.length >= SuggestionService.minPrefixLength) {
+      for (final snippet in ref.read(phraseSnippetProvider)) {
+        if (TurkishText.foldKey(snippet.key).startsWith(folded)) {
+          snippetWords.add(TurkishText.toLower(snippet.phrase));
+        }
+      }
+    }
+    final dictionaryWords = ref
+        .read(suggestionServiceProvider)
+        .suggest(typedPrefix)
+        .where((w) => !snippetWords.contains(w));
+    return [...snippetWords, ...dictionaryWords];
   }
 
   void _refreshWordSuggestions(
@@ -4845,7 +5227,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
         selection.baseOffset,
       );
       if (prefix != null) {
-        final words = ref.read(suggestionServiceProvider).suggest(prefix.text);
+        final words = _suggestWords(prefix.text);
         if (words.isNotEmpty) {
           next = _WordSuggestions(
             controller: controller,
@@ -6941,6 +7323,41 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
     _addStrokeToDrawingCache(stroke);
     _strokeRepaintTick.value++;
     ref.read(notesProvider.notifier).updateNote(activeNote);
+  }
+
+  // Flick hızı arttıkça sürtünme katsayısını (ve dolayısıyla InteractiveViewer'ın
+  // atalet simülasyonundaki kayma mesafesini) üstel bir eğriyle artırır: yavaş
+  // parmak hareketlerinde hassas/kısa bir kayma, hızlı flick'lerde ise orantısız
+  // şekilde uzun ve akıcı bir kayma elde edilir.
+  double _computeWindowsTouchFriction(double speedPxPerSecond) {
+    final double t = (speedPxPerSecond / _kWindowsTouchRefVelocity).clamp(
+      0.0,
+      1.0,
+    );
+    final double eased = math.pow(t, 1.6).toDouble();
+    return _kWindowsTouchMinFriction +
+        (_kWindowsTouchMaxFriction - _kWindowsTouchMinFriction) * eased;
+  }
+
+  // Windows'ta tek parmak dokunmatik kaydırma sırasında parmağın anlık hızını
+  // izler; InteractiveViewer'a geçirilecek sürtünme katsayısını buna göre
+  // günceller. Sadece _isWindowsTouchPan true olduğunda (bkz. onPointerDown/
+  // onPointerUp) çağrılır, bu nedenle fare tekerleği ve kalem çizimi hiç
+  // etkilenmez.
+  void _trackWindowsTouchVelocity(PointerEvent event) {
+    final tracker = _winTouchVelocityTracker;
+    if (tracker == null) return;
+    tracker.addPosition(event.timeStamp, event.position);
+    final estimate = tracker.getVelocityEstimate();
+    if (estimate == null) return;
+    final double newFriction = _computeWindowsTouchFriction(
+      estimate.pixelsPerSecond.distance,
+    );
+    if ((newFriction - _winTouchFriction).abs() > 0.0005) {
+      setState(() {
+        _winTouchFriction = newFriction;
+      });
+    }
   }
 
   bool _shouldDraw(PointerEvent event) {
