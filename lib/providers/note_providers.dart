@@ -644,6 +644,16 @@ class SyncStateNotifier extends Notifier<SyncStateData>
         await driveSync.signIn(silent: silent);
       } catch (e) {
         _nextSilentSignIn = now.add(const Duration(seconds: 60));
+        final errStr = e.toString().toLowerCase();
+        if (errStr.contains('client is already closed') ||
+            errStr.contains('invalid_grant')) {
+          await driveSync.signOut();
+          _showError(
+            silent,
+            'Oturum süresi dolmuş. Lütfen tekrar Cloud Sync tuşuna basarak giriş yapın.',
+          );
+          return;
+        }
         _showError(silent, 'Giriş başarısız: $e');
         return;
       }
@@ -681,6 +691,16 @@ class SyncStateNotifier extends Notifier<SyncStateData>
     } catch (e) {
       _consecutiveErrors++;
       debugPrint('Senkronizasyon hatası: $e');
+      final errStr = e.toString().toLowerCase();
+      if (errStr.contains('client is already closed') ||
+          errStr.contains('invalid_grant')) {
+        await driveSync.signOut();
+        _showError(
+          silent,
+          'Oturum süresi dolmuş. Lütfen tekrar Cloud Sync tuşuna basarak giriş yapın.',
+        );
+        return;
+      }
       _showError(silent, 'Hata: $e');
     }
   }

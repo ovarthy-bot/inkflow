@@ -246,23 +246,30 @@ class DriveSyncService {
   }
 
   Future<void> signOut() async {
-    if (Platform.isWindows) {
-      final appDir = await getApplicationDocumentsDirectory();
-      final tokenFile = File(p.join(appDir.path, 'google_token.json'));
-      if (await tokenFile.exists()) await tokenFile.delete();
-      if (_httpClient is AutoRefreshingAuthClient) {
-        (_httpClient as AutoRefreshingAuthClient).close();
-      }
-    } else {
-      await _googleSignIn.signOut();
-    }
-    _httpClient?.close();
+    final clientToClose = _httpClient;
     _httpClient = null;
     _driveApi = null;
     _appFolderId = null;
     _syncedFiles.clear();
     _pendingDeletions.clear();
     _metadataLoaded = false;
+
+    if (Platform.isWindows) {
+      try {
+        final appDir = await getApplicationDocumentsDirectory();
+        final tokenFile = File(p.join(appDir.path, 'google_token.json'));
+        if (await tokenFile.exists()) await tokenFile.delete();
+      } catch (_) {}
+    } else {
+      try {
+        await _googleSignIn.signOut();
+      } catch (_) {}
+    }
+
+    try {
+      clientToClose?.close();
+    } catch (_) {}
+
     try {
       final metaFile = await _getMetadataFile();
       if (await metaFile.exists()) await metaFile.delete();

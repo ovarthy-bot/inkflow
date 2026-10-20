@@ -409,7 +409,9 @@ class DriveSyncService {
       try {
         await _initializeFolder();
       } catch (e) {
-        if (e.toString().contains('invalid_grant')) {
+        final errStr = e.toString().toLowerCase();
+        if (errStr.contains('invalid_grant') ||
+            errStr.contains('client is already closed')) {
           await signOut();
           if (!silent) {
             throw Exception('Oturum süresi dolmuş. Lütfen tekrar Cloud Sync tuşuna basarak giriş yapın.');
@@ -417,10 +419,13 @@ class DriveSyncService {
           return;
         }
         // Klasör bulunamadıysa oturumu geçersiz say; sonraki denemede yeniden dener.
-        _httpClient?.close();
+        final clientToClose = _httpClient;
         _httpClient = null;
         _driveApi = null;
         _appFolderId = null;
+        try {
+          clientToClose?.close();
+        } catch (_) {}
         rethrow;
       }
     }
@@ -482,8 +487,7 @@ class DriveSyncService {
       'client_id': clientId,
       'redirect_uri': redirectUri,
       'response_type': 'code',
-      'scope':
-          'https://www.googleapis.com/auth/drive.appdata https://www.googleapis.com/auth/drive.file',
+      'scope': _scopes.join(' '),
       'access_type': 'offline',
       // Her girişte refresh_token dönmesi için gerekli; aksi halde token
       // 1 saat sonra yenilenemez ve Windows tarafı sessizce senkronu bırakır.
@@ -563,17 +567,7 @@ class DriveSyncService {
   }
 
   Future<void> signOut() async {
-    if (Platform.isWindows) {
-      final appDir = await getApplicationDocumentsDirectory();
-      final tokenFile = File(p.join(appDir.path, 'google_token.json'));
-      if (await tokenFile.exists()) await tokenFile.delete();
-      if (_httpClient is AutoRefreshingAuthClient) {
-        (_httpClient as AutoRefreshingAuthClient).close();
-      }
-    } else {
-      await _googleSignIn.signOut();
-    }
-    _httpClient?.close();
+    final clientToClose = _httpClient;
     _httpClient = null;
     _driveApi = null;
     _appFolderId = null;
@@ -585,6 +579,23 @@ class DriveSyncService {
     _dirtyStamp.clear();
     _changedAcc.clear();
     _removedAcc.clear();
+
+    if (Platform.isWindows) {
+      try {
+        final appDir = await getApplicationDocumentsDirectory();
+        final tokenFile = File(p.join(appDir.path, 'google_token.json'));
+        if (await tokenFile.exists()) await tokenFile.delete();
+      } catch (_) {}
+    } else {
+      try {
+        await _googleSignIn.signOut();
+      } catch (_) {}
+    }
+
+    try {
+      clientToClose?.close();
+    } catch (_) {}
+
     try {
       final metaFile = await _getMetadataFile();
       if (await metaFile.exists()) await metaFile.delete();
@@ -626,6 +637,11 @@ class DriveSyncService {
   // ------------------------------------------------------------------
 
   bool _isTransient(Object e) {
+    final str = e.toString().toLowerCase();
+    if (str.contains('client is already closed') ||
+        str.contains('invalid_grant')) {
+      return false;
+    }
     if (e is drive.DetailedApiRequestError) {
       final status = e.status ?? 0;
       if (status == 429 || status >= 500) return true;
