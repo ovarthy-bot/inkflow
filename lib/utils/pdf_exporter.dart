@@ -8,6 +8,7 @@ import 'package:share_plus/share_plus.dart';
 import 'package:path_provider/path_provider.dart';
 import '../data/models/inknote_model.dart' as model;
 import 'package:pdfx/pdfx.dart' as pdfx;
+import 'latex_image_renderer.dart';
 
 /// Checklist satır yüksekliği — canvas_widget.dart'taki
 /// `_kChecklistRowHeight` ile aynı olmalı (header kaldırıldığı için 0 kabul
@@ -60,7 +61,12 @@ class InknoteModelPdfExporter {
     );
 
     if (shouldExport == true) {
-      await exportNoteToPdf(note, showPageNumbers: showPageNumbers);
+      if (!context.mounted) return;
+      await exportNoteToPdf(
+        context,
+        note,
+        showPageNumbers: showPageNumbers,
+      );
     }
   }
 
@@ -79,6 +85,7 @@ class InknoteModelPdfExporter {
   }
 
   static Future<Uint8List> generatePdfBytes(
+    BuildContext context,
     model.InknoteModel note, {
     bool showPageNumbers = true,
   }) async {
@@ -111,6 +118,25 @@ class InknoteModelPdfExporter {
         }
       } catch (e) {
         print("Error rendering PDF background: $e");
+      }
+    }
+
+    // LaTeX blocks render a live widget tree off-screen (see
+    // latex_image_renderer.dart), so every block must be rasterized up
+    // front — the `pw.Page.build` callback below is synchronous and runs
+    // per-page, long after this await would need to resolve.
+    final Map<String, pw.MemoryImage> latexImages = {};
+    if (context.mounted) {
+      for (final eq in note.latexEquations) {
+        if (!context.mounted) break;
+        final bytes = await renderLatexToPngBytes(
+          context,
+          eq,
+          pixelRatio: 3.0,
+        );
+        if (bytes != null) {
+          latexImages[eq.id] = pw.MemoryImage(bytes);
+        }
       }
     }
 
@@ -155,6 +181,28 @@ class InknoteModelPdfExporter {
                                       child: pw.Image(
                                         pw.MemoryImage(imgBytes),
                                         fit: pw.BoxFit.fill,
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              }),
+
+                          // LaTeX equations (pre-rasterized above)
+                          ...note.latexEquations
+                              .where((eq) => latexImages.containsKey(eq.id))
+                              .map((eq) {
+                                final localY = (eq.y * scale) - pageOffsetY;
+                                return pw.Positioned(
+                                  left: eq.x * scale,
+                                  top: localY,
+                                  child: pw.Transform.rotate(
+                                    angle: -eq.rotation,
+                                    child: pw.SizedBox(
+                                      width: eq.width * scale,
+                                      height: eq.height * scale,
+                                      child: pw.Image(
+                                        latexImages[eq.id]!,
+                                        fit: pw.BoxFit.contain,
                                       ),
                                     ),
                                   ),
@@ -331,10 +379,15 @@ class InknoteModelPdfExporter {
   }
 
   static Future<void> exportNoteToPdf(
+    BuildContext context,
     model.InknoteModel note, {
     bool showPageNumbers = true,
   }) async {
-    final bytes = await generatePdfBytes(note, showPageNumbers: showPageNumbers);
+    final bytes = await generatePdfBytes(
+      context,
+      note,
+      showPageNumbers: showPageNumbers,
+    );
     final dir = await getTemporaryDirectory();
     final file = File('${dir.path}/${note.title.replaceAll(' ', '_')}.pdf');
     await file.writeAsBytes(bytes);
@@ -462,8 +515,11 @@ class InknoteModelPdfExporter {
     await Share.share(buffer.toString(), subject: note.title);
   }
 
-  static Future<void> exportNoteToImage(model.InknoteModel note) async {
-    final bytes = await generatePdfBytes(note, showPageNumbers: false);
+  static Future<void> exportNoteToImage(
+    BuildContext context,
+    model.InknoteModel note,
+  ) async {
+    final bytes = await generatePdfBytes(context, note, showPageNumbers: false);
     final pdfDoc = await pdfx.PdfDocument.openData(bytes);
     final pageCount = pdfDoc.pagesCount;
     

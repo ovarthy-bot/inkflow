@@ -160,7 +160,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       } else if (choice == 'text') {
         await InknoteModelPdfExporter.exportNoteToText(note);
       } else if (choice == 'image') {
-        await InknoteModelPdfExporter.exportNoteToImage(note);
+        await InknoteModelPdfExporter.exportNoteToImage(context, note);
       }
     }
     if (mounted) setState(() => _selectedNotes.clear());

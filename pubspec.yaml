@@ -64,6 +64,7 @@ dependencies:
   whisper_ggml_plus: ^1.5.2
   flutter_local_notifications: ^22.3.1
   timezone: ^0.11.1
+  flutter_math_fork: ^0.7.2
 
 dev_dependencies:
   flutter_test:

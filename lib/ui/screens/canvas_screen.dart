@@ -284,7 +284,7 @@ class _CanvasScreenState extends ConsumerState<CanvasScreen> {
             } else if (value == 'text') {
               await InknoteModelPdfExporter.exportNoteToText(note);
             } else if (value == 'image') {
-              await InknoteModelPdfExporter.exportNoteToImage(note);
+              await InknoteModelPdfExporter.exportNoteToImage(context, note);
             }
           },
           itemBuilder: (BuildContext context) => <PopupMenuEntry<String>>[

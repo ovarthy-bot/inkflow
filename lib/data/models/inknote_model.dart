@@ -8,6 +8,7 @@ class InknoteModel {
   List<Stroke> strokes;
   List<TextData> texts;
   List<ImageData> images;
+  List<LatexData> latexEquations;
   List<AudioNoteData> audioNotes;
   List<ChecklistData> checklists;
   List<ReminderData> reminders;
@@ -36,6 +37,7 @@ class InknoteModel {
     List<Stroke>? strokes,
     List<TextData>? texts,
     List<ImageData>? images,
+    List<LatexData>? latexEquations,
     List<AudioNoteData>? audioNotes,
     List<ChecklistData>? checklists,
     List<ReminderData>? reminders,
@@ -49,6 +51,7 @@ class InknoteModel {
        strokes = strokes ?? [],
        texts = texts ?? [],
        images = images ?? [],
+       latexEquations = latexEquations ?? [],
        audioNotes = audioNotes ?? [],
        checklists = checklists ?? [],
        reminders = reminders ?? [];
@@ -60,6 +63,7 @@ class InknoteModel {
       pdfPath == null &&
       imagePath == null &&
       images.isEmpty &&
+      latexEquations.isEmpty &&
       audioNotes.isEmpty &&
       checklists.isEmpty &&
       reminders.isEmpty;
@@ -74,6 +78,7 @@ class InknoteModel {
     'strokes': strokes.map((s) => s.toJson()).toList(),
     'texts': texts.map((t) => t.toJson()).toList(),
     'images': images.map((i) => i.toJson()).toList(),
+    'latexEquations': latexEquations.map((l) => l.toJson()).toList(),
     'audioNotes': audioNotes.map((a) => a.toJson()).toList(),
     'checklists': checklists.map((c) => c.toJson()).toList(),
     'reminders': reminders.map((r) => r.toJson()).toList(),
@@ -106,6 +111,11 @@ class InknoteModel {
       images:
           (json['images'] as List<dynamic>?)
               ?.map((i) => ImageData.fromJson(i as Map<String, dynamic>))
+              .toList() ??
+          [],
+      latexEquations:
+          (json['latexEquations'] as List<dynamic>?)
+              ?.map((l) => LatexData.fromJson(l as Map<String, dynamic>))
               .toList() ??
           [],
       audioNotes:
@@ -192,6 +202,60 @@ class ImageData {
     width: (json['width'] as num).toDouble(),
     height: (json['height'] as num).toDouble(),
     rotation: (json['rotation'] as num?)?.toDouble() ?? 0.0,
+  );
+}
+
+/// Sayfaya eklenen bir LaTeX denklemi bloğu: [ImageData] ile aynı taşıma/
+/// yeniden boyutlandırma/döndürme modelini paylaşır (bkz. LatexTransformBox),
+/// tek fark görsel dosya yerine ham TeX kaynağının ([tex]) tutulmasıdır.
+class LatexData {
+  String id;
+  String tex;
+  double x;
+  double y;
+  double width;
+  double height;
+  double rotation;
+  int colorValue;
+  double fontSize;
+
+  static const double defaultWidth = 220.0;
+  static const double defaultHeight = 72.0;
+
+  LatexData({
+    required this.id,
+    required this.tex,
+    required this.x,
+    required this.y,
+    this.width = defaultWidth,
+    this.height = defaultHeight,
+    this.rotation = 0.0,
+    this.colorValue = 0xFF000000,
+    this.fontSize = 24.0,
+  });
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'tex': tex,
+    'x': x,
+    'y': y,
+    'width': width,
+    'height': height,
+    'rotation': rotation,
+    'colorValue': colorValue,
+    'fontSize': fontSize,
+  };
+
+  factory LatexData.fromJson(Map<String, dynamic> json) => LatexData(
+    id: json['id'],
+    tex: json['tex'] ?? '',
+    x: (json['x'] as num).toDouble(),
+    y: (json['y'] as num).toDouble(),
+    width: (json['width'] as num?)?.toDouble() ?? defaultWidth,
+    height: (json['height'] as num?)?.toDouble() ?? defaultHeight,
+    rotation: (json['rotation'] as num?)?.toDouble() ?? 0.0,
+    colorValue: json['colorValue'] ?? 0xFF000000,
+    fontSize: (json['fontSize'] as num?)?.toDouble() ?? 24.0,
   );
 }
 

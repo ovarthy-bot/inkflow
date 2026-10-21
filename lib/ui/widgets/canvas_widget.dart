@@ -18,6 +18,8 @@ import 'package:pdfx/pdfx.dart';
 
 import 'package:flutter/gestures.dart';
 import 'image_transform_box.dart';
+import 'latex_transform_box.dart';
+import 'latex_insert_dialog.dart';
 import 'text_object_transform_box.dart';
 import '../../utils/image_manipulation_helper.dart';
 import '../../utils/file_storage_helper.dart';
@@ -482,6 +484,16 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
   ({double x, double y, double width, double height, double rotation})?
   _imageDragStartSnapshot;
   Offset? _lastPointerPos; // LongPress paste için
+
+  // LaTeX denklem bloğu seçimi/sürüklemesi — ImageData/ImageTransformHit ile
+  // birebir aynı desen (bkz. _handleLatexPointerDown ve LatexTransformHit).
+  String? _selectedLatexId;
+  bool _isManipulatingLatex = false;
+  LatexHitTarget? _latexDragTarget;
+  String? _latexDragId;
+  Offset? _latexDragLast;
+  ({double x, double y, double width, double height, double rotation})?
+  _latexDragStartSnapshot;
 
   // Metin kutusu seçimi — sabit konumlu/tam genişlikli bloklar artık
   // sürüklenip taşınamaz veya yeniden boyutlandırılamaz (bkz. _kTextBoxWidth);
@@ -1339,10 +1351,48 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
       }
       return;
     }
-    // Metrikler değiştiği anda layout henüz yeni boyutla oturmamış olabilir;
-    // bir kare bekleyip _viewportHeight'ın güncellenmesini garanti et.
-    WidgetsBinding.instance.addPostFrameCallback((_) => _adjustForKeyboard());
+    // Metrikler değiştiği anda layout henüz yeni boyutla oturmamış olabilir
+    // (klavye animasyonu birden çok kare sürebilir); birkaç kare boyunca
+    // tekrar kontrol ederek _viewportHeight'ın güncellenmesini garanti et.
+    _scheduleKeyboardVisibilityCheck();
   }
+
+  /// KATI KURAL: aktif düzenlenen metin/checklist satırı HİÇBİR ZAMAN
+  /// klavyenin altında kalmamalıdır. Bu, bunu garanti etmenin TEK giriş
+  /// noktasıdır — aşağıdaki HER yer bunu çağırır, başka hiçbir yerden
+  /// doğrudan `_adjustForKeyboard()` çağrılmamalıdır:
+  ///   • klavye açılıp kapanınca / döndürme-boyut değişince (didChangeMetrics)
+  ///   • bir metin kutusu/checklist satırı odağı alınca (_focusTextNode,
+  ///     _focusChecklistRow — klavye ZATEN açıkken bir alandan diğerine
+  ///     geçiş `didChangeMetrics`'i hiç tetiklemez, bu yüzden bu çağrı şart)
+  ///   • düzenlenen içerik her değiştiğinde VEYA imleç taşındığında
+  ///     (_onTextSuggestionChanged, _onChecklistSuggestionChanged — ikisi de
+  ///     controller'ın her bildiriminde çalışır, salt seçim/imleç
+  ///     hareketlerini de kapsar, yalnızca metin değişikliğini değil)
+  /// `retries` birden fazla kare boyunca tekrar dener (klavye animasyonu/IME
+  /// gösterimi bazı cihazlarda tek kareye sığmayabilir); her çağrı ucuzdur
+  /// (bkz. _adjustForKeyboard) ve idempotenttir, bu yüzden fazladan
+  /// çağrılması zararsızdır.
+  void _scheduleKeyboardVisibilityCheck([int retries = 4]) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _adjustForKeyboard();
+      if (retries > 1) _scheduleKeyboardVisibilityCheck(retries - 1);
+    });
+  }
+
+  /// Klavyenin OLABİLECEK EN GÜNCEL (şu anki) açık/kapalı durumu. Yalnızca
+  /// "klavye zaten açıkken odak/imleç/içerik değişti" giriş noktalarını
+  /// (_focusTextNode, _focusChecklistRow, _onTextSuggestionChanged,
+  /// _onChecklistSuggestionChanged) koşullamak için kullanılır — klavyenin
+  /// YENİ açılması/kapanması zaten didChangeMetrics tarafından koşulsuz
+  /// yönetilir. Bu ayrım önemli: klavye henüz kapalıyken (ör. bir kutuya
+  /// yeni odaklanılan ama klavyenin daha açılmadığı o kısa an) burada erkenden
+  /// bir kontrol çalıştırmak, _viewportHeight hâlâ eski (tam) boyuttayken
+  /// yanlış bir temel alınmasına ve didChangeMetrics'in asıl, doğru
+  /// hesaplamasıyla çakışıp hatalı bir kaydırma tetiklenmesine yol açabilir.
+  bool get _isKeyboardCurrentlyVisible =>
+      MediaQuery.of(context).viewInsets.bottom > 0;
 
   /// Aktif düzenlenen metin kutusunda imlecin (caret) kutu içindeki yerel
   /// (dx, dy) konumu — gerçek düzenleyici TextField'la BİREBİR aynı
@@ -1843,11 +1893,13 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                                   !_isDrawing &&
                                   !isTouchDrawingEnabled &&
                                   !_isManipulatingImage &&
+                                  !_isManipulatingLatex &&
                                   !_isManipulatingTextObject,
                               scaleEnabled:
                                   _cropImageId == null &&
                                   !_isDrawing &&
                                   !_isManipulatingImage &&
+                                  !_isManipulatingLatex &&
                                   !_isManipulatingTextObject,
                               constrained: false,
                               child: Container(
@@ -1954,6 +2006,20 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                                               imageData: img,
                                               isSelected:
                                                   _selectedImageId == img.id,
+                                            );
+                                          }),
+                                          // 0.12 LaTeX Equations Layer
+                                          ...activeNote.latexEquations.map((
+                                            eq,
+                                          ) {
+                                            return LatexTransformBox(
+                                              latexData: eq,
+                                              isSelected:
+                                                  _selectedLatexId == eq.id,
+                                              invertBlackOnDarkCanvas:
+                                                  !_hasPdf &&
+                                                  canvasBackgroundColor ==
+                                                      Colors.black,
                                             );
                                           }),
                                           // 0.15. In-place Crop Overlay
@@ -2075,6 +2141,12 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                                                       return; // Çizimi her koşulda engelle
                                                     }
                                                     if (_handleImagePointerDown(
+                                                      event,
+                                                      activeNote,
+                                                    )) {
+                                                      return;
+                                                    }
+                                                    if (_handleLatexPointerDown(
                                                       event,
                                                       activeNote,
                                                     )) {
@@ -2219,6 +2291,12 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                                                     )) {
                                                       return;
                                                     }
+                                                    if (_handleLatexPointerMove(
+                                                      event,
+                                                      activeNote,
+                                                    )) {
+                                                      return;
+                                                    }
                                                     if (_handleTextObjectPointerMove(
                                                       event,
                                                       activeNote,
@@ -2256,6 +2334,11 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                                                           event,
                                                           activeNote,
                                                         );
+                                                    final consumedLatex =
+                                                        _handleLatexPointerUp(
+                                                          event,
+                                                          activeNote,
+                                                        );
                                                     final consumedText =
                                                         _handleTextObjectPointerUp(
                                                           event,
@@ -2304,6 +2387,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                                                       }
                                                     }
                                                     if (consumedImage ||
+                                                        consumedLatex ||
                                                         consumedText ||
                                                         _multiTouchGesture) {
                                                       return;
@@ -2319,6 +2403,11 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                                                           event,
                                                           activeNote,
                                                         );
+                                                    final consumedLatex =
+                                                        _handleLatexPointerUp(
+                                                          event,
+                                                          activeNote,
+                                                        );
                                                     final consumedText =
                                                         _handleTextObjectPointerUp(
                                                           event,
@@ -2367,6 +2456,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                                                       }
                                                     }
                                                     if (consumedImage ||
+                                                        consumedLatex ||
                                                         consumedText ||
                                                         _multiTouchGesture) {
                                                       return;
@@ -4111,6 +4201,16 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
       if (!mounted) return;
       _textFocusNode.requestFocus();
     });
+    // Klavye zaten açıkken bir kutudan diğerine odak geçişi didChangeMetrics'i
+    // hiç tetiklemez (bkz. _scheduleKeyboardVisibilityCheck dokümanı) — bu
+    // yüzden klavye ZATEN açıksa burada da açıkça kontrol edilir. Klavye
+    // henüz kapalıysa (yeni açılıyorsa) bu kasıtlı olarak atlanır: o geçişi
+    // zaten didChangeMetrics, tam da bu testteki gibi "imlecin satırı hâlâ
+    // görünürdeyse kaydırma" ayrımını doğru yaparak yönetir — burada erkenden
+    // (klavye henüz açılmadan, _viewportHeight hâlâ eski/tam boyuttayken)
+    // tekrar bir kontrol çalıştırmak o hesaplamayla çakışıp yanlış bir
+    // kaydırmayı tetikleyebilir.
+    if (_isKeyboardCurrentlyVisible) _scheduleKeyboardVisibilityCheck();
   }
 
   /// Verilen ham dokunma konumunu geçerli sayfanın satır ızgarasına oturtur:
@@ -4351,6 +4451,8 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
       if (!mounted) return;
       _checklistRowFocusNode.requestFocus();
     });
+    // Bkz. _focusTextNode'daki aynı çağrının yorumu.
+    if (_isKeyboardCurrentlyVisible) _scheduleKeyboardVisibilityCheck();
   }
 
   model.ChecklistData? _findChecklist(
@@ -5148,6 +5250,14 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
       isEditing: _activeEditingTextId != null && _textFocusNode.hasFocus,
     );
     _refreshDuplicateHighlighting();
+    // Controller'ın HER bildirimi: metin değişikliği de, salt ok tuşu/dokunuşla
+    // imleç taşıma da (bkz. _scheduleKeyboardVisibilityCheck dokümanı). Klavye
+    // henüz açılmamışsa atlanır (bkz. _isKeyboardCurrentlyVisible dokümanı).
+    if (_activeEditingTextId != null &&
+        _textFocusNode.hasFocus &&
+        _isKeyboardCurrentlyVisible) {
+      _scheduleKeyboardVisibilityCheck(1);
+    }
   }
 
   void _onChecklistSuggestionChanged() {
@@ -5161,6 +5271,14 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
           _activeEditingChecklistId != null && _checklistRowFocusNode.hasFocus,
     );
     _refreshDuplicateHighlighting();
+    // Bkz. _onTextSuggestionChanged'deki aynı çağrının yorumu — checklist
+    // satırları eskiden bunu hiç tetiklemiyordu (madde: Enter ile yeni satır
+    // açmak ya da satır sarması imleci aşağı itebilir).
+    if (_activeEditingChecklistId != null &&
+        _checklistRowFocusNode.hasFocus &&
+        _isKeyboardCurrentlyVisible) {
+      _scheduleKeyboardVisibilityCheck(1);
+    }
   }
 
   /// Mükerrer bakım kodu kümesini (bkz. DuplicateCodeDetector) yeniden
@@ -6123,6 +6241,17 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                   ),
                 ),
 
+              // Denklem Ekle: ham LaTeX girip canlı önizlemeyle tuvale
+              // taşınabilir/yeniden boyutlandırılabilir bir blok olarak ekler
+              // (bkz. _showInsertLatexDialog, LatexTransformBox).
+              if (_isTextMode || _activeEditingTextId != null)
+                IconButton(
+                  icon: const Icon(Icons.functions),
+                  color: theme.colorScheme.onSurfaceVariant,
+                  tooltip: 'Denklem Ekle (LaTeX)',
+                  onPressed: () => _showInsertLatexDialog(activeNote),
+                ),
+
               // Liste: metin kutusunu/checklist bloğunu madde işaretli
               // listeye çevirir ya da (hâlihazırda bir checklist
               // düzenleniyorsa) checkbox ⇄ madde noktası arasında geçiş yapar.
@@ -6617,6 +6746,248 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
       }
     }
     return true;
+  }
+
+  // ------------------------------------------------------------------
+  // LaTeX denklem bloğu seçimi/sürüklemesi — yukarıdaki görsel (ImageData)
+  // yöntemleriyle birebir aynı desen; crop/kes/kopyala/yapıştır menüsü yok,
+  // tek ek eylem seçiliyken görünen "x" silme rozetidir (bkz. LatexTransformHit.delete).
+
+  bool _handleLatexPointerDown(
+    PointerEvent event,
+    model.InknoteModel activeNote,
+  ) {
+    if (_cropImageId != null) return false;
+    if (!_isFingerLikePointer(event.kind)) return false;
+    if (activeNote.latexEquations.isEmpty) return false;
+
+    final pos = event.localPosition;
+
+    model.LatexData? hitEq;
+    var hitTarget = LatexHitTarget.none;
+
+    if (_selectedLatexId != null) {
+      final selected = activeNote.latexEquations
+          .where((e) => e.id == _selectedLatexId)
+          .firstOrNull;
+      if (selected != null) {
+        hitTarget = LatexTransformHit.hitTest(selected, pos, selected: true);
+        if (hitTarget != LatexHitTarget.none) {
+          hitEq = selected;
+        }
+      }
+    }
+
+    if (hitEq == null) {
+      for (final eq in activeNote.latexEquations.reversed) {
+        final t = LatexTransformHit.hitTest(
+          eq,
+          pos,
+          selected: eq.id == _selectedLatexId,
+        );
+        if (t != LatexHitTarget.none) {
+          hitEq = eq;
+          hitTarget = t;
+          break;
+        }
+      }
+    }
+
+    if (hitEq == null) {
+      if (_selectedLatexId != null) {
+        setState(() {
+          _selectedLatexId = null;
+          _isManipulatingLatex = false;
+          _latexDragTarget = null;
+          _latexDragId = null;
+        });
+      }
+      return false;
+    }
+
+    _isManipulatingLatex = true;
+    _selectedLatexId = hitEq.id;
+    setState(() {});
+
+    if (hitTarget == LatexHitTarget.delete) {
+      _removeLatex(hitEq, activeNote);
+      return true;
+    }
+
+    _latexDragTarget = hitTarget == LatexHitTarget.none
+        ? LatexHitTarget.body
+        : hitTarget;
+    _latexDragId = hitEq.id;
+    _latexDragLast = pos;
+    _latexDragStartSnapshot = _snapshotLatex(hitEq);
+    return true;
+  }
+
+  ({double x, double y, double width, double height, double rotation})
+  _snapshotLatex(model.LatexData eq) => (
+    x: eq.x,
+    y: eq.y,
+    width: eq.width,
+    height: eq.height,
+    rotation: eq.rotation,
+  );
+
+  void _applyLatexSnapshot(
+    model.InknoteModel activeNote,
+    String id,
+    ({double x, double y, double width, double height, double rotation}) snap,
+  ) {
+    if (!mounted) return;
+    final eq = activeNote.latexEquations.where((e) => e.id == id).firstOrNull;
+    if (eq == null) return;
+    setState(() {
+      eq.x = snap.x;
+      eq.y = snap.y;
+      eq.width = snap.width;
+      eq.height = snap.height;
+      eq.rotation = snap.rotation;
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+  }
+
+  bool _handleLatexPointerMove(
+    PointerEvent event,
+    model.InknoteModel activeNote,
+  ) {
+    if (_latexDragTarget == null ||
+        _latexDragId == null ||
+        _latexDragLast == null) {
+      return false;
+    }
+    if (!_isFingerLikePointer(event.kind)) return false;
+
+    final eq = activeNote.latexEquations
+        .where((e) => e.id == _latexDragId)
+        .firstOrNull;
+    if (eq == null) return true;
+
+    LatexTransformHit.applyDrag(
+      eq,
+      _latexDragTarget!,
+      _latexDragLast!,
+      event.localPosition,
+    );
+    _latexDragLast = event.localPosition;
+    setState(() {});
+    return true;
+  }
+
+  bool _handleLatexPointerUp(
+    PointerEvent event,
+    model.InknoteModel activeNote,
+  ) {
+    if (_latexDragTarget == null) return false;
+    final id = _latexDragId;
+    final startSnap = _latexDragStartSnapshot;
+    _latexDragTarget = null;
+    _latexDragId = null;
+    _latexDragLast = null;
+    _latexDragStartSnapshot = null;
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+
+    if (id != null && startSnap != null) {
+      final eq = activeNote.latexEquations
+          .where((e) => e.id == id)
+          .firstOrNull;
+      if (eq != null) {
+        final endSnap = _snapshotLatex(eq);
+        if (endSnap != startSnap) {
+          ref
+              .read(canvasHistoryProvider.notifier)
+              .push(
+                UndoableAction(
+                  undo: () => _applyLatexSnapshot(activeNote, id, startSnap),
+                  redo: () => _applyLatexSnapshot(activeNote, id, endSnap),
+                ),
+              );
+        }
+      }
+    }
+    return true;
+  }
+
+  void _removeLatex(model.LatexData eq, model.InknoteModel activeNote) {
+    _deleteLatexById(activeNote, eq);
+    ref
+        .read(canvasHistoryProvider.notifier)
+        .push(
+          UndoableAction(
+            undo: () => _addLatex(activeNote, eq),
+            redo: () => _deleteLatexById(activeNote, eq),
+          ),
+        );
+  }
+
+  void _addLatex(model.InknoteModel activeNote, model.LatexData eq) {
+    if (!mounted) return;
+    setState(() {
+      if (!activeNote.latexEquations.any((e) => e.id == eq.id)) {
+        activeNote.latexEquations.add(eq);
+      }
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+  }
+
+  void _deleteLatexById(model.InknoteModel activeNote, model.LatexData eq) {
+    if (!mounted) return;
+    setState(() {
+      activeNote.latexEquations.removeWhere((e) => e.id == eq.id);
+      if (_selectedLatexId == eq.id) {
+        _selectedLatexId = null;
+        _isManipulatingLatex = false;
+      }
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+  }
+
+  /// Toolbar'daki "Denklem Ekle" düğmesinden açılan diyalogla girilen yeni
+  /// bir LaTeX bloğunu nota ekler, seçili hâle getirir ve undo/redo'ya
+  /// kaydeder — `_insertPastedImage` ile aynı desen.
+  void _insertLatex(model.InknoteModel activeNote, model.LatexData eq) {
+    setState(() {
+      activeNote.latexEquations.add(eq);
+      _selectedLatexId = eq.id;
+      activeNote.updatedAt = DateTime.now();
+    });
+    ref.read(notesProvider.notifier).updateNote(activeNote);
+    ref
+        .read(canvasHistoryProvider.notifier)
+        .push(
+          UndoableAction(
+            undo: () => _deleteLatexById(activeNote, eq),
+            redo: () => _addLatex(activeNote, eq),
+          ),
+        );
+  }
+
+  Future<void> _showInsertLatexDialog(model.InknoteModel activeNote) async {
+    final tex = await showLatexInsertDialog(context);
+    if (tex == null || tex.trim().isEmpty) return;
+    if (!mounted) return;
+
+    final m = _transformationController.value;
+    final scale = m.entry(0, 0);
+    final tx = m.entry(0, 3);
+    final ty = m.entry(1, 3);
+    final cx = (-tx + MediaQuery.sizeOf(context).width / 2) / scale;
+    final cy = (-ty + _viewportHeight / 2) / scale;
+
+    final eq = model.LatexData(
+      id: DateTime.now().millisecondsSinceEpoch.toString(),
+      tex: tex,
+      x: cx - model.LatexData.defaultWidth / 2,
+      y: cy - model.LatexData.defaultHeight / 2,
+      colorValue: _selectedColor.toARGB32(),
+    );
+    _insertLatex(activeNote, eq);
   }
 
   // ------------------------------------------------------------------
