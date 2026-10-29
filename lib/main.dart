@@ -36,7 +36,11 @@ void main() async {
     GestureBinding.instance.resamplingEnabled = true;
   }
 
-  await dotenv.load(fileName: ".env");
+  try {
+    await dotenv.load(fileName: ".env");
+  } catch (e) {
+    debugPrint("dotenv yüklenemedi: $e");
+  }
 
   runApp(const ProviderScope(child: InkFlowApp()));
 }

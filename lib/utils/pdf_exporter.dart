@@ -8,7 +8,6 @@ import 'package:share_plus/share_plus.dart';
 import 'package:path_provider/path_provider.dart';
 import '../data/models/inknote_model.dart' as model;
 import 'package:pdfx/pdfx.dart' as pdfx;
-import 'latex_image_renderer.dart';
 
 /// Checklist satır yüksekliği — canvas_widget.dart'taki
 /// `_kChecklistRowHeight` ile aynı olmalı (header kaldırıldığı için 0 kabul
@@ -121,25 +120,6 @@ class InknoteModelPdfExporter {
       }
     }
 
-    // LaTeX blocks render a live widget tree off-screen (see
-    // latex_image_renderer.dart), so every block must be rasterized up
-    // front — the `pw.Page.build` callback below is synchronous and runs
-    // per-page, long after this await would need to resolve.
-    final Map<String, pw.MemoryImage> latexImages = {};
-    if (context.mounted) {
-      for (final eq in note.latexEquations) {
-        if (!context.mounted) break;
-        final bytes = await renderLatexToPngBytes(
-          context,
-          eq,
-          pixelRatio: 3.0,
-        );
-        if (bytes != null) {
-          latexImages[eq.id] = pw.MemoryImage(bytes);
-        }
-      }
-    }
-
     // We have either 5 empty A4 pages or the PDF's pages
     for (int i = 0; i < pageCount; i++) {
       pdf.addPage(
@@ -181,28 +161,6 @@ class InknoteModelPdfExporter {
                                       child: pw.Image(
                                         pw.MemoryImage(imgBytes),
                                         fit: pw.BoxFit.fill,
-                                      ),
-                                    ),
-                                  ),
-                                );
-                              }),
-
-                          // LaTeX equations (pre-rasterized above)
-                          ...note.latexEquations
-                              .where((eq) => latexImages.containsKey(eq.id))
-                              .map((eq) {
-                                final localY = (eq.y * scale) - pageOffsetY;
-                                return pw.Positioned(
-                                  left: eq.x * scale,
-                                  top: localY,
-                                  child: pw.Transform.rotate(
-                                    angle: -eq.rotation,
-                                    child: pw.SizedBox(
-                                      width: eq.width * scale,
-                                      height: eq.height * scale,
-                                      child: pw.Image(
-                                        latexImages[eq.id]!,
-                                        fit: pw.BoxFit.contain,
                                       ),
                                     ),
                                   ),
@@ -290,7 +248,20 @@ class InknoteModelPdfExporter {
                                     crossAxisAlignment:
                                         pw.CrossAxisAlignment.center,
                                     children: [
-                                      if (c.isBulletList)
+                                      if (c.isNumberedList)
+                                        pw.Container(
+                                          margin: const pw.EdgeInsets.only(
+                                            right: 10,
+                                          ),
+                                          child: pw.Text(
+                                            '${entry.key + 1}.',
+                                            style: pw.TextStyle(
+                                              fontSize: 12.0,
+                                              fontWeight: pw.FontWeight.bold,
+                                            ),
+                                          ),
+                                        )
+                                      else if (c.isBulletList)
                                         pw.Container(
                                           width: 6,
                                           height: 6,
@@ -326,11 +297,15 @@ class InknoteModelPdfExporter {
                                           style: pw.TextStyle(
                                             fontSize: 12.0,
                                             decoration:
-                                                !c.isBulletList && row.checked
+                                                !c.isBulletList &&
+                                                    !c.isNumberedList &&
+                                                    row.checked
                                                 ? pw.TextDecoration.lineThrough
                                                 : pw.TextDecoration.none,
                                             color:
-                                                !c.isBulletList && row.checked
+                                                !c.isBulletList &&
+                                                    !c.isNumberedList &&
+                                                    row.checked
                                                 ? PdfColors.grey600
                                                 : PdfColors.black,
                                           ),
