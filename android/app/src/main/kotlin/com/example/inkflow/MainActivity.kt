@@ -26,10 +26,13 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterActivity() {
     private val CHANNEL = "inkflow/spen_events"
     private val CLIPBOARD_CHANNEL = "inkflow/clipboard"
+    private val MYSCRIPT_MATH_CHANNEL = "inkflow/myscript_math"
     private val TAG = "MainActivity"
     private var methodChannel: MethodChannel? = null
     private var clipboardChannel: MethodChannel? = null
+    private var myScriptMathChannel: MethodChannel? = null
     private var pendingSPenLaunch = false
+    private val myScriptMathEngine by lazy { MyScriptMathEngine(applicationContext) }
 
     companion object {
         private const val REQUEST_NOTIFICATION_PERMISSION = 1001
@@ -200,6 +203,35 @@ class MainActivity : FlutterActivity() {
                         Log.e(TAG, "setRichText failed: ${e.message}")
                         result.error("clipboard_failed", e.message, null)
                     }
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        // El yazısından matematik tanıma (bkz. MyScriptMathEngine.kt).
+        // Tanıma işlemi (native MyScript motoru) bloklayıcı olduğu için ana
+        // thread'de ÇALIŞTIRILMAZ -- ayrı bir thread'de çalışır, sonuç
+        // Handler ile ana thread'e geri gönderilir (MethodChannel.Result
+        // yalnızca platform/ana thread'den çağrılabilir).
+        myScriptMathChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, MYSCRIPT_MATH_CHANNEL)
+        myScriptMathChannel?.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "recognize" -> {
+                    @Suppress("UNCHECKED_CAST")
+                    val strokes = call.argument<List<List<Map<String, Any>>>>("strokes") ?: emptyList()
+                    val scale = (call.argument<Number>("scaleUnitsPerMm") ?: 10.0).toFloat()
+                    val mainHandler = Handler(Looper.getMainLooper())
+                    Thread {
+                        try {
+                            val latex = myScriptMathEngine.recognize(strokes, scale)
+                            mainHandler.post { result.success(latex) }
+                        } catch (e: Throwable) {
+                            // UnsatisfiedLinkError gibi native yükleme hataları Exception
+                            // değil Error'dır; yakalanmazsa uygulama çöker.
+                            Log.e(TAG, "MyScript recognize failed: ${e.message}", e)
+                            mainHandler.post { result.error("myscript_failed", e.message, null) }
+                        }
+                    }.start()
                 }
                 else -> result.notImplemented()
             }

@@ -1,5 +1,4 @@
 import 'dart:math' as math;
-import 'dart:ui';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:inkflow/utils/shape_recognition.dart';
@@ -16,10 +15,8 @@ List<Offset> _circlePoints({
   return [
     for (var i = 0; i <= n; i++)
       Offset(
-        center.dx +
-            (radius + _jitter(i, 2)) * math.cos(2 * math.pi * i / n),
-        center.dy +
-            (radius + _jitter(i, 2)) * math.sin(2 * math.pi * i / n),
+        center.dx + (radius + _jitter(i, 2)) * math.cos(2 * math.pi * i / n),
+        center.dy + (radius + _jitter(i, 2)) * math.sin(2 * math.pi * i / n),
       ),
   ];
 }
@@ -126,7 +123,8 @@ List<Offset> _wobblySquarePoints({
     final normal = Offset(-dir.dy, dir.dx) / dir.distance;
     for (var i = 0; i < perSide; i++) {
       final t = i / perSide;
-      final wobble = noiseAmp * math.sin(t * math.pi * 3 + c) +
+      final wobble =
+          noiseAmp * math.sin(t * math.pi * 3 + c) +
           _jitter(i + c * perSide, noiseAmp * 0.4);
       points.add(Offset.lerp(a, b, t)! + normal * wobble);
     }
@@ -159,7 +157,8 @@ List<Offset> _wobblyRectanglePoints({
     final normal = Offset(-dir.dy, dir.dx) / dir.distance;
     for (var i = 0; i < perSide; i++) {
       final t = i / perSide;
-      final wobble = noiseAmp * math.sin(t * math.pi * 2.3 + c * 1.7) +
+      final wobble =
+          noiseAmp * math.sin(t * math.pi * 2.3 + c * 1.7) +
           _jitter(i + c * perSide, noiseAmp * 0.4);
       points.add(Offset.lerp(a, b, t)! + normal * wobble);
     }
@@ -192,7 +191,8 @@ List<Offset> _wobblyStarPoints({
     final normal = len == 0 ? Offset.zero : Offset(-dir.dy, dir.dx) / len;
     for (var i = 0; i < perEdge; i++) {
       final t = i / perEdge;
-      final wobble = noiseAmp * math.sin(t * math.pi * 2 + c) +
+      final wobble =
+          noiseAmp * math.sin(t * math.pi * 2 + c) +
           _jitter(i + c * perEdge, noiseAmp * 0.3);
       points.add(Offset.lerp(a, b, t)! + normal * wobble);
     }
@@ -229,25 +229,19 @@ void main() {
     expect(result!.type, RecognizedShapeType.star);
   });
 
-  test(
-    'kenarları dalgalı/köşeleri hafif yuvarlanmış bir kare -> square olarak '
-    'tanınır (eski tek-epsilonlu köşe sayımı bunu çoğu zaman atlıyordu)',
-    () {
-      final result = recognizeShape(_wobblySquarePoints());
-      expect(result, isNotNull);
-      expect(result!.type, RecognizedShapeType.square);
-    },
-  );
+  test('kenarları dalgalı/köşeleri hafif yuvarlanmış bir kare -> square olarak '
+      'tanınır (eski tek-epsilonlu köşe sayımı bunu çoğu zaman atlıyordu)', () {
+    final result = recognizeShape(_wobblySquarePoints());
+    expect(result, isNotNull);
+    expect(result!.type, RecognizedShapeType.square);
+  });
 
-  test(
-    'kenarları dalgalı bir dikdörtgen (kare olmayan en-boy oranı) -> square '
-    'olarak tanınır',
-    () {
-      final result = recognizeShape(_wobblyRectanglePoints());
-      expect(result, isNotNull);
-      expect(result!.type, RecognizedShapeType.square);
-    },
-  );
+  test('kenarları dalgalı bir dikdörtgen (kare olmayan en-boy oranı) -> square '
+      'olarak tanınır', () {
+    final result = recognizeShape(_wobblyRectanglePoints());
+    expect(result, isNotNull);
+    expect(result!.type, RecognizedShapeType.square);
+  });
 
   test('kenarları dalgalı bir yıldız -> star olarak tanınır', () {
     final result = recognizeShape(_wobblyStarPoints());
@@ -288,8 +282,10 @@ void main() {
       final messyLoop = <Offset>[
         for (var i = 0; i <= 50; i++)
           Offset(
-            200 + (80 + 35 * math.sin(i * 1.3)) * math.cos(2 * math.pi * i / 50),
-            200 + (80 + 35 * math.cos(i * 1.7)) * math.sin(2 * math.pi * i / 50),
+            200 +
+                (80 + 35 * math.sin(i * 1.3)) * math.cos(2 * math.pi * i / 50),
+            200 +
+                (80 + 35 * math.cos(i * 1.7)) * math.sin(2 * math.pi * i / 50),
           ),
       ];
       final result = recognizeShape(messyLoop);

@@ -19,3 +19,9 @@ samples, guidance on mobile development, and a full API reference.
 ## PDF OCR mimarisi
 
 Optimize edilmiş PDF text-layer/OCR pipeline, SHA-256 cache, Google Drive cache, 10 sayfalık JSONL chunking, background OCR isolate ve Windows Media OCR abstraction ayrıntıları için `PDF_OCR_ARCHITECTURE.md` dosyasına bakın.
+
+## Vardiya Raporu Kelime Önerisi (feature flag)
+
+Rapor yazma alanında geçmiş vardiya raporlarına dayalı "sonraki kelime"
+önerisi (açma/kapama, sözlüğü yeniden üretme, öneri algoritması) için
+`SHIFT_REPORT_AUTOCOMPLETE.md` dosyasına bakın.

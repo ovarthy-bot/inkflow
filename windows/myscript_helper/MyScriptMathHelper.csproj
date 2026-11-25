@@ -1,0 +1,71 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    MyScript iink SDK'sının Windows .NET sertifikası, çalıştırılabilir dosyanın
+    kimliğine (AssemblyName) bağlıdır — developer.myscript.com portalında
+    "InkFlow" uygulaması altında Identifier="com.example.inkflow" ile
+    oluşturulmuştur (Android'deki applicationId ile aynı). Bu yüzden
+    AssemblyName buradan DEĞİŞTİRİLMEMELİDİR; değişirse sertifika
+    "invalid certificate" / "Mismatch between certificate and application"
+    hatasıyla reddedilir (bkz. MyCertificate.cs).
+
+    Hedef .NET Framework 4.8.1'dir (iink SDK'nın resmi .NET hedefi) —
+    .NET 8 ile aynı sertifika+isim kombinasyonu denendi ve motor seviyesinde
+    "internal error" ile reddedildi (muhtemelen .NET 8 apphost'unun PE
+    meta verisi .NET Framework derlemesinden farklı); bu yüzden net481
+    kullanılıyor. Windows 10/11'de .NET Framework 4.8 standart olarak
+    bulunur, ek bir runtime kurulumu gerekmez.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>com.example.inkflow</AssemblyName>
+    <TargetFramework>net481</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <Platforms>x64</Platforms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <!--
+    Resmi MyScript örneklerindeki getRecognitionAssets.ps1 ile aynı desen:
+    matematik tanıma için gereken conf/kaynak paketlerini derlemeden önce
+    indirir (bkz. getRecognitionAssets.ps1 — Raw Content analiz motorunun
+    tam konfigürasyon seti gerektirdiği uçtan uca test edilerek bulundu).
+
+    NOT: Bu klasörler bilerek <None Include>/Link/%(RecursiveDir) ile DEĞİL,
+    düz bir <Copy> task'ıyla kopyalanıyor — iki ayrı glob'u aynı ItemGroup
+    içinde Link metadata'sıyla eşlemeye çalışmak MSBuild'de dosyaların yanlış
+    klasörlere (ör. .conf dosyalarının resources/ altına, native DLL'lerin
+    hem conf/ hem resources/ altına) karışmasına yol açtı — uçtan uca test
+    ederek tespit edildi, Copy task'ı ile bu belirsizlik tamamen ortadan
+    kalkıyor.
+  -->
+  <Target Name="DownloadRecognitionAssets" BeforeTargets="BeforeBuild">
+    <Exec Command="powershell.exe -NonInteractive -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)getRecognitionAssets.ps1&quot;" />
+  </Target>
+
+  <Target Name="CopyRecognitionAssets" AfterTargets="Build">
+    <ItemGroup>
+      <ConfFiles Include="$(MSBuildThisFileDirectory)recognition-assets\conf\*.conf" />
+      <MathResFiles Include="$(MSBuildThisFileDirectory)recognition-assets\resources\math\*.res" />
+      <HandwritingResFiles Include="$(MSBuildThisFileDirectory)recognition-assets\resources\handwriting_recognition\*.res" />
+      <AnalyzerResFiles Include="$(MSBuildThisFileDirectory)recognition-assets\resources\analyzer\*.res" />
+      <DocLayoutResFiles Include="$(MSBuildThisFileDirectory)recognition-assets\resources\document_layout\*.res" />
+      <EnUsResFiles Include="$(MSBuildThisFileDirectory)recognition-assets\resources\en_US\*.res" />
+      <ShapeResFiles Include="$(MSBuildThisFileDirectory)recognition-assets\resources\shape\*.res" />
+    </ItemGroup>
+    <Copy SourceFiles="@(ConfFiles)" DestinationFolder="$(OutDir)conf" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(MathResFiles)" DestinationFolder="$(OutDir)resources\math" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(HandwritingResFiles)" DestinationFolder="$(OutDir)resources\handwriting_recognition" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(AnalyzerResFiles)" DestinationFolder="$(OutDir)resources\analyzer" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(DocLayoutResFiles)" DestinationFolder="$(OutDir)resources\document_layout" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(EnUsResFiles)" DestinationFolder="$(OutDir)resources\en_US" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(ShapeResFiles)" DestinationFolder="$(OutDir)resources\shape" SkipUnchangedFiles="true" />
+  </Target>
+
+  <ItemGroup>
+    <PackageReference Include="MyScript.InteractiveInk.Wpf" Version="4.5.1" />
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="All" />
+    <PackageReference Include="System.Text.Json" Version="8.0.5" />
+  </ItemGroup>
+</Project>

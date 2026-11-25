@@ -56,6 +56,45 @@ add_subdirectory(${FLUTTER_MANAGED_DIR})
 add_subdirectory("runner")
 
 
+# Workaround for pdfx Windows build failure ("Build step for pdfium failed: 1").
+# pdfx sets PDFIUM_URL to https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/4690/pdfium-win-x64.tgz,
+# which fails with HTTP 504 Gateway Time-out on GitHub's web tag router due to thousands of "chromium/*"
+# tags in that repository. Pre-fetch the SHA256-verified archive via GitHub's REST API asset endpoint into
+# %LOCALAPPDATA%/pdfium-cache (persisted across `flutter clean`) and redirect PDFIUM_URL to the local file.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/flutter/ephemeral/.plugin_symlinks/pdfx/windows/CMakeLists.txt")
+  if(DEFINED ENV{LOCALAPPDATA} AND NOT "$ENV{LOCALAPPDATA}" STREQUAL "")
+    file(TO_CMAKE_PATH "$ENV{LOCALAPPDATA}/pdfium-cache" _PDFIUM_CACHE_DIR)
+  else()
+    set(_PDFIUM_CACHE_DIR "${CMAKE_BINARY_DIR}/pdfium-cache")
+  endif()
+  file(MAKE_DIRECTORY "${_PDFIUM_CACHE_DIR}")
+  set(_INKFLOW_PDFIUM_ARCHIVE "${_PDFIUM_CACHE_DIR}/pdfium-4690-win-x64.tgz")
+
+  file(DOWNLOAD
+    "https://api.github.com/repos/bblanchon/pdfium-binaries/releases/assets/48553701"
+    "${_INKFLOW_PDFIUM_ARCHIVE}"
+    HTTPHEADER "Accept: application/octet-stream"
+    HTTPHEADER "User-Agent: inkflow-cmake"
+    TLS_VERIFY ON
+    EXPECTED_HASH SHA256=dedcdc9f495cb089ed8cf77c54c48378aa438905d089aa8e937198ab9fc4a8bc
+    STATUS _PDFIUM_DL_STATUS
+  )
+  list(GET _PDFIUM_DL_STATUS 0 _PDFIUM_DL_CODE)
+  if(_PDFIUM_DL_CODE EQUAL 0)
+    macro(_inkflow_override_pdfium_url _var _access _value _list_file _stack)
+      if("${_access}" STREQUAL "MODIFIED_ACCESS"
+         AND "${_value}" STREQUAL "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/4690/pdfium-win-x64.tgz")
+        set(${_var} "${_INKFLOW_PDFIUM_ARCHIVE}")
+      endif()
+    endmacro()
+    variable_watch(PDFIUM_URL _inkflow_override_pdfium_url)
+  endif()
+  unset(_PDFIUM_CACHE_DIR)
+  unset(_PDFIUM_DL_STATUS)
+  unset(_PDFIUM_DL_CODE)
+endif()
+
+
 # Generated plugin build rules, which manage building the plugins and adding
 # them to the application.
 include(flutter/generated_plugins.cmake)
@@ -111,3 +150,14 @@ install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
 install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release
   COMPONENT Runtime)
+
+# MyScript iink matematik tanıma yardımcı işlemi (bkz. windows/myscript_helper/)
+# -- ayrı bir .NET Framework 4.8.1 konsol uygulaması olarak derlenir (CMake
+# değil, "dotnet build" ile -- bkz. myscript_helper klasöründeki README).
+# Burada sadece ÖNCEDEN DERLENMİŞ çıktısı inkflow.exe'nin yanına "myscript/"
+# alt klasörü olarak kopyalanır. OPTIONAL: helper henüz derlenmemişse
+# flutter build windows başarısız OLMAZ -- MathRecognizerBackend bu durumda
+# UnavailableMathBackend'e düşer (bkz. math_recognition_service.dart).
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/myscript_helper/bin/x64/Release/net481/"
+  DESTINATION "${BUILD_BUNDLE_DIR}/myscript"
+  COMPONENT Runtime OPTIONAL)

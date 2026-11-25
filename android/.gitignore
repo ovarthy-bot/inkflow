@@ -12,3 +12,12 @@ GeneratedPluginRegistrant.java
 key.properties
 **/*.keystore
 **/*.jks
+
+# MyScript matematik tanıma (bkz. app/src/main/java/com/myscript/certificate/
+# README.md): sertifika hesap kotasına bağlı (.env ile aynı mantık), kaynak
+# paketleri de app/build.gradle.kts'teki downloadRecognitionAssets task'ı ile
+# otomatik indirilen büyük binary dosyalar -- ikisi de git'e eklenmiyor.
+app/src/main/java/com/myscript/certificate/MyCertificate.java
+app/src/main/assets/conf/
+app/src/main/assets/conf-lite/
+app/src/main/assets/resources/

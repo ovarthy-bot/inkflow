@@ -14,9 +14,30 @@ import '../services/pdf_ocr/pdf_ocr_pipeline.dart';
 import '../services/audio/audio_recorder_service.dart';
 import '../services/audio/transcription_service.dart';
 import '../services/reminder_service.dart';
+import '../services/math_recognition_service.dart';
+import '../services/myscript_windows_backend.dart';
+import '../services/myscript_android_backend.dart';
 
 final ocrServiceProvider = Provider<OcrService>((ref) {
   final service = OcrService();
+  ref.onDispose(() => service.dispose());
+  return service;
+});
+
+// Windows: windows/myscript_helper/ (.NET Framework 4.8.1 konsol yardımcı
+// işlemi) üzerinden; Android: MyScriptMathEngine.kt (MethodChannel) üzerinden
+// gerçek MyScript iink tanıması. İkisi de aynı doğrulanmış mimariyi kullanır
+// ("Raw Content" + SetItemsType("Math") + konfigürasyon enjeksiyonu, bkz.
+// proje hafızası: myscript_iink_windows_integration). Diğer platformlarda
+// UnavailableMathBackend'e düşülür -- açık bir hata fırlatır ki UI anlamlı
+// bir mesaj gösterebilsin.
+final mathRecognitionServiceProvider = Provider<MathRecognitionService>((ref) {
+  final MathRecognizerBackend? backend = Platform.isWindows
+      ? MyScriptWindowsBackend()
+      : Platform.isAndroid
+      ? MyScriptAndroidBackend()
+      : null;
+  final service = MathRecognitionService(backend: backend);
   ref.onDispose(() => service.dispose());
   return service;
 });
@@ -64,6 +85,37 @@ class ActiveNoteNotifier extends Notifier<InknoteModel?> {
   void setNote(InknoteModel? note) {
     state = note;
   }
+}
+
+/// Okuma modu (bkz. plan: "Reading mode"): true ise CanvasWidget hiçbir
+/// bloğun düzenlenmesine/çizim yapılmasına izin vermez, sadece pan/zoom
+/// çalışır. Not verisine YAZILMAZ — oturum içi, geçici bir görünüm anahtarı;
+/// CanvasScreen'in app bar'ındaki düğme tarafından değiştirilir.
+final canvasReadOnlyProvider = NotifierProvider<CanvasReadOnlyNotifier, bool>(
+  CanvasReadOnlyNotifier.new,
+);
+
+class CanvasReadOnlyNotifier extends Notifier<bool> {
+  @override
+  bool build() => false;
+
+  void toggle() => state = !state;
+}
+
+/// CanvasScreen'in (AppBar'daki üç-nokta menüsü "Ara" seçeneği) arama modunu
+/// CanvasWidget içinde açabilmesi için (bkz. canvasReadOnlyProvider ile aynı
+/// cross-widget tetikleme deseni) — sayaç her [request] çağrısında artar,
+/// CanvasWidget bu değişikliği dinleyip kendi yerel arama durumunu açar.
+final canvasSearchRequestProvider =
+    NotifierProvider<CanvasSearchRequestNotifier, int>(
+      CanvasSearchRequestNotifier.new,
+    );
+
+class CanvasSearchRequestNotifier extends Notifier<int> {
+  @override
+  int build() => 0;
+
+  void request() => state++;
 }
 
 class NotesNotifier extends Notifier<List<InknoteModel>> {

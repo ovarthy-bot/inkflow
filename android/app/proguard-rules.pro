@@ -1,3 +1,13 @@
+# MyScript iink native kütüphanesi (libiink.so) JNI_OnLoad içinde Java
+# sınıflarını/metotlarını adlarıyla arar; R8 bunları yeniden adlandırırsa
+# JNI_OnLoad JNI_ERR döndürür ve release build'de "UnsatisfiedLinkError"
+# ile çöker (S-Pen ile matematik yazmaya başlanınca tetiklenir).
+-keep class com.myscript.** { *; }
+-keepclasseswithmembernames,includedescriptorclasses class * {
+    native <methods>;
+}
+-dontwarn com.myscript.**
+
 -keep class androidx.work.** { *; }
 -keep class androidx.room.** { *; }
 -keep class androidx.sqlite.** { *; }

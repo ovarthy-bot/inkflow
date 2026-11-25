@@ -19,9 +19,27 @@ void main() {
       expect(service.suggest('ara'), ['araba', 'arabalar', 'araç']);
     });
 
-    test('ignores prefixes shorter than the minimum length', () {
+    test('ignores prefixes shorter than the minimum length for plain words', () {
       final service = SuggestionService()..addDictionaryWords(['araba']);
       expect(service.suggest('a'), isEmpty);
+    });
+
+    test('bypasses minimum prefix length for slash expressions like B/C', () {
+      final service = SuggestionService()
+        ..addDictionaryWords(['bar', 'b/c', 'lh/rh']);
+      expect(service.suggest('B'), ['b/c']);
+      expect(service.suggest('B/'), ['b/c']);
+      expect(service.suggest('B/C'), isEmpty);
+    });
+
+    test('learns slash expressions from user edits and shift_successors.json', () async {
+      final service = SuggestionService();
+      await service.recordEdit(before: '', after: 'B/C AREA TAKILDI.');
+      expect(service.suggest('B'), ['b/c']);
+
+      final shiftJson = File(SuggestionService.shiftSuccessorsAsset).readAsStringSync();
+      final fromShift = SuggestionService()..addShiftSuccessorsJson(shiftJson);
+      expect(fromShift.suggest('B'), contains('b/c'));
     });
 
     test('does not suggest the exact word that is already typed', () {

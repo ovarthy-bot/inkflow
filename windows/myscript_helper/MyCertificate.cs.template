@@ -1,0 +1,26 @@
+// ŞABLON -- gerçek sertifika değil. MyCertificate.cs .gitignore'da (bkz.
+// .gitignore'daki not: sertifika hesabın kullanım kotasına bağlı, .env ile
+// aynı mantıkla git'e eklenmiyor).
+//
+// Kurulum: developer.myscript.com > Applications > InkFlow > Windows
+// sertifikasını indirin (Identifier=com.example.inkflow), indirilen .cs
+// dosyasının İÇERİĞİNİ bu dosyanın yerine "MyCertificate.cs" olarak
+// kaydedin (sadece dosya adını değiştirmek YETMEZ -- namespace/sınıf adı
+// "MyScript.Certificate.MyCertificate" ve "Bytes" özelliği/alanı aynı
+// kalmalı, aşağıdaki iskeletle eşleşmeli).
+namespace MyScript.Certificate
+{
+  public static class MyCertificate
+  {
+    public static sbyte[] Bytes
+    {
+      get
+      {
+        throw new System.Exception(
+          "MyCertificate.cs.template'i gerçek sertifikanızla MyCertificate.cs " +
+          "olarak kaydedin (bkz. windows/myscript_helper/README.md)."
+        );
+      }
+    }
+  }
+}

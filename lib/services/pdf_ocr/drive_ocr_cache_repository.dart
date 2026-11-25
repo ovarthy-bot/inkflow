@@ -1,4 +1,3 @@
-
 import 'dart:async';
 import 'dart:io';
 
@@ -20,8 +19,7 @@ class DriveOcrCacheRepository {
   const DriveOcrCacheRepository(this.driveSyncService);
 
   Future<bool> get isAvailable async {
-    return driveSyncService.isSignedIn &&
-        driveSyncService.driveApi != null;
+    return driveSyncService.isSignedIn && driveSyncService.driveApi != null;
   }
 
   Future<File?> findAndDownload(
@@ -41,11 +39,14 @@ class DriveOcrCacheRepository {
         ),
       );
 
-      final remote = (list.files == null || list.files!.isEmpty) ? null : list.files!.first;
+      final remote = (list.files == null || list.files!.isEmpty)
+          ? null
+          : list.files!.first;
       if (remote?.id == null) return null;
 
       final properties = remote!.appProperties;
-      if (properties == null || properties[_schemaKey] != _schemaVersion.toString()) {
+      if (properties == null ||
+          properties[_schemaKey] != _schemaVersion.toString()) {
         return null;
       }
       if (expectedPageCount != null &&
@@ -56,7 +57,7 @@ class DriveOcrCacheRepository {
 
       final media = await _withRetry(
         () => api.files.get(
-          remote!.id!,
+          remote.id!,
           downloadOptions: drive.DownloadOptions.fullMedia,
         ),
       );
@@ -155,7 +156,9 @@ class DriveOcrCacheRepository {
           _sourceKey: source,
         };
 
-      final current = (existing.files == null || existing.files!.isEmpty) ? null : existing.files!.first;
+      final current = (existing.files == null || existing.files!.isEmpty)
+          ? null
+          : existing.files!.first;
       if (current?.id != null) {
         await _withRetry(
           () => api.files.update(
@@ -197,6 +200,9 @@ class DriveOcrCacheRepository {
       }
     }
 
-    Error.throwWithStackTrace(lastError ?? StateError('Drive retry hatası'), lastStack ?? StackTrace.current);
+    Error.throwWithStackTrace(
+      lastError ?? StateError('Drive retry hatası'),
+      lastStack ?? StackTrace.current,
+    );
   }
 }

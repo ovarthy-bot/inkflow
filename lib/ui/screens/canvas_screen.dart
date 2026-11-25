@@ -108,7 +108,10 @@ class _CanvasScreenState extends ConsumerState<CanvasScreen> {
   }
 
   AppBar _buildNormalAppBar(BuildContext context, model.InknoteModel note) {
+    final narrow = MediaQuery.sizeOf(context).width < 600;
+    final compactDensity = narrow ? VisualDensity.compact : null;
     return AppBar(
+      titleSpacing: narrow ? 0 : null,
       // Varsayılan 56dp tek satırlık başlık, uzun başlıklar sarmalandığında
       // (aşağıdaki maxLines:2) ikinci satırı kırpar. Sarmalanan başlığa yer
       // açmak için standart yüksekliğe bir satır payı eklenir.
@@ -143,6 +146,18 @@ class _CanvasScreenState extends ConsumerState<CanvasScreen> {
         },
       ),
       actions: [
+        IconButton(
+          icon: Icon(
+            ref.watch(canvasReadOnlyProvider)
+                ? Icons.edit_outlined
+                : Icons.visibility_outlined,
+          ),
+          tooltip: ref.watch(canvasReadOnlyProvider)
+              ? 'Düzenlemeye geç'
+              : 'Okuma moduna geç',
+          visualDensity: compactDensity,
+          onPressed: () => ref.read(canvasReadOnlyProvider.notifier).toggle(),
+        ),
         PopupMenuButton<String>(
           icon: const Icon(Icons.add),
           tooltip: 'İçe Aktar',
@@ -229,22 +244,9 @@ class _CanvasScreenState extends ConsumerState<CanvasScreen> {
           ],
         ),
         IconButton(
-          icon: Icon(note.tags.isEmpty ? Icons.label_outline : Icons.label),
-          tooltip: 'Etiketle',
-          onPressed: () => showNoteTagSheet(context, note),
-        ),
-        IconButton(
-          icon: Icon(
-            note.reminders.isEmpty
-                ? Icons.notifications_none
-                : Icons.notifications_active,
-          ),
-          tooltip: 'Hatırlatmaya Ekle',
-          onPressed: () => showReminderSheet(context, note),
-        ),
-        IconButton(
           icon: const Icon(Icons.delete_outline),
           tooltip: 'Notu Sil',
+          visualDensity: compactDensity,
           onPressed: () async {
             final confirmed = await showDialog<bool>(
               context: context,
@@ -275,45 +277,106 @@ class _CanvasScreenState extends ConsumerState<CanvasScreen> {
             }
           },
         ),
+        // Diğer eylemler (Samsung Notes tarzı): Etiketle, Hatırlatmaya Ekle,
+        // Ara ve Paylaş seçenekleri burada tek bir açılır menüde toplanır —
+        // başlık alanına daha fazla yatay yer bırakmak için (bkz. requirements).
         PopupMenuButton<String>(
-          icon: const Icon(Icons.share),
-          tooltip: 'Paylaş',
+          icon: const Icon(Icons.more_vert),
+          tooltip: 'Diğer',
           onSelected: (value) async {
-            if (value == 'pdf') {
-              await InknoteModelPdfExporter.showExportDialog(context, note);
-            } else if (value == 'text') {
-              await InknoteModelPdfExporter.exportNoteToText(note);
-            } else if (value == 'image') {
-              await InknoteModelPdfExporter.exportNoteToImage(context, note);
+            switch (value) {
+              case 'tag':
+                if (context.mounted) showNoteTagSheet(context, note);
+                break;
+              case 'reminder':
+                if (context.mounted) showReminderSheet(context, note);
+                break;
+              case 'search':
+                ref.read(canvasSearchRequestProvider.notifier).request();
+                break;
+              case 'share_text':
+                await InknoteModelPdfExporter.exportNoteToText(note);
+                break;
+              case 'share_pdf':
+                if (context.mounted) {
+                  await InknoteModelPdfExporter.showExportDialog(
+                    context,
+                    note,
+                  );
+                }
+                break;
+              case 'share_image':
+                if (context.mounted) {
+                  await InknoteModelPdfExporter.exportNoteToImage(
+                    context,
+                    note,
+                  );
+                }
+                break;
             }
           },
           itemBuilder: (BuildContext context) => <PopupMenuEntry<String>>[
+            PopupMenuItem<String>(
+              value: 'tag',
+              child: Row(
+                children: [
+                  Icon(note.tags.isEmpty ? Icons.label_outline : Icons.label),
+                  const SizedBox(width: 12),
+                  const Text('Etiketle'),
+                ],
+              ),
+            ),
+            PopupMenuItem<String>(
+              value: 'reminder',
+              child: Row(
+                children: [
+                  Icon(
+                    note.reminders.isEmpty
+                        ? Icons.notifications_none
+                        : Icons.notifications_active,
+                  ),
+                  const SizedBox(width: 12),
+                  const Text('Hatırlatmaya Ekle'),
+                ],
+              ),
+            ),
             const PopupMenuItem<String>(
-              value: 'text',
+              value: 'search',
+              child: Row(
+                children: [
+                  Icon(Icons.search),
+                  SizedBox(width: 12),
+                  Text('Ara'),
+                ],
+              ),
+            ),
+            const PopupMenuDivider(),
+            const PopupMenuItem<String>(
+              value: 'share_text',
               child: Row(
                 children: [
                   Icon(Icons.text_snippet_outlined),
-                  SizedBox(width: 8),
+                  SizedBox(width: 12),
                   Text('Metin Olarak Paylaş'),
                 ],
               ),
             ),
             const PopupMenuItem<String>(
-              value: 'pdf',
+              value: 'share_pdf',
               child: Row(
                 children: [
                   Icon(Icons.picture_as_pdf_outlined),
-                  SizedBox(width: 8),
+                  SizedBox(width: 12),
                   Text('PDF Olarak Paylaş'),
                 ],
               ),
             ),
             const PopupMenuItem<String>(
-              value: 'image',
+              value: 'share_image',
               child: Row(
                 children: [
                   Icon(Icons.image_outlined),
-                  SizedBox(width: 8),
+                  SizedBox(width: 12),
                   Text('Resim Olarak Paylaş'),
                 ],
               ),

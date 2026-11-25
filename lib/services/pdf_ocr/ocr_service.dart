@@ -1,4 +1,3 @@
-
 import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
@@ -66,11 +65,10 @@ class _IsolateOcrService implements OcrService {
     _subscription ??= _receivePort!.listen(_onWorkerMessage);
 
     try {
-      _isolate ??= await Isolate.spawn(
-        _ocrWorkerMain,
-        <Object?>[_receivePort!.sendPort, rootIsolateToken],
-        debugName: 'inkflow_pdf_ocr_worker',
-      );
+      _isolate ??= await Isolate.spawn(_ocrWorkerMain, <Object?>[
+        _receivePort!.sendPort,
+        rootIsolateToken,
+      ], debugName: 'inkflow_pdf_ocr_worker');
     } catch (e, st) {
       _ready = null;
       await _reset(e, st);
@@ -153,14 +151,7 @@ class _IsolateOcrService implements OcrService {
     final completer = Completer<OcrPageResult>();
     _pending[requestId] = completer;
 
-    _sendPort!.send(
-      <Object>[
-        requestId,
-        imagePath,
-        imageWidth,
-        imageHeight,
-      ],
-    );
+    _sendPort!.send(<Object>[requestId, imagePath, imageWidth, imageHeight]);
 
     try {
       return await completer.future.timeout(timeout);
@@ -171,7 +162,7 @@ class _IsolateOcrService implements OcrService {
         ),
         st,
       );
-      throw e;
+      rethrow;
     } catch (e, st) {
       await _reset(e, st);
       rethrow;
@@ -207,10 +198,7 @@ class _IsolateOcrService implements OcrService {
 
   @override
   Future<void> dispose() async {
-    await _reset(
-      StateError('OCR service dispose edildi.'),
-      StackTrace.current,
-    );
+    await _reset(StateError('OCR service dispose edildi.'), StackTrace.current);
   }
 }
 
@@ -224,9 +212,7 @@ Future<void> _ocrWorkerMain(List<Object?> args) async {
 
   TextRecognizer? recognizer;
   if (!Platform.isWindows) {
-    recognizer = TextRecognizer(
-      script: TextRecognitionScript.latin,
-    );
+    recognizer = TextRecognizer(script: TextRecognitionScript.latin);
   }
 
   final receivePort = ReceivePort();
@@ -242,8 +228,9 @@ Future<void> _ocrWorkerMain(List<Object?> args) async {
 
     try {
       if (Platform.isWindows) {
-        final result =
-            await WindowsOcrTextBackend.recognizeImageFile(imagePath);
+        final result = await WindowsOcrTextBackend.recognizeImageFile(
+          imagePath,
+        );
         final lines = result.lines
             .map(
               (line) => <String, Object>{
@@ -308,10 +295,7 @@ Future<void> _ocrWorkerMain(List<Object?> args) async {
     } catch (e, st) {
       mainPort.send(<Object?>[
         requestId,
-        <String, Object?>{
-          'ok': false,
-          'error': '$e\n$st',
-        },
+        <String, Object?>{'ok': false, 'error': '$e\n$st'},
       ]);
     }
   }

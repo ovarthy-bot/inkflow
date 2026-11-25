@@ -18,5 +18,10 @@ Future<void> _loadSuggestionData(SuggestionService service) async {
   } catch (_) {
     // Sözlük dosyası okunamazsa yalnızca kullanıcı geçmişinden öneri çıkar.
   }
+  try {
+    await service.loadShiftTerms();
+  } catch (_) {
+    // Vardiya sözlüğü okunamazsa genel sözlük ve kullanıcı geçmişiyle devam edilir.
+  }
   await service.loadUsage();
 }

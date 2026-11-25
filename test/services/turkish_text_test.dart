@@ -66,5 +66,24 @@ void main() {
       expect(TurkishText.currentWordPrefix('ara', -1), isNull);
       expect(TurkishText.currentWordPrefix('ara', 4), isNull);
     });
+
+    test('includes slash inside or after a word prefix, but ignores leading slash', () {
+      expect(TurkishText.currentWordPrefix('B/', 2)?.text, 'B/');
+      expect(TurkishText.currentWordPrefix('B/C', 3)?.text, 'B/C');
+      expect(TurkishText.currentWordPrefix('B/C', 1), isNull);
+      expect(TurkishText.currentWordPrefix('/', 1), isNull);
+    });
+  });
+
+  group('words and symbol detection', () {
+    test('keeps slash-joined expressions together when tokenizing', () {
+      expect(TurkishText.words('B/C AREA LH/RH').toList(), [
+        'b/c',
+        'area',
+        'lh/rh',
+      ]);
+      expect(TurkishText.hasNonLetterSymbol('b/c'), isTrue);
+      expect(TurkishText.hasNonLetterSymbol('area'), isFalse);
+    });
   });
 }

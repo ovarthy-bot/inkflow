@@ -1,0 +1,10 @@
+bin/
+obj/
+recognition-assets/
+INFO
+
+# MyScript sertifikası hesabınızın kullanım kotasına bağlı (portalda
+# "Consumption" sayacı) -- .env ile aynı mantıkla git'e eklenmiyor.
+# Gerektiğinde developer.myscript.com > Applications > InkFlow > Windows
+# sertifikasından tekrar indirilebilir.
+MyCertificate.cs

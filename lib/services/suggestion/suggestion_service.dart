@@ -14,7 +14,9 @@ class WordTrie {
     for (final ch in TurkishText.foldKey(word).split('')) {
       node = node.children.putIfAbsent(ch, _TrieNode.new);
     }
-    node.words.add(word);
+    if (!node.words.contains(word)) {
+      node.words.add(word);
+    }
   }
 
   /// [foldedPrefix] (eşleştirme anahtarı biçiminde) ile başlayan tüm kelimeleri
@@ -55,9 +57,16 @@ class SuggestionService {
       _usage = usage ?? <String, int>{};
 
   static const String dictionaryAsset = 'assets/dictionary/tr_words.txt';
+  static const String shiftSuccessorsAsset =
+      'assets/dictionary/shift_successors.json';
   static const String usagePrefsKey = 'suggestion_word_usage_v1';
   static const int maxSuggestions = 5;
   static const int minPrefixLength = 2;
+
+  static final RegExp _slashTermPattern = RegExp(
+    r'[\p{L}\p{M}\p{N}]+(?:/[\p{L}\p{M}\p{N}]+)+',
+    unicode: true,
+  );
 
   final WordTrie _dictionary;
   final Map<String, int> _usage;
@@ -66,6 +75,34 @@ class SuggestionService {
   Future<void> loadDictionary() async {
     final text = await rootBundle.loadString(dictionaryAsset);
     addDictionaryWords(text.split('\n'));
+  }
+
+  /// Vardiya raporu sözlüğündeki "/" içeren teknik ifadeleri ("B/C", "LH/RH",
+  /// "W/O" vb.) tamamlama sözlüğüne ekler.
+  Future<void> loadShiftTerms() async {
+    final jsonStr = await rootBundle.loadString(shiftSuccessorsAsset);
+    addShiftSuccessorsJson(jsonStr);
+  }
+
+  /// `shift_successors.json` içeriğinden "/" içeren teknik ifadeleri ayıklayıp
+  /// sözlüğe ekler (dosya yolu gibi "_" içeren uzun dizgeler dışarıda tutulur).
+  void addShiftSuccessorsJson(String jsonStr) {
+    final decoded = jsonDecode(jsonStr) as Map<String, dynamic>;
+    final terms = <String>{};
+    void collectFrom(String token) {
+      if (token.contains('_')) return;
+      for (final match in _slashTermPattern.allMatches(token)) {
+        terms.add(match.group(0)!);
+      }
+    }
+
+    decoded.forEach((key, value) {
+      collectFrom(key);
+      for (final entry in value as List<dynamic>) {
+        collectFrom((entry as Map<String, dynamic>)['next'] as String);
+      }
+    });
+    addDictionaryWords(terms);
   }
 
   /// Satır satır kelime ekler; boş satırlar ve '#' ile başlayan yorumlar atlanır.
@@ -112,9 +149,13 @@ class SuggestionService {
   }
 
   /// [prefix] ile başlayan kelimeleri öneri sırasıyla döndürür.
+  /// Standart kelimeler için en az [minPrefixLength] karakter aranır; "/" gibi
+  /// harf olarak geçmeyen sembol içeren ifadelerde (ör. "b/c") bu sınır yok
+  /// sayılır.
   List<String> suggest(String prefix) {
     final folded = TurkishText.foldKey(prefix.trim());
-    if (folded.length < minPrefixLength) return const [];
+    if (folded.isEmpty) return const [];
+    final allowStandardWords = folded.length >= minPrefixLength;
 
     final seen = <String>{};
     final results = <String>[];
@@ -122,6 +163,9 @@ class SuggestionService {
     // Yalnızca önekle başlayan, tam kelimeden farklı ve daha önce
     // eklenmemiş kelimeler kabul edilir.
     bool accept(String word) {
+      if (!allowStandardWords && !TurkishText.hasNonLetterSymbol(word)) {
+        return false;
+      }
       final key = TurkishText.foldKey(word);
       return key != folded && key.startsWith(folded) && seen.add(key);
     }
@@ -136,8 +180,11 @@ class SuggestionService {
       if (accept(entry.key)) results.add(entry.key);
     }
 
-    final dictionaryWords = _dictionary.wordsWithPrefix(folded)
-      ..sort(TurkishText.compareTr);
+    final rawDictionaryWords = _dictionary.wordsWithPrefix(folded);
+    final dictionaryWords = allowStandardWords
+        ? rawDictionaryWords
+        : rawDictionaryWords.where(TurkishText.hasNonLetterSymbol).toList();
+    dictionaryWords.sort(TurkishText.compareTr);
     for (final word in dictionaryWords) {
       if (results.length >= maxSuggestions) break;
       if (accept(word)) results.add(word);

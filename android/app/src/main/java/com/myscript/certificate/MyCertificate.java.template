@@ -1,0 +1,22 @@
+// ŞABLON -- gerçek sertifika değil. MyCertificate.java .gitignore'da (bkz.
+// android/.gitignore'daki not: sertifika hesabın kullanım kotasına bağlı,
+// .env ile aynı mantıkla git'e eklenmiyor).
+//
+// Kurulum: developer.myscript.com > Applications > InkFlow > Android
+// sertifikasını indirin (Identifier=com.example.inkflow), indirilen .java
+// dosyasının İÇERİĞİNİ bu dosyanın yerine "MyCertificate.java" olarak
+// kaydedin (sadece dosya adını değiştirmek YETMEZ -- namespace/sınıf adı
+// "com.myscript.certificate.MyCertificate" ve "getBytes()" metodu aynı
+// kalmalı, aşağıdaki iskeletle eşleşmeli).
+package com.myscript.certificate;
+
+public final class MyCertificate
+{
+  public static final byte[] getBytes()
+  {
+    throw new RuntimeException(
+      "MyCertificate.java.template'i gerçek sertifikanızla MyCertificate.java " +
+      "olarak kaydedin (bkz. windows/myscript_helper/README.md'deki benzer adımlar)."
+    );
+  }
+}

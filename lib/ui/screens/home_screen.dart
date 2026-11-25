@@ -68,6 +68,29 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     super.dispose();
   }
 
+  /// Not/ayarlar ekranına geçerken arama kutusunun klavye odağını bırakır,
+  /// dönüşte ise arama metnini temizler. Aksi hâlde Flutter'ın Navigator'ı,
+  /// bir alt rotaya geçerken odaklı kalan TextField'ı geri dönüldüğünde
+  /// otomatik olarak yeniden odaklıyor (klavye tekrar açılıyor) ve eski arama
+  /// sorgusu listede uygulanmaya devam ediyordu (bkz. kullanıcı raporu:
+  /// "liste ekranına dönüldüğünde arama çubuğuna focus olmasın ve arama
+  /// çubuğundaki veri silinsin").
+  Future<void> _openScreen(Widget screen) async {
+    FocusScope.of(context).unfocus();
+    await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (context) => screen),
+    );
+    if (!mounted) return;
+    FocusScope.of(context).unfocus();
+    if (_searchQuery.isNotEmpty || _searchController.text.isNotEmpty) {
+      _searchController.clear();
+      setState(() {
+        _searchQuery = '';
+      });
+    }
+  }
+
   /// PDF içe aktarımı tetiklenir tetiklenmez sorulan onay: kullanıcı OCR
   /// taramasını atlayabilir, dosya yine de standart şekilde içe aktarılır.
   Future<bool> _confirmOcrScan() async {
@@ -326,12 +349,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                         ref.read(activeNoteProvider.notifier).setNote(newNote);
                         ref.read(notesProvider.notifier).addNote(newNote);
                         if (mounted) {
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                              builder: (context) => CanvasScreen(note: newNote),
-                            ),
-                          );
+                          _openScreen(CanvasScreen(note: newNote));
                         }
                       } catch (e) {
                         if (mounted) {
@@ -386,12 +404,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                         ref.read(activeNoteProvider.notifier).setNote(newNote);
                         ref.read(notesProvider.notifier).addNote(newNote);
                         if (mounted) {
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                              builder: (context) => CanvasScreen(note: newNote),
-                            ),
-                          );
+                          _openScreen(CanvasScreen(note: newNote));
                         }
                       }
                     }
@@ -441,12 +454,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   icon: const Icon(Icons.settings),
                   tooltip: 'Ayarlar',
                   onPressed: () {
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (context) => const SettingsScreen(),
-                      ),
-                    );
+                    _openScreen(const SettingsScreen());
                   },
                 ),
               ],
@@ -501,12 +509,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                         });
                       } else {
                         ref.read(activeNoteProvider.notifier).setNote(note);
-                        Navigator.push(
-                          context,
-                          MaterialPageRoute(
-                            builder: (context) => CanvasScreen(note: note),
-                          ),
-                        );
+                        _openScreen(CanvasScreen(note: note));
                       }
                     },
                     onLongPress: () {
@@ -533,12 +536,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           // Notu henüz notesProvider'a eklemiyoruz; kullanıcı çizim, metin veya dosya
           // eklediğinde otomatik olarak kaydedilecek. Hiçbir şey yapmadan çıkarsa boş not kalmayacak.
           ref.read(activeNoteProvider.notifier).setNote(newNote);
-          Navigator.push(
-            context,
-            MaterialPageRoute(
-              builder: (context) => CanvasScreen(note: newNote),
-            ),
-          );
+          _openScreen(CanvasScreen(note: newNote));
         },
         child: const Icon(Icons.add),
       ),

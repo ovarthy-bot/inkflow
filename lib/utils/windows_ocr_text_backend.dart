@@ -108,6 +108,7 @@ try {
     }
     Write-Output ($resultObj | ConvertTo-Json -Compress -Depth 6)
 } catch {
+    [Console]::Error.WriteLine("inkflow OCR error: $_")
     Write-Output (@{ imageWidth = 0; imageHeight = 0; lines = @() } | ConvertTo-Json -Compress)
 }
 ''';
@@ -161,9 +162,17 @@ try {
       } catch (_) {}
 
       final output = resultStdout.trim();
+      if (resultStderr.trim().isNotEmpty) {
+        // Betiğin iç try/catch'i her zaman geçerli bir JSON (0 satırlı)
+        // döndürür, bu yüzden stdout asla boş değildir — asıl hata (ör.
+        // eksik OCR dil paketi) yalnızca stderr'de görünür; aksi hâlde bu
+        // tamamen sessizce yutuluyor ve "düğmeye basıyorum ama bir şey
+        // olmuyor" gibi teşhis edilemez bir davranışa yol açıyordu.
+        print('[WindowsOcrTextBackend] PowerShell stderr: $resultStderr');
+      }
       if (output.isEmpty) {
         if (exitCode != 0) {
-          print('[WindowsOcrTextBackend] PowerShell hata: $resultStderr');
+          print('[WindowsOcrTextBackend] PowerShell hata (exit $exitCode)');
         }
         return (lines: <WindowsOcrLine>[], imageWidth: 0.0, imageHeight: 0.0);
       }

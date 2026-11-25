@@ -11,6 +11,9 @@ class InknoteModel {
   List<AudioNoteData> audioNotes;
   List<ChecklistData> checklists;
   List<ReminderData> reminders;
+  // El yazısından MyScript iink ile tanınan matematik ifadeleri (bkz.
+  // MathRecognizerBackend) — her biri texts/checklists ile aynı desende.
+  List<MathBlockData> mathBlocks;
   // "/" blok menüsünden eklenen yeni blok türleri (bkz. CanvasWidget
   // _handleSlashMenuSelect) — her biri texts/checklists ile aynı desende
   // (ayrı tipli liste, ayrı toJson/fromJson), notion-killer'daki tek
@@ -59,6 +62,7 @@ class InknoteModel {
     List<BookmarkData>? bookmarks,
     List<EmbedData>? embeds,
     List<FileAttachmentData>? fileAttachments,
+    List<MathBlockData>? mathBlocks,
     this.isDeleted = false,
     this.deletedAt,
     this.pdfPath,
@@ -78,7 +82,8 @@ class InknoteModel {
        codeBlocks = codeBlocks ?? [],
        bookmarks = bookmarks ?? [],
        embeds = embeds ?? [],
-       fileAttachments = fileAttachments ?? [];
+       fileAttachments = fileAttachments ?? [],
+       mathBlocks = mathBlocks ?? [];
 
   bool get isEmptyContent =>
       strokes.isEmpty &&
@@ -96,7 +101,8 @@ class InknoteModel {
       codeBlocks.isEmpty &&
       bookmarks.isEmpty &&
       embeds.isEmpty &&
-      fileAttachments.isEmpty;
+      fileAttachments.isEmpty &&
+      mathBlocks.isEmpty;
 
   Map<String, dynamic> toJson() => {
     'id': id,
@@ -118,6 +124,7 @@ class InknoteModel {
     'bookmarks': bookmarks.map((b) => b.toJson()).toList(),
     'embeds': embeds.map((e) => e.toJson()).toList(),
     'fileAttachments': fileAttachments.map((f) => f.toJson()).toList(),
+    'mathBlocks': mathBlocks.map((m) => m.toJson()).toList(),
     'isDeleted': isDeleted,
     'deletedAt': deletedAt?.toIso8601String(),
     'pdfPath': pdfPath,
@@ -199,6 +206,11 @@ class InknoteModel {
               ?.map(
                 (f) => FileAttachmentData.fromJson(f as Map<String, dynamic>),
               )
+              .toList() ??
+          [],
+      mathBlocks:
+          (json['mathBlocks'] as List<dynamic>?)
+              ?.map((m) => MathBlockData.fromJson(m as Map<String, dynamic>))
               .toList() ??
           [],
       isDeleted: json['isDeleted'] ?? false,
@@ -645,6 +657,61 @@ class ReminderData {
         ? DateTime.parse(json['createdAt'])
         : DateTime.now(),
     notificationId: (json['notificationId'] as num).toInt(),
+  );
+}
+
+/// MyScript iink ile el yazısından tanınan tek bir matematik ifadesi.
+/// [latex] tanınan ifadenin LaTeX gösterimidir; [plainResult] kullanıcı
+/// "Sonucu Göster"e bastığında hesaplanan sayısal sonuçtur (bkz.
+/// math_expression_solver.dart) — ifade sembolikse (çözülemiyorsa) null
+/// kalır ve UI sadece tanımayı gösterir.
+class MathBlockData {
+  String id;
+  double x;
+  double y;
+  double width;
+  double height;
+  int colorValue;
+  String latex;
+  String? plainResult;
+  DateTime createdAt;
+
+  MathBlockData({
+    required this.id,
+    required this.x,
+    required this.y,
+    this.width = 260.0,
+    this.height = 80.0,
+    this.colorValue = 0xFF000000,
+    required this.latex,
+    this.plainResult,
+    DateTime? createdAt,
+  }) : createdAt = createdAt ?? DateTime.now();
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'x': x,
+    'y': y,
+    'width': width,
+    'height': height,
+    'colorValue': colorValue,
+    'latex': latex,
+    'plainResult': plainResult,
+    'createdAt': createdAt.toIso8601String(),
+  };
+
+  factory MathBlockData.fromJson(Map<String, dynamic> json) => MathBlockData(
+    id: json['id'],
+    x: (json['x'] as num).toDouble(),
+    y: (json['y'] as num).toDouble(),
+    width: (json['width'] as num?)?.toDouble() ?? 260.0,
+    height: (json['height'] as num?)?.toDouble() ?? 80.0,
+    colorValue: json['colorValue'] ?? 0xFF000000,
+    latex: json['latex'] ?? '',
+    plainResult: json['plainResult'],
+    createdAt: json['createdAt'] != null
+        ? DateTime.parse(json['createdAt'])
+        : DateTime.now(),
   );
 }
 

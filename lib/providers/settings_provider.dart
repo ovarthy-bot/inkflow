@@ -7,8 +7,12 @@ class AppSettings {
   final Color backgroundColor;
   final bool isTouchDrawingEnabled;
   final bool autoLaunchOnSPenRemove;
-  /// VARDİYA RAPORU modu (Ayarlar): açıkken kelime öneri çubuğu gösterilir ve
-  /// yazılan harfler anında büyük harfe çevrilir.
+  /// VARDİYA RAPORU modu (Ayarlar): açıkken kelime öneri çubuğu (hem yarım
+  /// kelime tamamlama hem de geçmiş raporlardan "sonraki kelime" önerisi,
+  /// bkz. shift_successor_provider.dart) gösterilir ve yazılan harfler anında
+  /// büyük harfe çevrilir. "Sonraki kelime" önerisi artık ayrı bir Ayarlar
+  /// anahtarıyla değil, doğrudan bu bayrakla kontrol edilir — sözlük verisi
+  /// notlardan otomatik üretildiğinden arka planda her zaman güncel tutulur.
   final bool isVardiyaRaporuEnabled;
 
   AppSettings({

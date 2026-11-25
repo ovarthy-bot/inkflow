@@ -1,3 +1,6 @@
+import java.net.URI
+import java.util.zip.ZipFile
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
@@ -54,4 +57,72 @@ flutter {
 dependencies {
     implementation("androidx.work:work-runtime:2.9.0")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
+    // El yazısından matematik tanıma (bkz. MyScriptMathEngine.kt). Windows
+    // tarafında (windows/myscript_helper/) uçtan uca doğrulanan aynı sürüm/
+    // mimari -- "Raw Content" part + SetItemsType("Math") + konfigürasyon
+    // enjeksiyonu (bkz. proje hafızası: myscript_iink_windows_integration).
+    implementation("com.myscript:iink:4.5.1")
+}
+
+// MyScript matematik tanıma için gereken conf/kaynak paketlerini indirir
+// (bkz. windows/myscript_helper/getRecognitionAssets.ps1 ile aynı mantık --
+// Windows'ta "Invalid Analyzer configuration" hatasından kaçınmak için TAM
+// resmi paket seti gerekiyordu, bkz. proje hafızası). Android'de bu
+// kaynaklar src/main/assets/{conf,resources} altına konur ve motor onları
+// APK içinden "zip://<packageCodePath>!/assets/conf" ile okur (bkz.
+// MyScriptMathEngine.kt).
+val recognitionAssetsDir = file("src/main/assets")
+val recognitionAssetsMarker = file("$recognitionAssetsDir/conf/math.conf")
+
+tasks.register("downloadRecognitionAssets") {
+    onlyIf { !recognitionAssetsMarker.exists() }
+    doLast {
+        val tmpDir = file("$buildDir/tmp-recognition-assets")
+        tmpDir.mkdirs()
+        val zips = listOf(
+            "myscript-iink-recognition-math.zip",
+            "myscript-iink-recognition-math2.zip",
+            "myscript-iink-recognition-diagram.zip",
+            "myscript-iink-recognition-raw-content.zip",
+            "myscript-iink-recognition-raw-content2.zip",
+            "myscript-iink-recognition-text-en_US.zip",
+            "myscript-iink-handwriting-recognition.zip"
+        )
+        zips.forEach { zipName ->
+            val url = URI("https://download.myscript.com/iink/recognitionAssets_iink_4.5/$zipName").toURL()
+            val zipFile = file("$tmpDir/$zipName")
+            println("[myscript] Downloading $url")
+            url.openStream().use { input ->
+                zipFile.outputStream().use { output -> input.copyTo(output) }
+            }
+            // ÖNEMLİ: zip'in içinde zaten üst düzey bir "recognition-assets/"
+            // klasörü var (Windows tarafında da aynı yapı doğrulandı) -- bu
+            // yüzden tmpDir'e OLDUĞU GİBİ açılır, aşağıda recognition-assets/
+            // alt klasörleri asıl hedefe (src/main/assets/) kopyalanır.
+            ZipFile(zipFile).use { zip ->
+                zip.entries().asSequence().forEach { entry ->
+                    val outFile = file("$tmpDir/${entry.name}")
+                    if (entry.isDirectory) {
+                        outFile.mkdirs()
+                    } else {
+                        outFile.parentFile.mkdirs()
+                        zip.getInputStream(entry).use { input ->
+                            outFile.outputStream().use { output -> input.copyTo(output) }
+                        }
+                    }
+                }
+            }
+            zipFile.delete()
+        }
+        recognitionAssetsDir.mkdirs()
+        file("$tmpDir/recognition-assets").listFiles()?.forEach { topLevel ->
+            topLevel.copyRecursively(file("$recognitionAssetsDir/${topLevel.name}"), overwrite = true)
+        }
+        tmpDir.deleteRecursively()
+        println("[myscript] Recognition assets ready.")
+    }
+}
+
+tasks.named("preBuild") {
+    dependsOn("downloadRecognitionAssets")
 }

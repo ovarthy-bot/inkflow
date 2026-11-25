@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../providers/settings_provider.dart';
-import 'phrase_snippets_screen.dart';
 import 'trash_screen.dart';
 
 class SettingsScreen extends ConsumerStatefulWidget {
@@ -306,21 +305,6 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with WidgetsBin
               notifier.updateVardiyaRaporuEnabled(value);
             },
             activeThumbColor: theme.colorScheme.primary,
-          ),
-          const Divider(),
-          ListTile(
-            leading: const Icon(Icons.text_fields),
-            title: const Text('Kelime Önerileri'),
-            subtitle: const Text('Kısayol → tam metin listesi (örn. FLO → FLOOR PANELLER)'),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (context) => const PhraseSnippetsScreen(),
-                ),
-              );
-            },
           ),
           const Divider(),
           // Çöp kutusu, not listesinin üst çubuğundan buraya taşındı.

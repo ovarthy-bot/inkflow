@@ -1,4 +1,3 @@
-
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -26,6 +25,7 @@ class PdfTextIndexService {
   static const int chunkSize = 10;
   static const Duration _renderTimeout = Duration(seconds: 35);
   static const Duration _ocrTimeout = Duration(seconds: 60);
+
   /// Metin katmanı extraction compute işlemi için üst sınır.
   static const Duration _textExtractionTimeout = Duration(seconds: 15);
 
@@ -36,12 +36,11 @@ class PdfTextIndexService {
   final Map<String, Future<PdfIndexManifest>> _inFlight = {};
 
   PdfTextIndexService({
-    required DriveOcrCacheRepository driveCache,
+    required this._driveCache,
     PdfIndexStore? store,
     OcrService? ocrService,
-  })  : _driveCache = driveCache,
-        _store = store ?? PdfIndexStore(),
-        _ocrService = ocrService ?? createPlatformOcrService();
+  }) : _store = store ?? PdfIndexStore(),
+       _ocrService = ocrService ?? createPlatformOcrService();
 
   // ────────────────────────────────────────────────────────────────────────────
   // ensureIndexed: text-layer varsa index'le, yoksa OCR ile index'le.
@@ -175,10 +174,10 @@ class PdfTextIndexService {
 
     bool hasAnyTextBlocks = false;
     try {
-      final inspection = await compute(
-        _extractPdfTextToJsonl,
-        <String>[pdfPath, extractedTextFile.path],
-      ).timeout(_textExtractionTimeout);
+      final inspection = await compute(_extractPdfTextToJsonl, <String>[
+        pdfPath,
+        extractedTextFile.path,
+      ]).timeout(_textExtractionTimeout);
       final blockCount = inspection['blockCount'] as int? ?? 0;
       hasAnyTextBlocks = blockCount > 0;
     } catch (_) {
@@ -258,9 +257,7 @@ class PdfTextIndexService {
           pdfHash: localHash,
           pageIndex: pageIndex,
         );
-        chunkBlocks.addAll(
-          pageBlocks.map((block) => block.toJson()),
-        );
+        chunkBlocks.addAll(pageBlocks.map((block) => block.toJson()));
         completedPages++;
 
         onProgress?.call(
@@ -363,7 +360,11 @@ class PdfTextIndexService {
       (grouped[group] ??= <Map<String, dynamic>>[]).add(block);
     }
 
-    for (int group = 0; group < (pageCount + chunkSize - 1) ~/ chunkSize; group++) {
+    for (
+      int group = 0;
+      group < (pageCount + chunkSize - 1) ~/ chunkSize;
+      group++
+    ) {
       await _store.writeChunk(
         pdfHash,
         chunkIndex++,
@@ -413,7 +414,9 @@ class PdfTextIndexService {
               .timeout(_renderTimeout);
 
           if (rendered == null) {
-            throw StateError('PDF sayfası rasterize edilemedi: ${pageIndex + 1}');
+            throw StateError(
+              'PDF sayfası rasterize edilemedi: ${pageIndex + 1}',
+            );
           }
 
           final tempDir = await getTemporaryDirectory();
@@ -445,12 +448,9 @@ class PdfTextIndexService {
                 OcrTextBlock(
                   text: line.text,
                   bounds: Rect.fromLTRB(
-                    line.bounds.left *
-                        (sourceWidth / math.max(1, imageWidth)),
-                    line.bounds.top *
-                        (sourceHeight / math.max(1, imageHeight)),
-                    line.bounds.right *
-                        (sourceWidth / math.max(1, imageWidth)),
+                    line.bounds.left * (sourceWidth / math.max(1, imageWidth)),
+                    line.bounds.top * (sourceHeight / math.max(1, imageHeight)),
+                    line.bounds.right * (sourceWidth / math.max(1, imageWidth)),
                     line.bounds.bottom *
                         (sourceHeight / math.max(1, imageHeight)),
                   ),
@@ -636,9 +636,7 @@ class PdfTextIndexService {
           pdfHash: pdfHash,
           pageIndex: pageIndex,
         );
-        chunkBlocks.addAll(
-          pageBlocks.map((block) => block.toJson()),
-        );
+        chunkBlocks.addAll(pageBlocks.map((block) => block.toJson()));
         completedPages++;
 
         onProgress?.call(
@@ -781,9 +779,7 @@ Future<Map<String, dynamic>> _extractPdfTextToJsonl(List<String> args) async {
     }
 
     await sink.flush();
-    return <String, dynamic>{
-      'blockCount': blockCount,
-    };
+    return <String, dynamic>{'blockCount': blockCount};
   } finally {
     document.dispose();
     await sink.close();
