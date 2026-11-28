@@ -1,5 +1,5 @@
 import 'dart:typed_data';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 import '../../providers/note_providers.dart';
@@ -265,94 +265,97 @@ class _TrashScreenState extends ConsumerState<TrashScreen> {
               ),
               itemCount: trashedNotes.length,
               itemBuilder: (context, index) {
-              final note = trashedNotes[index];
-              final isSelected = _selectedNoteIds.contains(note.id);
+                final note = trashedNotes[index];
+                final isSelected = _selectedNoteIds.contains(note.id);
 
-              return GestureDetector(
-                onLongPress: () => _toggleSelection(note.id),
-                onTap: isSelectionMode ? () => _toggleSelection(note.id) : null,
-                child: Stack(
-                  children: [
-                    _TrashNoteCard(
-                      note: note,
-                      dateLabel: note.deletedAt != null
-                          ? 'Silindi: ${dateFormat.format(note.deletedAt!)}'
-                          : dateFormat.format(note.updatedAt),
-                      onRestore: () {
-                        ref.read(notesProvider.notifier).restoreNote(note.id);
-                        ref.invalidate(trashedNotesProvider);
-                      },
-                      onDeleteForever: () async {
-                        final confirmed = await showDialog<bool>(
-                          context: context,
-                          builder: (context) => AlertDialog(
-                            title: const Text('Kalıcı olarak sil'),
-                            content: Text(
-                              '"${note.title.isNotEmpty ? note.title : 'Adsız not'}" kalıcı olarak silinsin mi? Bu işlem geri alınamaz.',
-                            ),
-                            actions: [
-                              TextButton(
-                                onPressed: () => Navigator.pop(context, false),
-                                child: const Text('Vazgeç'),
+                return GestureDetector(
+                  onLongPress: () => _toggleSelection(note.id),
+                  onTap: isSelectionMode
+                      ? () => _toggleSelection(note.id)
+                      : null,
+                  child: Stack(
+                    children: [
+                      _TrashNoteCard(
+                        note: note,
+                        dateLabel: note.deletedAt != null
+                            ? 'Silindi: ${dateFormat.format(note.deletedAt!)}'
+                            : dateFormat.format(note.updatedAt),
+                        onRestore: () {
+                          ref.read(notesProvider.notifier).restoreNote(note.id);
+                          ref.invalidate(trashedNotesProvider);
+                        },
+                        onDeleteForever: () async {
+                          final confirmed = await showDialog<bool>(
+                            context: context,
+                            builder: (context) => AlertDialog(
+                              title: const Text('Kalıcı olarak sil'),
+                              content: Text(
+                                '"${note.title.isNotEmpty ? note.title : 'Adsız not'}" kalıcı olarak silinsin mi? Bu işlem geri alınamaz.',
                               ),
-                              TextButton(
-                                onPressed: () => Navigator.pop(context, true),
-                                child: const Text(
-                                  'Sil',
-                                  style: TextStyle(color: Colors.red),
+                              actions: [
+                                TextButton(
+                                  onPressed: () =>
+                                      Navigator.pop(context, false),
+                                  child: const Text('Vazgeç'),
+                                ),
+                                TextButton(
+                                  onPressed: () => Navigator.pop(context, true),
+                                  child: const Text(
+                                    'Sil',
+                                    style: TextStyle(color: Colors.red),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          );
+                          if (confirmed == true) {
+                            await _deleteWithProgress([note.id]);
+                          }
+                        },
+                      ),
+                      if (isSelected)
+                        Positioned.fill(
+                          child: Container(
+                            decoration: BoxDecoration(
+                              color: Colors.blue.withValues(alpha: 0.3),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: Colors.blue, width: 3),
+                            ),
+                            child: const Align(
+                              alignment: Alignment.topLeft,
+                              child: Padding(
+                                padding: EdgeInsets.all(8.0),
+                                child: Icon(
+                                  Icons.check_circle,
+                                  color: Colors.blue,
+                                  size: 28,
                                 ),
                               ),
-                            ],
+                            ),
                           ),
-                        );
-                        if (confirmed == true) {
-                          await _deleteWithProgress([note.id]);
-                        }
-                      },
-                    ),
-                    if (isSelected)
-                      Positioned.fill(
-                        child: Container(
-                          decoration: BoxDecoration(
-                            color: Colors.blue.withValues(alpha: 0.3),
-                            borderRadius: BorderRadius.circular(12),
-                            border: Border.all(color: Colors.blue, width: 3),
-                          ),
-                          child: const Align(
-                            alignment: Alignment.topLeft,
-                            child: Padding(
-                              padding: EdgeInsets.all(8.0),
-                              child: Icon(
-                                Icons.check_circle,
-                                color: Colors.blue,
-                                size: 28,
+                        ),
+                      if (isSelectionMode && !isSelected)
+                        Positioned.fill(
+                          child: Container(
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Align(
+                              alignment: Alignment.topLeft,
+                              child: Padding(
+                                padding: const EdgeInsets.all(8.0),
+                                child: Icon(
+                                  Icons.radio_button_unchecked,
+                                  color: Colors.grey.shade400,
+                                  size: 28,
+                                ),
                               ),
                             ),
                           ),
                         ),
-                      ),
-                    if (isSelectionMode && !isSelected)
-                      Positioned.fill(
-                        child: Container(
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: Align(
-                            alignment: Alignment.topLeft,
-                            child: Padding(
-                              padding: const EdgeInsets.all(8.0),
-                              child: Icon(
-                                Icons.radio_button_unchecked,
-                                color: Colors.grey.shade400,
-                                size: 28,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-              );
+                    ],
+                  ),
+                );
               },
             ),
           );

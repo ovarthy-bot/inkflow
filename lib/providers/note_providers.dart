@@ -248,6 +248,23 @@ class NotesNotifier extends Notifier<List<InknoteModel>> {
         : [...state, note];
   }
 
+  /// Notu bir klasöre taşır; [folderId] null ise not klasörsüz kalır.
+  /// [updateTags] ile aynı desen: OCR çalıştırılmaz, kayıt debounce'a katılır.
+  void moveToFolder(InknoteModel note, String? folderId) {
+    if (note.folderId == folderId) return;
+    note.folderId = folderId;
+    _scheduleSave(note);
+    ref.read(syncStateProvider.notifier).noteActivity();
+
+    final exists = state.any((n) => n.id == note.id);
+    state = exists
+        ? [
+            for (final n in state)
+              if (n.id == note.id) note else n,
+          ]
+        : [...state, note];
+  }
+
   Future<void> _runOcrOnNote(InknoteModel note) async {
     try {
       final ocrService = ref.read(ocrServiceProvider);

@@ -1,5 +1,5 @@
 import 'dart:io';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -23,7 +23,10 @@ class _FakeNotes extends NotesNotifier {
 
   @override
   Future<void> updateNote(InknoteModel note) async {
-    state = [for (final n in state) if (n.id == note.id) note else n];
+    state = [
+      for (final n in state)
+        if (n.id == note.id) note else n,
+    ];
   }
 }
 
@@ -78,7 +81,14 @@ void main() {
     createdAt: DateTime(2026, 10, 25),
     updatedAt: DateTime(2026, 10, 25),
     texts: [
-      TextData(id: 't1', text: 'x', x: 0, y: 100, colorValue: 0xFF000000, fontSize: 12.0),
+      TextData(
+        id: 't1',
+        text: 'x',
+        x: 0,
+        y: 100,
+        colorValue: 0xFF000000,
+        fontSize: 12.0,
+      ),
     ],
   );
 
@@ -207,7 +217,8 @@ void main() {
       expect(
         container.read(canvasHistoryProvider).canUndo,
         isTrue,
-        reason: 'Başlık değişikliği geri alınabilir olmalı (eski kodda bu eksikti).',
+        reason:
+            'Başlık değişikliği geri alınabilir olmalı (eski kodda bu eksikti).',
       );
 
       container.read(canvasHistoryProvider.notifier).undo();
@@ -323,31 +334,32 @@ void main() {
     },
   );
 
-  testWidgets('Toggle şeviron tıklaması isExpanded\'ı geri alınabilir şekilde değiştirir', (
-    tester,
-  ) async {
-    final note = InknoteModel(
-      id: 'n1',
-      createdAt: DateTime(2026, 10, 25),
-      updatedAt: DateTime(2026, 10, 25),
-      toggles: [
-        ToggleData(id: 'tg1', x: 0, y: 100, title: 'Başlık', body: 'Gövde'),
-      ],
-    );
-    final container = await pumpNoteWithEmptyText(tester, note);
+  testWidgets(
+    'Toggle şeviron tıklaması isExpanded\'ı geri alınabilir şekilde değiştirir',
+    (tester) async {
+      final note = InknoteModel(
+        id: 'n1',
+        createdAt: DateTime(2026, 10, 25),
+        updatedAt: DateTime(2026, 10, 25),
+        toggles: [
+          ToggleData(id: 'tg1', x: 0, y: 100, title: 'Başlık', body: 'Gövde'),
+        ],
+      );
+      final container = await pumpNoteWithEmptyText(tester, note);
 
-    expect(find.text('Gövde'), findsOneWidget);
-    await tester.tap(find.byIcon(Icons.expand_more));
-    await tester.pump();
+      expect(find.text('Gövde'), findsOneWidget);
+      await tester.tap(find.byIcon(Icons.expand_more));
+      await tester.pump();
 
-    var activeNote = container.read(activeNoteProvider)!;
-    expect(activeNote.toggles.first.isExpanded, isFalse);
-    expect(find.text('Gövde'), findsNothing);
+      var activeNote = container.read(activeNoteProvider)!;
+      expect(activeNote.toggles.first.isExpanded, isFalse);
+      expect(find.text('Gövde'), findsNothing);
 
-    container.read(canvasHistoryProvider.notifier).undo();
-    activeNote = container.read(activeNoteProvider)!;
-    expect(activeNote.toggles.first.isExpanded, isTrue);
-  });
+      container.read(canvasHistoryProvider.notifier).undo();
+      activeNote = container.read(activeNoteProvider)!;
+      expect(activeNote.toggles.first.isExpanded, isTrue);
+    },
+  );
 
   testWidgets(
     '"Tablo" seçmek taze metin kutusunun yerine 2x2 bir tablo açar ve ilk '
@@ -381,27 +393,26 @@ void main() {
     },
   );
 
-  testWidgets(
-    '"Tablo"da "+ Satır"/"+ Sütun" düğmeleri ızgarayı büyütür',
-    (tester) async {
-      final note = InknoteModel(
-        id: 'n1',
-        createdAt: DateTime(2026, 10, 25),
-        updatedAt: DateTime(2026, 10, 25),
-        tables: [TableData(id: 'tb1', x: 0, y: 100)],
-      );
-      final container = await pumpNoteWithEmptyText(tester, note);
+  testWidgets('"Tablo"da "+ Satır"/"+ Sütun" düğmeleri ızgarayı büyütür', (
+    tester,
+  ) async {
+    final note = InknoteModel(
+      id: 'n1',
+      createdAt: DateTime(2026, 10, 25),
+      updatedAt: DateTime(2026, 10, 25),
+      tables: [TableData(id: 'tb1', x: 0, y: 100)],
+    );
+    final container = await pumpNoteWithEmptyText(tester, note);
 
-      await tester.tap(find.text('Satır'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Sütun'));
-      await tester.pumpAndSettle();
+    await tester.tap(find.text('Satır'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Sütun'));
+    await tester.pumpAndSettle();
 
-      final activeNote = container.read(activeNoteProvider)!;
-      expect(activeNote.tables.first.rows, hasLength(3));
-      expect(activeNote.tables.first.rows.first, hasLength(3));
-    },
-  );
+    final activeNote = container.read(activeNoteProvider)!;
+    expect(activeNote.tables.first.rows, hasLength(3));
+    expect(activeNote.tables.first.rows.first, hasLength(3));
+  });
 
   testWidgets(
     '"Tablo" uzun basışla onay sonrası tamamen silinir ve geri alınabilir',

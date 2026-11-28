@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Kimliği: "/" blok ekleme menüsündeki bir satırın hangi eyleme karşılık
 /// geldiğini söyler (bkz. CanvasWidget._handleSlashMenuSelect).

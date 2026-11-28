@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 import '../../data/models/note_filter.dart';
@@ -146,7 +146,10 @@ class _NoteFilterSheetState extends ConsumerState<_NoteFilterSheet> {
               runSpacing: 8,
               children: [
                 _quickMemoChip(QuickMemoFilter.all, 'Tümü'),
-                _quickMemoChip(QuickMemoFilter.onlyQuickMemo, 'Yalnız Quick Memo'),
+                _quickMemoChip(
+                  QuickMemoFilter.onlyQuickMemo,
+                  'Yalnız Quick Memo',
+                ),
                 _quickMemoChip(
                   QuickMemoFilter.excludeQuickMemo,
                   'Quick Memo hariç',
@@ -158,8 +161,7 @@ class _NoteFilterSheetState extends ConsumerState<_NoteFilterSheet> {
               children: [
                 Expanded(
                   child: OutlinedButton(
-                    onPressed: () =>
-                        Navigator.pop(context, const NoteFilter()),
+                    onPressed: () => Navigator.pop(context, const NoteFilter()),
                     child: const Text('Temizle'),
                   ),
                 ),

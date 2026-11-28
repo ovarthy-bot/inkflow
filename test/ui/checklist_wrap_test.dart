@@ -1,5 +1,5 @@
 import 'dart:io';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -21,7 +21,10 @@ class _FakeNotes extends NotesNotifier {
 
   @override
   Future<void> updateNote(InknoteModel note) async {
-    state = [for (final n in state) if (n.id == note.id) note else n];
+    state = [
+      for (final n in state)
+        if (n.id == note.id) note else n,
+    ];
   }
 }
 
@@ -98,9 +101,11 @@ Future<void> expectChecklistEditorAligned(
   expect(checkboxes, findsNWidgets(3));
   final cbTop = tester.getTopLeft(checkboxes.at(0)).dy;
   final singleLineHeight =
-      tester.getTopLeft(checkboxes.at(1)).dy - tester.getTopLeft(checkboxes.at(0)).dy;
+      tester.getTopLeft(checkboxes.at(1)).dy -
+      tester.getTopLeft(checkboxes.at(0)).dy;
   // 'B' tek satırlıktır: kolonun toplam yüksekliği, son checkbox'ın altı.
-  final checkboxColumnHeight = tester.getBottomLeft(checkboxes.at(2)).dy - cbTop;
+  final checkboxColumnHeight =
+      tester.getBottomLeft(checkboxes.at(2)).dy - cbTop;
 
   final textField = find.byType(TextField);
   expect(textField, findsOneWidget);

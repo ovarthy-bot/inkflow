@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -7,12 +7,16 @@ class AppSettings {
   final Color backgroundColor;
   final bool isTouchDrawingEnabled;
   final bool autoLaunchOnSPenRemove;
-  /// VARDİYA RAPORU modu (Ayarlar): açıkken kelime öneri çubuğu (hem yarım
-  /// kelime tamamlama hem de geçmiş raporlardan "sonraki kelime" önerisi,
-  /// bkz. shift_successor_provider.dart) gösterilir ve yazılan harfler anında
-  /// büyük harfe çevrilir. "Sonraki kelime" önerisi artık ayrı bir Ayarlar
-  /// anahtarıyla değil, doğrudan bu bayrakla kontrol edilir — sözlük verisi
-  /// notlardan otomatik üretildiğinden arka planda her zaman güncel tutulur.
+
+  /// VARDİYA RAPORU modu (Ayarlar ve mobilde notun köşesindeki düğme):
+  /// açıkken uygulama içi kelime öneri çubuğu (hem yarım kelime tamamlama hem
+  /// de geçmiş raporlardan "sonraki kelime" önerisi, bkz.
+  /// shift_successor_provider.dart) kapatılır ve yerine klavyenin kendi kelime
+  /// tahmin önizlemesi gösterilir; yazılan harfler anında büyük harfe çevrilir.
+  /// Mod kapalıyken önerileri uygulama çubuğu verir ve klavye tahminleri
+  /// kapalıdır. "Sonraki kelime" önerisi ayrı bir Ayarlar anahtarıyla değil,
+  /// doğrudan bu bayrakla kontrol edilir — sözlük verisi notlardan otomatik
+  /// üretildiğinden arka planda her zaman güncel tutulur.
   final bool isVardiyaRaporuEnabled;
 
   AppSettings({
@@ -33,9 +37,12 @@ class AppSettings {
     return AppSettings(
       themeMode: themeMode ?? this.themeMode,
       backgroundColor: backgroundColor ?? this.backgroundColor,
-      isTouchDrawingEnabled: isTouchDrawingEnabled ?? this.isTouchDrawingEnabled,
-      autoLaunchOnSPenRemove: autoLaunchOnSPenRemove ?? this.autoLaunchOnSPenRemove,
-      isVardiyaRaporuEnabled: isVardiyaRaporuEnabled ?? this.isVardiyaRaporuEnabled,
+      isTouchDrawingEnabled:
+          isTouchDrawingEnabled ?? this.isTouchDrawingEnabled,
+      autoLaunchOnSPenRemove:
+          autoLaunchOnSPenRemove ?? this.autoLaunchOnSPenRemove,
+      isVardiyaRaporuEnabled:
+          isVardiyaRaporuEnabled ?? this.isVardiyaRaporuEnabled,
     );
   }
 }
@@ -49,9 +56,10 @@ class SettingsNotifier extends Notifier<AppSettings> {
 
   Future<void> _loadSettings() async {
     final prefs = await SharedPreferences.getInstance();
-    
+
     final themeIndex = prefs.getInt('themeMode') ?? ThemeMode.system.index;
-    final colorValue = prefs.getInt('backgroundColor') ?? Colors.black.toARGB32();
+    final colorValue =
+        prefs.getInt('backgroundColor') ?? Colors.black.toARGB32();
     final touchDrawing = prefs.getBool('isTouchDrawingEnabled') ?? false;
     final autoLaunch = prefs.getBool('autoLaunchOnSPenRemove') ?? true;
     final vardiyaRaporu = prefs.getBool('isVardiyaRaporuEnabled') ?? false;

@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:audioplayers/audioplayers.dart' show PlayerState;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -155,24 +155,26 @@ class _VoiceNotePlayerWidgetState extends ConsumerState<VoiceNotePlayerWidget> {
     note.audioNotes.removeWhere((a) => a.id == audio.id);
     _persist();
 
-    ref.read(canvasHistoryProvider.notifier).push(
-      UndoableAction(
-        undo: () {
-          if (!note.audioNotes.any((a) => a.id == audio.id)) {
-            note.audioNotes.add(audio);
-          }
-          note.updatedAt = DateTime.now();
-          ref.read(notesProvider.notifier).updateNote(note);
-          ref.read(activeNoteProvider.notifier).setNote(note);
-        },
-        redo: () {
-          note.audioNotes.removeWhere((a) => a.id == audio.id);
-          note.updatedAt = DateTime.now();
-          ref.read(notesProvider.notifier).updateNote(note);
-          ref.read(activeNoteProvider.notifier).setNote(note);
-        },
-      ),
-    );
+    ref
+        .read(canvasHistoryProvider.notifier)
+        .push(
+          UndoableAction(
+            undo: () {
+              if (!note.audioNotes.any((a) => a.id == audio.id)) {
+                note.audioNotes.add(audio);
+              }
+              note.updatedAt = DateTime.now();
+              ref.read(notesProvider.notifier).updateNote(note);
+              ref.read(activeNoteProvider.notifier).setNote(note);
+            },
+            redo: () {
+              note.audioNotes.removeWhere((a) => a.id == audio.id);
+              note.updatedAt = DateTime.now();
+              ref.read(notesProvider.notifier).updateNote(note);
+              ref.read(activeNoteProvider.notifier).setNote(note);
+            },
+          ),
+        );
   }
 
   Future<void> _transcribe() async {
@@ -221,7 +223,10 @@ class _VoiceNotePlayerWidgetState extends ConsumerState<VoiceNotePlayerWidget> {
     if (text.trim().isEmpty) return;
     Clipboard.setData(ClipboardData(text: text));
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Kopyalandı'), duration: Duration(seconds: 1)),
+      const SnackBar(
+        content: Text('Kopyalandı'),
+        duration: Duration(seconds: 1),
+      ),
     );
   }
 
@@ -231,9 +236,7 @@ class _VoiceNotePlayerWidgetState extends ConsumerState<VoiceNotePlayerWidget> {
     final maxMs = _duration.inMilliseconds > 0
         ? _duration.inMilliseconds.toDouble()
         : 1.0;
-    final posMs = _position.inMilliseconds
-        .clamp(0, maxMs.toInt())
-        .toDouble();
+    final posMs = _position.inMilliseconds.clamp(0, maxMs.toInt()).toDouble();
 
     return Card(
       margin: const EdgeInsets.symmetric(vertical: 4, horizontal: 8),
@@ -326,7 +329,8 @@ class _VoiceNotePlayerWidgetState extends ConsumerState<VoiceNotePlayerWidget> {
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        _transcriptionPhase == TranscriptionPhase.downloadingModel
+                        _transcriptionPhase ==
+                                TranscriptionPhase.downloadingModel
                             ? 'Model indiriliyor (bir kereye özgü, ~466MB)...'
                             : 'Transkribe ediliyor...',
                       ),

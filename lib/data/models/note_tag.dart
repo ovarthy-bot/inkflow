@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Kullanıcının oluşturduğu etiket. Her etiketin kendine özel bir rengi vardır;
 /// renkler [noteTagPalette] içinden seçilir ve etiketler arasında tekil tutulur.

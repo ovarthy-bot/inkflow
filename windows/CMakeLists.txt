@@ -56,7 +56,18 @@ add_subdirectory(${FLUTTER_MANAGED_DIR})
 add_subdirectory("runner")
 
 
-# Workaround for pdfx Windows build failure ("Build step for pdfium failed: 1").
+# Ensure FLUTTER_TARGET_PLATFORM is defined when CMake is invoked directly by
+# IDE extensions (such as VS Code CMake Tools) outside of `flutter build windows`,
+# so plugins like `printing` don't fail on `string(REPLACE ... ${FLUTTER_TARGET_PLATFORM})`.
+if(NOT DEFINED FLUTTER_TARGET_PLATFORM OR "${FLUTTER_TARGET_PLATFORM}" STREQUAL "")
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|arm64")
+    set(FLUTTER_TARGET_PLATFORM "windows-arm64")
+  else()
+    set(FLUTTER_TARGET_PLATFORM "windows-x64")
+  endif()
+endif()
+
+# Workaround for pdfx/printing Windows build failure ("Build step for pdfium failed: 1").
 # pdfx sets PDFIUM_URL to https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/4690/pdfium-win-x64.tgz,
 # which fails with HTTP 504 Gateway Time-out on GitHub's web tag router due to thousands of "chromium/*"
 # tags in that repository. Pre-fetch the SHA256-verified archive via GitHub's REST API asset endpoint into
@@ -83,7 +94,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/flutter/ephemeral/.plugin_symlinks/pdfx/w
   if(_PDFIUM_DL_CODE EQUAL 0)
     macro(_inkflow_override_pdfium_url _var _access _value _list_file _stack)
       if("${_access}" STREQUAL "MODIFIED_ACCESS"
-         AND "${_value}" STREQUAL "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/4690/pdfium-win-x64.tgz")
+         AND "${_value}" MATCHES "^https://github\\.com/bblanchon/pdfium-binaries/releases/download/chromium/4690/")
         set(${_var} "${_INKFLOW_PDFIUM_ARCHIVE}")
       endif()
     endmacro()

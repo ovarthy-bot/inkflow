@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 
@@ -9,10 +9,7 @@ import '../../services/reminder_service.dart';
 /// "Hatırlatmaya Ekle" alt paneli (madde 2): notun mevcut hatırlatmalarını
 /// listeler (görüntüle/iptal et) ve yeni bir tane eklemeyi sağlar
 /// (15 dk / 30 dk / 1 saat / özel tarih-saat).
-Future<void> showReminderSheet(
-  BuildContext context,
-  model.InknoteModel note,
-) {
+Future<void> showReminderSheet(BuildContext context, model.InknoteModel note) {
   return showModalBottomSheet(
     context: context,
     isScrollControlled: true,
@@ -177,9 +174,7 @@ class _ReminderSheetState extends ConsumerState<_ReminderSheet> {
                     final isPast = r.triggerAt.isBefore(DateTime.now());
                     return ListTile(
                       leading: Icon(
-                        isPast
-                            ? Icons.notifications_none
-                            : Icons.alarm_rounded,
+                        isPast ? Icons.notifications_none : Icons.alarm_rounded,
                         color: isPast
                             ? theme.colorScheme.onSurfaceVariant
                             : theme.colorScheme.primary,
@@ -199,10 +194,7 @@ class _ReminderSheetState extends ConsumerState<_ReminderSheet> {
             ],
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-              child: Text(
-                'Yeni hatırlatma',
-                style: theme.textTheme.labelLarge,
-              ),
+              child: Text('Yeni hatırlatma', style: theme.textTheme.labelLarge),
             ),
             if (_busy)
               const Padding(

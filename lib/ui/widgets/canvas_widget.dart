@@ -4,7 +4,7 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart' show setEquals;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:perfect_freehand/perfect_freehand.dart';
 import 'package:flutter/services.dart';
@@ -332,6 +332,7 @@ class _WordSuggestions {
   final TextEditingController controller;
   final WordPrefix prefix;
   final List<String> words;
+
   /// true ise bu, yarım bir kelimeyi tamamlayan öneri değil, SHIFT_REPORT_
   /// AUTOCOMPLETE_ENABLED kapsamında tamamlanmış bir token'dan SONRAKİ
   /// kelime önerisidir (bkz. _suggestNextWordState). Yalnızca bu moddayken
@@ -394,6 +395,15 @@ class CanvasWidget extends ConsumerStatefulWidget {
   final void Function(model.ImageData? image)? onImageSelected;
   final void Function(String action, model.ImageData image)? onImageAction;
 
+  /// Testlerde masaüstünde de mobil köşe düğmelerini göstermek için.
+  @visibleForTesting
+  static bool? debugForceMobileControls;
+
+  /// Testlerde masaüstünde de Android yatay sayfa kaydırma geçişini
+  /// etkinleştirmek için.
+  @visibleForTesting
+  static bool? debugForceAndroidPageSwipe;
+
   const CanvasWidget({
     super.key,
     this.isMinimal = false,
@@ -415,6 +425,25 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
   final Set<int> _activeTouchPointers = <int>{};
   bool _multiTouchGesture = false;
   bool _isStylusActive = false;
+
+  /// VARDİYA RAPORU modu düğmesi yalnızca mobilde gösterilir.
+  bool get _isMobilePlatform =>
+      CanvasWidget.debugForceMobileControls ??
+      (Platform.isAndroid || Platform.isIOS);
+
+  bool get _isAndroidPageSwipeEnabled =>
+      CanvasWidget.debugForceAndroidPageSwipe ?? Platform.isAndroid;
+
+  // --- Android yatay sayfa kaydırma (sola kaydır → sıradaki sayfa, sağa → önceki sayfa) ---
+  static const double _kAndroidPageSwipeLockDistance = 20.0;
+  static const double _kAndroidPageSwipeTriggerDistance = 48.0;
+  static const double _kAndroidPageSwipeHorizontalRatio = 1.4;
+  final Set<int> _pageSwipeTouchPointers = <int>{};
+  int? _pageSwipePointer;
+  Offset? _pageSwipeStartPos;
+  double? _pageSwipeStartTx;
+  double? _pageSwipeStartTy;
+  bool _isHorizontalPageSwiping = false;
 
   // --- Windows dokunmatik (parmak) kaydırma fiziği ---
   // InteractiveViewer'ın varsayılan sürtünme katsayısı (_kDrag = 0.0000135,
@@ -1914,6 +1943,226 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
     _transformationController.value = restore;
   }
 
+  /// Geçerli dikey kaydırma ofsetine ([currentOffset]) en yakın sayfanın
+  /// 0-tabanlı indeksini (`0 .. totalPages - 1`) döndürür.
+  int _currentPageIndexForOffset({
+    required double currentOffset,
+    required double pageExtent,
+    required double maxOffset,
+    required int totalPages,
+  }) {
+    if (totalPages <= 1 || pageExtent <= 0 || maxOffset <= 0) return 0;
+    int bestIndex = 0;
+    double bestDist = double.infinity;
+    for (int i = 0; i < totalPages; i++) {
+      final double offset = (i * pageExtent).clamp(0.0, maxOffset);
+      final double dist = (currentOffset - offset).abs();
+      if (dist <= bestDist) {
+        bestDist = dist;
+        bestIndex = i;
+      }
+    }
+    return bestIndex;
+  }
+
+  void _clearAndroidPageSwipeTracking({bool clearHorizontalLock = true}) {
+    _pageSwipePointer = null;
+    _pageSwipeStartPos = null;
+    _pageSwipeStartTx = null;
+    _pageSwipeStartTy = null;
+    if (clearHorizontalLock && _isHorizontalPageSwiping) {
+      if (mounted) {
+        setState(() => _isHorizontalPageSwiping = false);
+      } else {
+        _isHorizontalPageSwiping = false;
+      }
+    }
+  }
+
+  void _handleAndroidPageSwipePointerDown(
+    PointerDownEvent event,
+    model.InknoteModel activeNote,
+    double minScale,
+  ) {
+    if (!_isAndroidPageSwipeEnabled) return;
+    if (event.kind != PointerDeviceKind.touch) return;
+
+    _pageSwipeTouchPointers.add(event.pointer);
+    if (_pageSwipeTouchPointers.length > 1) {
+      _clearAndroidPageSwipeTracking();
+      return;
+    }
+
+    final int totalPages = _hasPdf ? _pdfPageCount : activeNote.pageCount;
+    if (totalPages <= 1) return;
+    if (_cropImageId != null ||
+        _isManipulatingImage ||
+        _isManipulatingMathBlock ||
+        _isPdfTextSelectMode) {
+      return;
+    }
+    if (!_isReadOnly &&
+        _shouldDraw(event) &&
+        !_isTextMode &&
+        !_isChecklistMode) {
+      return;
+    }
+
+    final Matrix4 currentMatrix =
+        _keyboardShiftAnimController.isAnimating &&
+            _keyboardShiftBaseMatrix != null
+        ? _keyboardShiftBaseMatrix!
+        : _transformationController.value;
+    final double scale = currentMatrix.entry(0, 0);
+    // Kullanıcı sayfayı yakınlaştırmışsa yatay sürükleme sayfa içi pan yapmalı.
+    if (scale > minScale * 1.05) return;
+
+    _pageSwipePointer = event.pointer;
+    _pageSwipeStartPos = event.position;
+    _pageSwipeStartTx = currentMatrix.entry(0, 3);
+    _pageSwipeStartTy = currentMatrix.entry(1, 3);
+  }
+
+  void _handleAndroidPageSwipePointerMove(PointerMoveEvent event) {
+    if (!_isAndroidPageSwipeEnabled) return;
+    if (event.pointer != _pageSwipePointer || _pageSwipeStartPos == null) {
+      return;
+    }
+    if (_pageSwipeTouchPointers.length > 1 ||
+        _cropImageId != null ||
+        _isManipulatingImage ||
+        _isManipulatingMathBlock ||
+        _isDrawing) {
+      _clearAndroidPageSwipeTracking();
+      return;
+    }
+
+    final double dx = event.position.dx - _pageSwipeStartPos!.dx;
+    final double dy = event.position.dy - _pageSwipeStartPos!.dy;
+
+    if (!_isHorizontalPageSwiping) {
+      if (dy.abs() > 28.0 && dy.abs() > dx.abs()) {
+        // Dikey kaydırma: yatay sayfa geçişi takibini iptal et.
+        _clearAndroidPageSwipeTracking();
+        return;
+      }
+      if (dx.abs() >= _kAndroidPageSwipeLockDistance &&
+          dx.abs() > dy.abs() * _kAndroidPageSwipeHorizontalRatio) {
+        setState(() {
+          _isHorizontalPageSwiping = true;
+          if (_selectedTextObjectId != null &&
+              _textDragWasPreSelected == false) {
+            _selectedTextObjectId = null;
+          }
+        });
+      }
+    }
+
+    if (_isHorizontalPageSwiping &&
+        _pageSwipeStartTx != null &&
+        _pageSwipeStartTy != null &&
+        !_keyboardShiftAnimController.isAnimating) {
+      final Matrix4 m = _transformationController.value;
+      if ((m.entry(0, 3) - _pageSwipeStartTx!).abs() > 0.5 ||
+          (m.entry(1, 3) - _pageSwipeStartTy!).abs() > 0.5) {
+        final Matrix4 locked = m.clone()
+          ..setEntry(0, 3, _pageSwipeStartTx!)
+          ..setEntry(1, 3, _pageSwipeStartTy!);
+        _transformationController.value = locked;
+      }
+    }
+  }
+
+  void _handleAndroidPageSwipePointerUp(
+    PointerUpEvent event,
+    model.InknoteModel activeNote,
+    double canvasHeight,
+  ) {
+    _pageSwipeTouchPointers.remove(event.pointer);
+    if (!_isAndroidPageSwipeEnabled) return;
+    if (event.pointer != _pageSwipePointer || _pageSwipeStartPos == null) {
+      return;
+    }
+
+    final Offset startPos = _pageSwipeStartPos!;
+    final double? startTx = _pageSwipeStartTx;
+    final double? startTy = _pageSwipeStartTy;
+    final bool wasHorizontalLocked = _isHorizontalPageSwiping;
+    _clearAndroidPageSwipeTracking(clearHorizontalLock: false);
+
+    final double dx = event.position.dx - startPos.dx;
+    final double dy = event.position.dy - startPos.dy;
+    final int totalPages = _hasPdf ? _pdfPageCount : activeNote.pageCount;
+
+    final bool isHorizontalSwipe =
+        totalPages > 1 &&
+        dx.abs() >= _kAndroidPageSwipeTriggerDistance &&
+        dx.abs() > dy.abs() * _kAndroidPageSwipeHorizontalRatio;
+
+    if (isHorizontalSwipe) {
+      final Matrix4 baseMatrix =
+          _keyboardShiftAnimController.isAnimating &&
+              _keyboardShiftBaseMatrix != null
+          ? _keyboardShiftBaseMatrix!
+          : _transformationController.value;
+      final double scale = baseMatrix.entry(0, 0);
+      final double pageExtent = _kPdfCanvasPageHeight * scale;
+      final double maxOffset = math.max(
+        0.0,
+        canvasHeight * scale - _viewportHeight,
+      );
+      final double refTy = startTy ?? baseMatrix.entry(1, 3);
+      final double currentOffset = (-refTy).clamp(0.0, maxOffset);
+      final int currentPageIndex = _currentPageIndexForOffset(
+        currentOffset: currentOffset,
+        pageExtent: pageExtent,
+        maxOffset: maxOffset,
+        totalPages: totalPages,
+      );
+      // Sola kaydırma (dx < 0) -> sıradaki (sonraki) sayfa; sağa (dx > 0) -> önceki sayfa.
+      final int targetPageIndex = dx < 0
+          ? currentPageIndex + 1
+          : currentPageIndex - 1;
+
+      if (targetPageIndex >= 0 && targetPageIndex < totalPages) {
+        _commitAnyActiveEdit(activeNote);
+        if (_selectedTextObjectId != null) {
+          setState(() => _selectedTextObjectId = null);
+        }
+        final double targetOffset = (targetPageIndex * pageExtent).clamp(
+          0.0,
+          maxOffset,
+        );
+        final Matrix4 targetMatrix = _transformationController.value.clone()
+          ..setEntry(0, 3, startTx ?? baseMatrix.entry(0, 3))
+          ..setEntry(1, 3, -targetOffset);
+        _animateCanvasShiftTo(targetMatrix);
+      } else if (startTx != null && startTy != null) {
+        final Matrix4 restoreMatrix = _transformationController.value.clone()
+          ..setEntry(0, 3, startTx)
+          ..setEntry(1, 3, startTy);
+        _animateCanvasShiftTo(restoreMatrix);
+      }
+    }
+
+    if (wasHorizontalLocked) {
+      Future.microtask(() {
+        if (mounted && _isHorizontalPageSwiping) {
+          setState(() => _isHorizontalPageSwiping = false);
+        } else {
+          _isHorizontalPageSwiping = false;
+        }
+      });
+    }
+  }
+
+  void _handleAndroidPageSwipePointerCancel(PointerCancelEvent event) {
+    _pageSwipeTouchPointers.remove(event.pointer);
+    if (event.pointer == _pageSwipePointer) {
+      _clearAndroidPageSwipeTracking();
+    }
+  }
+
   Future<dynamic> _handlePenChannel(MethodCall call) async {
     if (call.method == 'penDebug') {
       final map = call.arguments as Map;
@@ -2246,912 +2495,941 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                       return Stack(
                         children: [
                           Positioned.fill(
-                            child: InteractiveViewer(
-                              // Use topLeft so we can manually control centering via transformation matrix
-                              alignment: Alignment.topLeft,
-                              clipBehavior: Clip.none,
-                              transformationController:
-                                  _transformationController,
-                              minScale: minScale,
-                              maxScale: 20.0,
-                              // Yalnızca Windows'ta tek parmak dokunmatik
-                              // kaydırma sırasında (_isWindowsTouchPan)
-                              // dinamik/düşük bir sürtünme katsayısı
-                              // kullanılır; her başka durumda (fare
-                              // tekerleği, kalem, Android/iOS dokunmatik,
-                              // pinch/zoom) InteractiveViewer'ın varsayılan
-                              // davranışı korunur.
-                              interactionEndFrictionCoefficient:
-                                  _isWindowsTouchPan
-                                  ? _winTouchFriction
-                                  : _kDefaultPanFriction,
-                              // Lock left and top; bottom allows the
-                              // "pull-to-add-page" gesture. Right gets a
-                              // NEGATIVE margin (shrinks the pannable area
-                              // instead of extending it — see
-                              // InteractiveViewer.boundaryMargin docs) so the
-                              // page's right edge can never be panned flush
-                              // against the viewport's physical right edge,
-                              // regardless of zoom: that's what let Android's
-                              // edge-gesture zone intercept touches meant for
-                              // text selection (bkz. _kTextBoxWidth dokümanı
-                              // — bu, aynı sorunun ekran-uzayı/pan tarafı).
-                              // The margin is computed in content-space from
-                              // a fixed on-screen distance divided by
-                              // [minScale] (the worst case: a fixed content
-                              // margin shrinks on screen as zoom decreases,
-                              // so sizing for minScale keeps >= the desired
-                              // screen margin at every zoom level).
-                              boundaryMargin: EdgeInsets.only(
-                                right:
-                                    -math.max(
-                                      _kChecklistDeleteWidth,
-                                      MediaQuery.of(
-                                        context,
-                                      ).systemGestureInsets.right,
-                                    ) /
+                            child: Listener(
+                              behavior: HitTestBehavior.translucent,
+                              onPointerDown: (event) =>
+                                  _handleAndroidPageSwipePointerDown(
+                                    event,
+                                    activeNote,
                                     minScale,
-                                bottom: 300.0, // allow scrolling past bottom
-                              ),
-                              onInteractionUpdate: (details) {
-                                if (_hasPdf) return;
+                                  ),
+                              onPointerMove: _handleAndroidPageSwipePointerMove,
+                              onPointerUp: (event) =>
+                                  _handleAndroidPageSwipePointerUp(
+                                    event,
+                                    activeNote,
+                                    canvasHeight,
+                                  ),
+                              onPointerCancel:
+                                  _handleAndroidPageSwipePointerCancel,
+                              child: InteractiveViewer(
+                                // Use topLeft so we can manually control centering via transformation matrix
+                                alignment: Alignment.topLeft,
+                                clipBehavior: Clip.none,
+                                transformationController:
+                                    _transformationController,
+                                minScale: minScale,
+                                maxScale: 20.0,
+                                // Yalnızca Windows'ta tek parmak dokunmatik
+                                // kaydırma sırasında (_isWindowsTouchPan)
+                                // dinamik/düşük bir sürtünme katsayısı
+                                // kullanılır; her başka durumda (fare
+                                // tekerleği, kalem, Android/iOS dokunmatik,
+                                // pinch/zoom) InteractiveViewer'ın varsayılan
+                                // davranışı korunur.
+                                interactionEndFrictionCoefficient:
+                                    _isWindowsTouchPan
+                                    ? _winTouchFriction
+                                    : _kDefaultPanFriction,
+                                // Lock left and top; bottom allows the
+                                // "pull-to-add-page" gesture. Right gets a
+                                // NEGATIVE margin (shrinks the pannable area
+                                // instead of extending it — see
+                                // InteractiveViewer.boundaryMargin docs) so the
+                                // page's right edge can never be panned flush
+                                // against the viewport's physical right edge,
+                                // regardless of zoom: that's what let Android's
+                                // edge-gesture zone intercept touches meant for
+                                // text selection (bkz. _kTextBoxWidth dokümanı
+                                // — bu, aynı sorunun ekran-uzayı/pan tarafı).
+                                // The margin is computed in content-space from
+                                // a fixed on-screen distance divided by
+                                // [minScale] (the worst case: a fixed content
+                                // margin shrinks on screen as zoom decreases,
+                                // so sizing for minScale keeps >= the desired
+                                // screen margin at every zoom level).
+                                boundaryMargin: EdgeInsets.only(
+                                  right:
+                                      -math.max(
+                                        _kChecklistDeleteWidth,
+                                        MediaQuery.of(
+                                          context,
+                                        ).systemGestureInsets.right,
+                                      ) /
+                                      minScale,
+                                  bottom: 300.0, // allow scrolling past bottom
+                                ),
+                                onInteractionUpdate: (details) {
+                                  if (_hasPdf) return;
 
-                                final Matrix4 m =
-                                    _transformationController.value;
-                                final double scale = m.entry(0, 0);
-                                double tx = m.entry(0, 3);
-                                double ty = m.entry(1, 3);
+                                  final Matrix4 m =
+                                      _transformationController.value;
+                                  final double scale = m.entry(0, 0);
+                                  double tx = m.entry(0, 3);
+                                  double ty = m.entry(1, 3);
 
-                                // The InteractiveViewer naturally clamps to boundaryMargin,
-                                // but we calculate unscaledOverscroll to trigger pull-to-add.
-                                final double scaledHeight =
-                                    canvasHeight * scale;
-                                double normalMinTy =
-                                    _viewportHeight - scaledHeight;
-                                if (normalMinTy > 0) normalMinTy = 0;
-                                final double unscaledOverscroll =
-                                    (normalMinTy - ty) / scale;
+                                  // The InteractiveViewer naturally clamps to boundaryMargin,
+                                  // but we calculate unscaledOverscroll to trigger pull-to-add.
+                                  final double scaledHeight =
+                                      canvasHeight * scale;
+                                  double normalMinTy =
+                                      _viewportHeight - scaledHeight;
+                                  if (normalMinTy > 0) normalMinTy = 0;
+                                  final double unscaledOverscroll =
+                                      (normalMinTy - ty) / scale;
 
-                                if (unscaledOverscroll > 0) {
-                                  if (unscaledOverscroll >= 100.0) {
-                                    if (_pullStatus != "release") {
-                                      HapticFeedback.mediumImpact();
-                                      setState(() => _pullStatus = "release");
+                                  if (unscaledOverscroll > 0) {
+                                    if (unscaledOverscroll >= 100.0) {
+                                      if (_pullStatus != "release") {
+                                        HapticFeedback.mediumImpact();
+                                        setState(() => _pullStatus = "release");
+                                      }
+                                    } else {
+                                      if (_pullStatus != "pull") {
+                                        HapticFeedback.lightImpact();
+                                        setState(() => _pullStatus = "pull");
+                                      }
                                     }
                                   } else {
-                                    if (_pullStatus != "pull") {
-                                      HapticFeedback.lightImpact();
-                                      setState(() => _pullStatus = "pull");
+                                    if (_pullStatus != "none") {
+                                      setState(() => _pullStatus = "none");
                                     }
                                   }
-                                } else {
-                                  if (_pullStatus != "none") {
-                                    setState(() => _pullStatus = "none");
+                                },
+                                onInteractionEnd: (details) {
+                                  if (_pullStatus == "release") {
+                                    HapticFeedback.heavyImpact();
+                                    setState(() {
+                                      activeNote.pageCount += 1;
+                                      _pullStatus = "none";
+                                    });
+                                    ref
+                                        .read(notesProvider.notifier)
+                                        .updateNote(activeNote);
+                                  } else {
+                                    if (_pullStatus != "none") {
+                                      setState(() => _pullStatus = "none");
+                                    }
                                   }
-                                }
-                              },
-                              onInteractionEnd: (details) {
-                                if (_pullStatus == "release") {
-                                  HapticFeedback.heavyImpact();
-                                  setState(() {
-                                    activeNote.pageCount += 1;
-                                    _pullStatus = "none";
-                                  });
-                                  ref
-                                      .read(notesProvider.notifier)
-                                      .updateNote(activeNote);
-                                } else {
-                                  if (_pullStatus != "none") {
-                                    setState(() => _pullStatus = "none");
-                                  }
-                                }
-                              },
-                              // Disable pan while actively drawing to prevent the
-                              // canvas from drifting during stroke input.
-                              panEnabled:
-                                  _cropImageId == null &&
-                                  !_isDrawing &&
-                                  !_isManipulatingImage &&
-                                  !_isManipulatingTextObject &&
-                                  !_isManipulatingMathBlock &&
-                                  !_isPdfTextSelectMode,
-                              scaleEnabled:
-                                  _cropImageId == null &&
-                                  !_isDrawing &&
-                                  !_isManipulatingImage &&
-                                  !_isManipulatingTextObject &&
-                                  !_isManipulatingMathBlock,
-                              constrained: false,
-                              child: Container(
-                                width: paperWidth,
-                                height: canvasHeight,
-                                color: Theme.of(
-                                  context,
-                                ).colorScheme.surfaceContainerHighest,
-                                child: Stack(
-                                  alignment: Alignment.topLeft,
-                                  children: [
-                                    Container(
-                                      width: paperWidth,
-                                      height: canvasHeight,
-                                      color: canvasBackgroundColor,
-                                      child: Stack(
-                                        clipBehavior: Clip.none,
-                                        children: [
-                                          // 0. PDF Background Layer
-                                          // Yalnızca render edilmiş sayfaları widget ağacına ekle.
-                                          // Binlerce sayfalı PDF'te yüzlerce Expanded/Image yaratılmaz.
-                                          if (_hasPdf && _pdfPages.isNotEmpty)
-                                            Positioned.fill(
-                                              child: IgnorePointer(
-                                                child: Stack(
-                                                  clipBehavior: Clip.hardEdge,
-                                                  children: [
-                                                    for (final pageIndex
-                                                        in _loadedPdfPages) ...[
-                                                      Positioned(
-                                                        left: 0,
-                                                        top: pageIndex * 1131.0,
-                                                        width: paperWidth,
-                                                        height: 1131.0,
-                                                        child: RepaintBoundary(
-                                                          child: Image.memory(
-                                                            _pdfPages[pageIndex]!,
-                                                            width: paperWidth,
-                                                            height: 1131.0,
-                                                            fit: BoxFit.fill,
-                                                            filterQuality:
-                                                                FilterQuality
-                                                                    .medium,
-                                                            gaplessPlayback:
-                                                                true,
+                                },
+                                // Disable pan while actively drawing to prevent the
+                                // canvas from drifting during stroke input.
+                                panEnabled:
+                                    _cropImageId == null &&
+                                    !_isDrawing &&
+                                    !_isManipulatingImage &&
+                                    !_isManipulatingTextObject &&
+                                    !_isManipulatingMathBlock &&
+                                    !_isPdfTextSelectMode &&
+                                    !_isHorizontalPageSwiping,
+                                scaleEnabled:
+                                    _cropImageId == null &&
+                                    !_isDrawing &&
+                                    !_isManipulatingImage &&
+                                    !_isManipulatingTextObject &&
+                                    !_isManipulatingMathBlock,
+                                constrained: false,
+                                child: Container(
+                                  width: paperWidth,
+                                  height: canvasHeight,
+                                  color: Theme.of(
+                                    context,
+                                  ).colorScheme.surfaceContainerHighest,
+                                  child: Stack(
+                                    alignment: Alignment.topLeft,
+                                    children: [
+                                      Container(
+                                        width: paperWidth,
+                                        height: canvasHeight,
+                                        color: canvasBackgroundColor,
+                                        child: Stack(
+                                          clipBehavior: Clip.none,
+                                          children: [
+                                            // 0. PDF Background Layer
+                                            // Yalnızca render edilmiş sayfaları widget ağacına ekle.
+                                            // Binlerce sayfalı PDF'te yüzlerce Expanded/Image yaratılmaz.
+                                            if (_hasPdf && _pdfPages.isNotEmpty)
+                                              Positioned.fill(
+                                                child: IgnorePointer(
+                                                  child: Stack(
+                                                    clipBehavior: Clip.hardEdge,
+                                                    children: [
+                                                      for (final pageIndex
+                                                          in _loadedPdfPages) ...[
+                                                        Positioned(
+                                                          left: 0,
+                                                          top:
+                                                              pageIndex *
+                                                              1131.0,
+                                                          width: paperWidth,
+                                                          height: 1131.0,
+                                                          child: RepaintBoundary(
+                                                            child: Image.memory(
+                                                              _pdfPages[pageIndex]!,
+                                                              width: paperWidth,
+                                                              height: 1131.0,
+                                                              fit: BoxFit.fill,
+                                                              filterQuality:
+                                                                  FilterQuality
+                                                                      .medium,
+                                                              gaplessPlayback:
+                                                                  true,
+                                                            ),
                                                           ),
                                                         ),
-                                                      ),
 
-                                                      if (_searchQuery
-                                                          .isNotEmpty)
-                                                        ..._searchResults
-                                                            .where(
-                                                              (r) =>
-                                                                  r.isPdf &&
-                                                                  r.pageIndex ==
-                                                                      pageIndex,
-                                                            )
-                                                            .map((r) {
-                                                              final isSelected =
-                                                                  _searchResults
-                                                                      .indexOf(
-                                                                        r,
-                                                                      ) ==
-                                                                  _currentSearchIndex;
-                                                              return Positioned(
-                                                                left: r
-                                                                    .bounds
-                                                                    .left,
-                                                                top:
-                                                                    pageIndex *
-                                                                        1131.0 +
-                                                                    r
-                                                                        .bounds
-                                                                        .top,
-                                                                width: r
-                                                                    .bounds
-                                                                    .width,
-                                                                height: r
-                                                                    .bounds
-                                                                    .height,
-                                                                child: Container(
-                                                                  color:
-                                                                      isSelected
-                                                                      ? Colors.orange.withValues(
-                                                                          alpha:
-                                                                              0.5,
-                                                                        )
-                                                                      : Colors.yellow.withValues(
-                                                                          alpha:
-                                                                              0.4,
-                                                                        ),
-                                                                ),
-                                                              );
-                                                            }),
+                                                        if (_searchQuery
+                                                            .isNotEmpty)
+                                                          ..._searchResults
+                                                              .where(
+                                                                (r) =>
+                                                                    r.isPdf &&
+                                                                    r.pageIndex ==
+                                                                        pageIndex,
+                                                              )
+                                                              .map((r) {
+                                                                final isSelected =
+                                                                    _searchResults
+                                                                        .indexOf(
+                                                                          r,
+                                                                        ) ==
+                                                                    _currentSearchIndex;
+                                                                return Positioned(
+                                                                  left: r
+                                                                      .bounds
+                                                                      .left,
+                                                                  top:
+                                                                      pageIndex *
+                                                                          1131.0 +
+                                                                      r
+                                                                          .bounds
+                                                                          .top,
+                                                                  width: r
+                                                                      .bounds
+                                                                      .width,
+                                                                  height: r
+                                                                      .bounds
+                                                                      .height,
+                                                                  child: Container(
+                                                                    color:
+                                                                        isSelected
+                                                                        ? Colors.orange.withValues(
+                                                                            alpha:
+                                                                                0.5,
+                                                                          )
+                                                                        : Colors.yellow.withValues(
+                                                                            alpha:
+                                                                                0.4,
+                                                                          ),
+                                                                  ),
+                                                                );
+                                                              }),
+                                                      ],
                                                     ],
-                                                  ],
+                                                  ),
                                                 ),
                                               ),
-                                            ),
-                                          // 0.1 Images Layer
-                                          ...activeNote.images.map((img) {
-                                            return ImageTransformBox(
-                                              imageData: img,
-                                              isSelected:
-                                                  _selectedImageId == img.id,
-                                            );
-                                          }),
-                                          // 0.1.1 Matematik blokları: resimler gibi Listener'ın
-                                          // ALTINDA olmalı ki taşıma/boyutlandırma dokunuşu ham
-                                          // Listener'a ulaşsın (bkz. _handleMathBlockPointerDown).
-                                          _buildMathBlockOverlays(activeNote),
-                                          // 0.15. In-place Crop Overlay
-                                          if (_cropImageId != null)
-                                            _buildInPlaceCropOverlay(
-                                              activeNote,
-                                            ),
+                                            // 0.1 Images Layer
+                                            ...activeNote.images.map((img) {
+                                              return ImageTransformBox(
+                                                imageData: img,
+                                                isSelected:
+                                                    _selectedImageId == img.id,
+                                              );
+                                            }),
+                                            // 0.1.1 Matematik blokları: resimler gibi Listener'ın
+                                            // ALTINDA olmalı ki taşıma/boyutlandırma dokunuşu ham
+                                            // Listener'a ulaşsın (bkz. _handleMathBlockPointerDown).
+                                            _buildMathBlockOverlays(activeNote),
+                                            // 0.15. In-place Crop Overlay
+                                            if (_cropImageId != null)
+                                              _buildInPlaceCropOverlay(
+                                                activeNote,
+                                              ),
 
-                                          // 0.5. Watermark Layer
-                                          if (!_hasPdf && !_hasImage)
-                                            Positioned.fill(
-                                              child: IgnorePointer(
-                                                child: Stack(
-                                                  children: List.generate(
-                                                    activeNote.pageCount,
-                                                    (index) {
-                                                      return Positioned(
-                                                        bottom:
-                                                            canvasHeight -
-                                                            (1131.0 *
-                                                                (index + 1)) +
-                                                            20,
-                                                        right: 30,
-                                                        child: Text(
-                                                          'Sayfa ${index + 1}',
-                                                          style: TextStyle(
-                                                            fontSize: 48,
-                                                            fontWeight:
-                                                                FontWeight.bold,
-                                                            color:
-                                                                (canvasBackgroundColor ==
-                                                                            Colors.black
-                                                                        ? Colors
-                                                                              .white
-                                                                        : Colors
-                                                                              .black)
-                                                                    .withValues(
-                                                                      alpha:
-                                                                          0.1,
-                                                                    ),
+                                            // 0.5. Watermark Layer
+                                            if (!_hasPdf && !_hasImage)
+                                              Positioned.fill(
+                                                child: IgnorePointer(
+                                                  child: Stack(
+                                                    children: List.generate(
+                                                      activeNote.pageCount,
+                                                      (index) {
+                                                        return Positioned(
+                                                          bottom:
+                                                              canvasHeight -
+                                                              (1131.0 *
+                                                                  (index + 1)) +
+                                                              20,
+                                                          right: 30,
+                                                          child: Text(
+                                                            'Sayfa ${index + 1}',
+                                                            style: TextStyle(
+                                                              fontSize: 48,
+                                                              fontWeight:
+                                                                  FontWeight
+                                                                      .bold,
+                                                              color:
+                                                                  (canvasBackgroundColor ==
+                                                                              Colors.black
+                                                                          ? Colors.white
+                                                                          : Colors.black)
+                                                                      .withValues(
+                                                                        alpha:
+                                                                            0.1,
+                                                                      ),
+                                                            ),
                                                           ),
-                                                        ),
-                                                      );
-                                                    },
+                                                        );
+                                                      },
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            // 1. Background Grid Layer
+                                            Positioned.fill(
+                                              child: RepaintBoundary(
+                                                child: CustomPaint(
+                                                  painter: GridPainter(
+                                                    gridColor:
+                                                        canvasBackgroundColor ==
+                                                            Colors.black
+                                                        ? Colors.white12
+                                                        : Colors.black12,
                                                   ),
                                                 ),
                                               ),
                                             ),
-                                          // 1. Background Grid Layer
-                                          Positioned.fill(
-                                            child: RepaintBoundary(
-                                              child: CustomPaint(
-                                                painter: GridPainter(
-                                                  gridColor:
-                                                      canvasBackgroundColor ==
-                                                          Colors.black
-                                                      ? Colors.white12
-                                                      : Colors.black12,
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                          // 2. Drawing Layer
-                                          Positioned.fill(
-                                            child: RepaintBoundary(
-                                              child: GestureDetector(
-                                                behavior:
-                                                    HitTestBehavior.translucent,
-                                                onLongPress: () {
-                                                  if (_isReadOnly) return;
-                                                  if (!ImageManipulationHelper
-                                                      .hasClipboardImage) {
-                                                    return;
-                                                  }
-                                                  if (_selectedImageId !=
-                                                      null) {
-                                                    return;
-                                                  }
-                                                  if (_cropImageId != null) {
-                                                    return;
-                                                  }
-                                                  if (_isDrawing) {
-                                                    setState(() {
-                                                      _currentStroke = null;
-                                                      _isDrawing = false;
-                                                    });
-                                                  }
-                                                  _pasteAtCanvasPos(
-                                                    _lastPointerPos ??
-                                                        const Offset(100, 100),
-                                                    activeNote,
-                                                  );
-                                                },
-                                                child: Listener(
+                                            // 2. Drawing Layer
+                                            Positioned.fill(
+                                              child: RepaintBoundary(
+                                                child: GestureDetector(
                                                   behavior: HitTestBehavior
                                                       .translucent,
-                                                  onPointerDown: (event) {
-                                                    _lastPointerPos =
-                                                        event.localPosition;
-                                                    // PDF metin seçim
-                                                    // modundayken bu Listener
-                                                    // hiçbir çizim/obje
-                                                    // etkileşimi başlatmamalı —
-                                                    // dokunuş/sürükleme
-                                                    // tamamen üstteki
-                                                    // _buildPdfTextSelectionOverlay
-                                                    // tarafından ele alınır.
-                                                    if (_isPdfTextSelectMode) {
+                                                  onLongPress: () {
+                                                    if (_isReadOnly) return;
+                                                    if (!ImageManipulationHelper
+                                                        .hasClipboardImage) {
                                                       return;
                                                     }
-                                                    // Okuma modu: hiçbir
-                                                    // çizim/obje etkileşimi
-                                                    // başlatılmaz; pan/zoom
-                                                    // InteractiveViewer
-                                                    // tarafından ayrıca ele
-                                                    // alındığından burada
-                                                    // etkilenmez.
-                                                    if (_isReadOnly) {
+                                                    if (_selectedImageId !=
+                                                        null) {
                                                       return;
                                                     }
-                                                    // Blok-düzeyinde çoklu
-                                                    // seçim aktifken boş
-                                                    // alana dokunmak seçimi
-                                                    // temizler (bir bloğun
-                                                    // ÜZERİNE dokunuş, bu
-                                                    // Listener'a hiç ulaşmaz
-                                                    // — bkz.
-                                                    // _buildBulkSelectionOverlay,
-                                                    // üstte olduğu için
-                                                    // dokunuşu önce o alır).
-                                                    if (_isBulkSelecting) {
-                                                      _clearBulkSelection();
-                                                      return;
-                                                    }
-                                                    // Kırpma modunda Listener, köşe sürüklemeyi yönetir
                                                     if (_cropImageId != null) {
-                                                      _handleCropPointerDown(
+                                                      return;
+                                                    }
+                                                    if (_isDrawing) {
+                                                      setState(() {
+                                                        _currentStroke = null;
+                                                        _isDrawing = false;
+                                                      });
+                                                    }
+                                                    _pasteAtCanvasPos(
+                                                      _lastPointerPos ??
+                                                          const Offset(
+                                                            100,
+                                                            100,
+                                                          ),
+                                                      activeNote,
+                                                    );
+                                                  },
+                                                  child: Listener(
+                                                    behavior: HitTestBehavior
+                                                        .translucent,
+                                                    onPointerDown: (event) {
+                                                      _lastPointerPos =
+                                                          event.localPosition;
+                                                      // PDF metin seçim
+                                                      // modundayken bu Listener
+                                                      // hiçbir çizim/obje
+                                                      // etkileşimi başlatmamalı —
+                                                      // dokunuş/sürükleme
+                                                      // tamamen üstteki
+                                                      // _buildPdfTextSelectionOverlay
+                                                      // tarafından ele alınır.
+                                                      if (_isPdfTextSelectMode) {
+                                                        return;
+                                                      }
+                                                      // Okuma modu: hiçbir
+                                                      // çizim/obje etkileşimi
+                                                      // başlatılmaz; pan/zoom
+                                                      // InteractiveViewer
+                                                      // tarafından ayrıca ele
+                                                      // alındığından burada
+                                                      // etkilenmez.
+                                                      if (_isReadOnly) {
+                                                        return;
+                                                      }
+                                                      // Blok-düzeyinde çoklu
+                                                      // seçim aktifken boş
+                                                      // alana dokunmak seçimi
+                                                      // temizler (bir bloğun
+                                                      // ÜZERİNE dokunuş, bu
+                                                      // Listener'a hiç ulaşmaz
+                                                      // — bkz.
+                                                      // _buildBulkSelectionOverlay,
+                                                      // üstte olduğu için
+                                                      // dokunuşu önce o alır).
+                                                      if (_isBulkSelecting) {
+                                                        _clearBulkSelection();
+                                                        return;
+                                                      }
+                                                      // Kırpma modunda Listener, köşe sürüklemeyi yönetir
+                                                      if (_cropImageId !=
+                                                          null) {
+                                                        _handleCropPointerDown(
+                                                          event,
+                                                          activeNote,
+                                                        );
+                                                        return; // Çizimi her koşulda engelle
+                                                      }
+                                                      if (_handleMathBlockPointerDown(
+                                                        event,
+                                                        activeNote,
+                                                      )) {
+                                                        return;
+                                                      }
+                                                      if (_handleImagePointerDown(
+                                                        event,
+                                                        activeNote,
+                                                      )) {
+                                                        return;
+                                                      }
+                                                      if (_handleTextObjectPointerDown(
+                                                        event,
+                                                        activeNote,
+                                                      )) {
+                                                        return;
+                                                      }
+
+                                                      if (event.kind ==
+                                                          PointerDeviceKind
+                                                              .touch) {
+                                                        if (Platform
+                                                                .isWindows &&
+                                                            _activeTouchPointers
+                                                                .isEmpty) {
+                                                          // Tek parmak kaydırma
+                                                          // başlıyor: bkz.
+                                                          // _trackWindowsTouchVelocity.
+                                                          _isWindowsTouchPan =
+                                                              true;
+                                                          _winTouchVelocityTracker =
+                                                              VelocityTracker.withKind(
+                                                                PointerDeviceKind
+                                                                    .touch,
+                                                              );
+                                                          _winTouchVelocityTracker!
+                                                              .addPosition(
+                                                                event.timeStamp,
+                                                                event.position,
+                                                              );
+                                                        }
+                                                        _activeTouchPointers
+                                                            .add(event.pointer);
+                                                        if (_activeTouchPointers
+                                                                .length >=
+                                                            2) {
+                                                          // İki parmak = pinch/
+                                                          // zoom/kaydırma: tek
+                                                          // parmakla devam eden
+                                                          // olası bir çizim
+                                                          // (dokunmatik çizim
+                                                          // açıkken) burada iptal
+                                                          // edilir ki
+                                                          // InteractiveViewer'ın
+                                                          // kendi pan/scale
+                                                          // jesti sayfayı
+                                                          // kaydırabilsin (bkz.
+                                                          // panEnabled: !_isDrawing).
+                                                          setState(() {
+                                                            _multiTouchGesture =
+                                                                true;
+                                                            _isWindowsTouchPan =
+                                                                false;
+                                                            _winTouchVelocityTracker =
+                                                                null;
+                                                            _currentStroke =
+                                                                null;
+                                                            _isDrawing = false;
+                                                          });
+                                                          return;
+                                                        }
+                                                      }
+
+                                                      if (event.kind ==
+                                                              PointerDeviceKind
+                                                                  .stylus ||
+                                                          event.kind ==
+                                                              PointerDeviceKind
+                                                                  .invertedStylus) {
+                                                        if (!_isStylusActive) {
+                                                          setState(
+                                                            () =>
+                                                                _isStylusActive =
+                                                                    true,
+                                                          );
+                                                        }
+                                                      }
+
+                                                      if (_isTextMode) {
+                                                        // Metin aracındayken boş
+                                                        // alana her dokunuş yeni
+                                                        // satıra geçmeli: önce
+                                                        // açık kalan metin/
+                                                        // checklist satırı
+                                                        // düzenlemesini kaydedip
+                                                        // odağı bırak, sonra
+                                                        // dokunulan konumda
+                                                        // yeni kutuyu aç. Eskiden
+                                                        // burada aktif bir
+                                                        // düzenleme varsa dokunuş
+                                                        // sessizce yok
+                                                        // sayılıyordu — odak eski
+                                                        // kutuda takılı kalıyor
+                                                        // ve yeni satıra tıklamak
+                                                        // hiçbir şey yapmıyordu.
+                                                        _commitAnyActiveEdit(
+                                                          activeNote,
+                                                        );
+                                                        _createNewText(
+                                                          event.localPosition,
+                                                          activeNote,
+                                                        );
+                                                        return;
+                                                      }
+
+                                                      if (_isChecklistMode) {
+                                                        // Metin aracıyla aynı
+                                                        // desen: checklist
+                                                        // aracı da artık
+                                                        // sayfanın herhangi bir
+                                                        // satırına dokunularak
+                                                        // yeni blok açabilir
+                                                        // (eskiden yalnızca
+                                                        // toolbar butonuyla
+                                                        // sabit bir konuma
+                                                        // ekleniyordu).
+                                                        _commitAnyActiveEdit(
+                                                          activeNote,
+                                                        );
+                                                        _createNewChecklist(
+                                                          event.localPosition,
+                                                          activeNote,
+                                                        );
+                                                        return;
+                                                      }
+
+                                                      if (_activeEditingTextId !=
+                                                              null ||
+                                                          _activeEditingChecklistId !=
+                                                              null) {
+                                                        return;
+                                                      }
+                                                      _onPointerDown(
                                                         event,
                                                         activeNote,
                                                       );
-                                                      return; // Çizimi her koşulda engelle
-                                                    }
-                                                    if (_handleMathBlockPointerDown(
-                                                      event,
-                                                      activeNote,
-                                                    )) {
-                                                      return;
-                                                    }
-                                                    if (_handleImagePointerDown(
-                                                      event,
-                                                      activeNote,
-                                                    )) {
-                                                      return;
-                                                    }
-                                                    if (_handleTextObjectPointerDown(
-                                                      event,
-                                                      activeNote,
-                                                    )) {
-                                                      return;
-                                                    }
-
-                                                    if (event.kind ==
-                                                        PointerDeviceKind
-                                                            .touch) {
-                                                      if (Platform.isWindows &&
-                                                          _activeTouchPointers
-                                                              .isEmpty) {
-                                                        // Tek parmak kaydırma
-                                                        // başlıyor: bkz.
-                                                        // _trackWindowsTouchVelocity.
-                                                        _isWindowsTouchPan =
-                                                            true;
-                                                        _winTouchVelocityTracker =
-                                                            VelocityTracker.withKind(
-                                                              PointerDeviceKind
-                                                                  .touch,
-                                                            );
-                                                        _winTouchVelocityTracker!
-                                                            .addPosition(
-                                                              event.timeStamp,
-                                                              event.position,
-                                                            );
+                                                    },
+                                                    onPointerMove: (event) {
+                                                      if (_cropImageId !=
+                                                          null) {
+                                                        _handleCropPointerMove(
+                                                          event,
+                                                          activeNote,
+                                                        );
+                                                        return;
                                                       }
-                                                      _activeTouchPointers.add(
-                                                        event.pointer,
+                                                      if (_handleMathBlockPointerMove(
+                                                        event,
+                                                        activeNote,
+                                                      )) {
+                                                        return;
+                                                      }
+                                                      if (_handleImagePointerMove(
+                                                        event,
+                                                        activeNote,
+                                                      )) {
+                                                        return;
+                                                      }
+                                                      if (_handleTextObjectPointerMove(
+                                                        event,
+                                                        activeNote,
+                                                      )) {
+                                                        return;
+                                                      }
+                                                      if (_multiTouchGesture) {
+                                                        return;
+                                                      }
+                                                      if (_isWindowsTouchPan &&
+                                                          event.kind ==
+                                                              PointerDeviceKind
+                                                                  .touch) {
+                                                        _trackWindowsTouchVelocity(
+                                                          event,
+                                                        );
+                                                      }
+                                                      if (!_shouldDraw(event)) {
+                                                        return;
+                                                      }
+                                                      _onPointerMove(
+                                                        event,
+                                                        activeNote,
                                                       );
-                                                      if (_activeTouchPointers
-                                                              .length >=
-                                                          2) {
-                                                        // İki parmak = pinch/
-                                                        // zoom/kaydırma: tek
-                                                        // parmakla devam eden
-                                                        // olası bir çizim
-                                                        // (dokunmatik çizim
-                                                        // açıkken) burada iptal
-                                                        // edilir ki
-                                                        // InteractiveViewer'ın
-                                                        // kendi pan/scale
-                                                        // jesti sayfayı
-                                                        // kaydırabilsin (bkz.
-                                                        // panEnabled: !_isDrawing).
-                                                        setState(() {
+                                                    },
+                                                    onPointerUp: (event) {
+                                                      if (_cropImageId !=
+                                                          null) {
+                                                        _handleCropPointerUp(
+                                                          event,
+                                                        );
+                                                        return;
+                                                      }
+                                                      final consumedMath =
+                                                          _handleMathBlockPointerUp(
+                                                            event,
+                                                            activeNote,
+                                                          );
+                                                      final consumedImage =
+                                                          _handleImagePointerUp(
+                                                            event,
+                                                            activeNote,
+                                                          );
+                                                      final consumedText =
+                                                          _handleTextObjectPointerUp(
+                                                            event,
+                                                            activeNote,
+                                                          );
+                                                      if (event.kind ==
+                                                          PointerDeviceKind
+                                                              .touch) {
+                                                        _activeTouchPointers
+                                                            .remove(
+                                                              event.pointer,
+                                                            );
+                                                        if (_activeTouchPointers
+                                                            .isEmpty) {
                                                           _multiTouchGesture =
-                                                              true;
+                                                              false;
+                                                          // Parmak kaldırıldı:
+                                                          // izleyiciyi temizle.
+                                                          // InteractiveViewer'ın
+                                                          // kendi fling animasyonu
+                                                          // bu event ile aynı anda
+                                                          // zaten son build'teki
+                                                          // _winTouchFriction
+                                                          // değerini kullanmış
+                                                          // olacak; bu reset bir
+                                                          // sonraki jest içindir.
                                                           _isWindowsTouchPan =
                                                               false;
                                                           _winTouchVelocityTracker =
                                                               null;
-                                                          _currentStroke =
-                                                              null;
-                                                          _isDrawing = false;
-                                                        });
+                                                          _winTouchFriction =
+                                                              _kDefaultPanFriction;
+                                                        }
+                                                      } else if (event.kind ==
+                                                              PointerDeviceKind
+                                                                  .stylus ||
+                                                          event.kind ==
+                                                              PointerDeviceKind
+                                                                  .invertedStylus) {
+                                                        if (_isStylusActive) {
+                                                          setState(
+                                                            () =>
+                                                                _isStylusActive =
+                                                                    false,
+                                                          );
+                                                        }
+                                                      }
+                                                      if (consumedImage ||
+                                                          consumedText ||
+                                                          consumedMath ||
+                                                          _multiTouchGesture) {
                                                         return;
                                                       }
-                                                    }
-
-                                                    if (event.kind ==
-                                                            PointerDeviceKind
-                                                                .stylus ||
-                                                        event.kind ==
-                                                            PointerDeviceKind
-                                                                .invertedStylus) {
-                                                      if (!_isStylusActive) {
-                                                        setState(
-                                                          () =>
-                                                              _isStylusActive =
-                                                                  true,
-                                                        );
-                                                      }
-                                                    }
-
-                                                    if (_isTextMode) {
-                                                      // Metin aracındayken boş
-                                                      // alana her dokunuş yeni
-                                                      // satıra geçmeli: önce
-                                                      // açık kalan metin/
-                                                      // checklist satırı
-                                                      // düzenlemesini kaydedip
-                                                      // odağı bırak, sonra
-                                                      // dokunulan konumda
-                                                      // yeni kutuyu aç. Eskiden
-                                                      // burada aktif bir
-                                                      // düzenleme varsa dokunuş
-                                                      // sessizce yok
-                                                      // sayılıyordu — odak eski
-                                                      // kutuda takılı kalıyor
-                                                      // ve yeni satıra tıklamak
-                                                      // hiçbir şey yapmıyordu.
-                                                      _commitAnyActiveEdit(
-                                                        activeNote,
-                                                      );
-                                                      _createNewText(
-                                                        event.localPosition,
-                                                        activeNote,
-                                                      );
-                                                      return;
-                                                    }
-
-                                                    if (_isChecklistMode) {
-                                                      // Metin aracıyla aynı
-                                                      // desen: checklist
-                                                      // aracı da artık
-                                                      // sayfanın herhangi bir
-                                                      // satırına dokunularak
-                                                      // yeni blok açabilir
-                                                      // (eskiden yalnızca
-                                                      // toolbar butonuyla
-                                                      // sabit bir konuma
-                                                      // ekleniyordu).
-                                                      _commitAnyActiveEdit(
-                                                        activeNote,
-                                                      );
-                                                      _createNewChecklist(
-                                                        event.localPosition,
-                                                        activeNote,
-                                                      );
-                                                      return;
-                                                    }
-
-                                                    if (_activeEditingTextId !=
-                                                            null ||
-                                                        _activeEditingChecklistId !=
-                                                            null) {
-                                                      return;
-                                                    }
-                                                    _onPointerDown(
-                                                      event,
-                                                      activeNote,
-                                                    );
-                                                  },
-                                                  onPointerMove: (event) {
-                                                    if (_cropImageId != null) {
-                                                      _handleCropPointerMove(
+                                                      _onPointerUp(
                                                         event,
                                                         activeNote,
                                                       );
-                                                      return;
-                                                    }
-                                                    if (_handleMathBlockPointerMove(
-                                                      event,
-                                                      activeNote,
-                                                    )) {
-                                                      return;
-                                                    }
-                                                    if (_handleImagePointerMove(
-                                                      event,
-                                                      activeNote,
-                                                    )) {
-                                                      return;
-                                                    }
-                                                    if (_handleTextObjectPointerMove(
-                                                      event,
-                                                      activeNote,
-                                                    )) {
-                                                      return;
-                                                    }
-                                                    if (_multiTouchGesture) {
-                                                      return;
-                                                    }
-                                                    if (_isWindowsTouchPan &&
-                                                        event.kind ==
-                                                            PointerDeviceKind
-                                                                .touch) {
-                                                      _trackWindowsTouchVelocity(
-                                                        event,
-                                                      );
-                                                    }
-                                                    if (!_shouldDraw(event)) {
-                                                      return;
-                                                    }
-                                                    _onPointerMove(
-                                                      event,
-                                                      activeNote,
-                                                    );
-                                                  },
-                                                  onPointerUp: (event) {
-                                                    if (_cropImageId != null) {
-                                                      _handleCropPointerUp(
-                                                        event,
-                                                      );
-                                                      return;
-                                                    }
-                                                    final consumedMath =
-                                                        _handleMathBlockPointerUp(
-                                                          event,
-                                                          activeNote,
-                                                        );
-                                                    final consumedImage =
-                                                        _handleImagePointerUp(
-                                                          event,
-                                                          activeNote,
-                                                        );
-                                                    final consumedText =
-                                                        _handleTextObjectPointerUp(
-                                                          event,
-                                                          activeNote,
-                                                        );
-                                                    if (event.kind ==
-                                                        PointerDeviceKind
-                                                            .touch) {
-                                                      _activeTouchPointers
-                                                          .remove(
-                                                            event.pointer,
+                                                    },
+                                                    onPointerCancel: (event) {
+                                                      final consumedMath =
+                                                          _handleMathBlockPointerUp(
+                                                            event,
+                                                            activeNote,
                                                           );
-                                                      if (_activeTouchPointers
-                                                          .isEmpty) {
-                                                        _multiTouchGesture =
-                                                            false;
-                                                        // Parmak kaldırıldı:
-                                                        // izleyiciyi temizle.
-                                                        // InteractiveViewer'ın
-                                                        // kendi fling animasyonu
-                                                        // bu event ile aynı anda
-                                                        // zaten son build'teki
-                                                        // _winTouchFriction
-                                                        // değerini kullanmış
-                                                        // olacak; bu reset bir
-                                                        // sonraki jest içindir.
-                                                        _isWindowsTouchPan =
-                                                            false;
-                                                        _winTouchVelocityTracker =
-                                                            null;
-                                                        _winTouchFriction =
-                                                            _kDefaultPanFriction;
-                                                      }
-                                                    } else if (event.kind ==
-                                                            PointerDeviceKind
-                                                                .stylus ||
-                                                        event.kind ==
-                                                            PointerDeviceKind
-                                                                .invertedStylus) {
-                                                      if (_isStylusActive) {
-                                                        setState(
-                                                          () =>
-                                                              _isStylusActive =
-                                                                  false,
-                                                        );
-                                                      }
-                                                    }
-                                                    if (consumedImage ||
-                                                        consumedText ||
-                                                        consumedMath ||
-                                                        _multiTouchGesture) {
-                                                      return;
-                                                    }
-                                                    _onPointerUp(
-                                                      event,
-                                                      activeNote,
-                                                    );
-                                                  },
-                                                  onPointerCancel: (event) {
-                                                    final consumedMath =
-                                                        _handleMathBlockPointerUp(
-                                                          event,
-                                                          activeNote,
-                                                        );
-                                                    final consumedImage =
-                                                        _handleImagePointerUp(
-                                                          event,
-                                                          activeNote,
-                                                        );
-                                                    final consumedText =
-                                                        _handleTextObjectPointerUp(
-                                                          event,
-                                                          activeNote,
-                                                        );
-                                                    if (event.kind ==
-                                                        PointerDeviceKind
-                                                            .touch) {
-                                                      _activeTouchPointers
-                                                          .remove(
-                                                            event.pointer,
+                                                      final consumedImage =
+                                                          _handleImagePointerUp(
+                                                            event,
+                                                            activeNote,
                                                           );
-                                                      if (_activeTouchPointers
-                                                          .isEmpty) {
-                                                        _multiTouchGesture =
-                                                            false;
-                                                        // Parmak kaldırıldı:
-                                                        // izleyiciyi temizle.
-                                                        // InteractiveViewer'ın
-                                                        // kendi fling animasyonu
-                                                        // bu event ile aynı anda
-                                                        // zaten son build'teki
-                                                        // _winTouchFriction
-                                                        // değerini kullanmış
-                                                        // olacak; bu reset bir
-                                                        // sonraki jest içindir.
-                                                        _isWindowsTouchPan =
-                                                            false;
-                                                        _winTouchVelocityTracker =
-                                                            null;
-                                                        _winTouchFriction =
-                                                            _kDefaultPanFriction;
-                                                      }
-                                                    } else if (event.kind ==
-                                                            PointerDeviceKind
-                                                                .stylus ||
-                                                        event.kind ==
-                                                            PointerDeviceKind
-                                                                .invertedStylus) {
-                                                      if (_isStylusActive) {
-                                                        setState(
-                                                          () =>
-                                                              _isStylusActive =
-                                                                  false,
-                                                        );
-                                                      }
-                                                    }
-                                                    if (consumedImage ||
-                                                        consumedText ||
-                                                        consumedMath ||
-                                                        _multiTouchGesture) {
-                                                      return;
-                                                    }
-                                                    _onPointerUp(
-                                                      event,
-                                                      activeNote,
-                                                    );
-                                                  },
-                                                  onPointerSignal: (event) {
-                                                    if (Platform.isWindows &&
-                                                        event
-                                                            is PointerScrollEvent) {
-                                                      final bool isCtrlPressed =
-                                                          HardwareKeyboard
-                                                              .instance
-                                                              .logicalKeysPressed
-                                                              .contains(
-                                                                LogicalKeyboardKey
-                                                                    .controlLeft,
-                                                              ) ||
-                                                          HardwareKeyboard
-                                                              .instance
-                                                              .logicalKeysPressed
-                                                              .contains(
-                                                                LogicalKeyboardKey
-                                                                    .controlRight,
-                                                              );
-
-                                                      if (!isCtrlPressed) {
-                                                        final Matrix4
-                                                        originalMatrix =
-                                                            _transformationController
-                                                                .value
-                                                                .clone();
-                                                        final double scale =
-                                                            originalMatrix
-                                                                .entry(0, 0);
-                                                        // Adjust scroll sensitivity. dy is often 100 per tick.
-                                                        // We can multiply by a factor if needed, but 1.0 is standard.
-                                                        final double dy = event
-                                                            .scrollDelta
-                                                            .dy;
-
-                                                        double canvasHeight =
-                                                            1131.0 *
-                                                            (_hasPdf
-                                                                ? _pdfPageCount
-                                                                : activeNote
-                                                                      .pageCount);
-                                                        if (!_hasPdf) {
-                                                          final double
-                                                          viewportWidth =
-                                                              _viewportWidth;
-                                                          final double
-                                                          paperWidth =
-                                                              (viewportWidth >=
-                                                                  800)
-                                                              ? viewportWidth
-                                                              : 800.0;
-                                                          final double
-                                                          minScale =
-                                                              viewportWidth /
-                                                              paperWidth;
-                                                          final double
-                                                          minHeight =
-                                                              _viewportHeight /
-                                                              minScale;
-                                                          if (canvasHeight <
-                                                              minHeight) {
-                                                            canvasHeight =
-                                                                minHeight;
-                                                          }
-                                                        }
-
-                                                        final double
-                                                        scaledHeight =
-                                                            canvasHeight *
-                                                            scale;
-                                                        double normalMinTy =
-                                                            _viewportHeight -
-                                                            scaledHeight;
-                                                        if (normalMinTy > 0) {
-                                                          normalMinTy = 0;
-                                                        }
-
-                                                        // allow 300px unscaled bottom margin
-                                                        final double minTy =
-                                                            normalMinTy -
-                                                            (300.0 * scale);
-
-                                                        double ty =
-                                                            originalMatrix
-                                                                .entry(1, 3);
-                                                        double newTy = ty - dy;
-
-                                                        if (newTy > 0.0) {
-                                                          newTy = 0.0;
-                                                        }
-                                                        if (newTy < minTy) {
-                                                          newTy = minTy;
-                                                        }
-
-                                                        final Matrix4
-                                                        desiredMatrix =
-                                                            originalMatrix
-                                                                .clone()
-                                                              ..setEntry(
-                                                                1,
-                                                                3,
-                                                                newTy,
-                                                              );
-
-                                                        // Try to consume it standardly
-                                                        GestureBinding
-                                                            .instance
-                                                            .pointerSignalResolver
-                                                            .register(
-                                                              event,
-                                                              (
-                                                                PointerSignalEvent
-                                                                e,
-                                                              ) {},
+                                                      final consumedText =
+                                                          _handleTextObjectPointerUp(
+                                                            event,
+                                                            activeNote,
+                                                          );
+                                                      if (event.kind ==
+                                                          PointerDeviceKind
+                                                              .touch) {
+                                                        _activeTouchPointers
+                                                            .remove(
+                                                              event.pointer,
                                                             );
-
-                                                        // Force the correct matrix in a microtask.
-                                                        // This ensures that even if InteractiveViewer ignores the resolver
-                                                        // and applies a zoom synchronously, we overwrite it before the frame renders.
-                                                        Future.microtask(() {
-                                                          if (_transformationController
-                                                                  .value !=
-                                                              desiredMatrix) {
-                                                            _transformationController
-                                                                    .value =
-                                                                desiredMatrix;
-                                                          }
-                                                        });
+                                                        if (_activeTouchPointers
+                                                            .isEmpty) {
+                                                          _multiTouchGesture =
+                                                              false;
+                                                          // Parmak kaldırıldı:
+                                                          // izleyiciyi temizle.
+                                                          // InteractiveViewer'ın
+                                                          // kendi fling animasyonu
+                                                          // bu event ile aynı anda
+                                                          // zaten son build'teki
+                                                          // _winTouchFriction
+                                                          // değerini kullanmış
+                                                          // olacak; bu reset bir
+                                                          // sonraki jest içindir.
+                                                          _isWindowsTouchPan =
+                                                              false;
+                                                          _winTouchVelocityTracker =
+                                                              null;
+                                                          _winTouchFriction =
+                                                              _kDefaultPanFriction;
+                                                        }
+                                                      } else if (event.kind ==
+                                                              PointerDeviceKind
+                                                                  .stylus ||
+                                                          event.kind ==
+                                                              PointerDeviceKind
+                                                                  .invertedStylus) {
+                                                        if (_isStylusActive) {
+                                                          setState(
+                                                            () =>
+                                                                _isStylusActive =
+                                                                    false,
+                                                          );
+                                                        }
                                                       }
-                                                    }
-                                                  },
-                                                  child: Container(
-                                                    key: _canvasKey,
-                                                    color: Colors.transparent,
-                                                    width: double.infinity,
-                                                    height: double.infinity,
-                                                    child: CustomPaint(
-                                                      painter: CachedDrawingPainter(
-                                                        pagePictures:
-                                                            _pageStrokePictures,
-                                                        pageCount: _hasPdf
-                                                            ? _pdfPageCount
-                                                            : activeNote
-                                                                  .pageCount,
-                                                        strokes:
-                                                            activeNote.strokes,
-                                                        currentStroke:
-                                                            _currentStroke,
-                                                        backgroundColor:
-                                                            canvasBackgroundColor,
-                                                        hasPdf: _hasPdf,
-                                                        transformationController:
-                                                            _transformationController,
-                                                        viewportSize: Size(
-                                                          _viewportWidth,
-                                                          _viewportHeight,
+                                                      if (consumedImage ||
+                                                          consumedText ||
+                                                          consumedMath ||
+                                                          _multiTouchGesture) {
+                                                        return;
+                                                      }
+                                                      _onPointerUp(
+                                                        event,
+                                                        activeNote,
+                                                      );
+                                                    },
+                                                    onPointerSignal: (event) {
+                                                      if (Platform.isWindows &&
+                                                          event
+                                                              is PointerScrollEvent) {
+                                                        final bool
+                                                        isCtrlPressed =
+                                                            HardwareKeyboard
+                                                                .instance
+                                                                .logicalKeysPressed
+                                                                .contains(
+                                                                  LogicalKeyboardKey
+                                                                      .controlLeft,
+                                                                ) ||
+                                                            HardwareKeyboard
+                                                                .instance
+                                                                .logicalKeysPressed
+                                                                .contains(
+                                                                  LogicalKeyboardKey
+                                                                      .controlRight,
+                                                                );
+
+                                                        if (!isCtrlPressed) {
+                                                          final Matrix4
+                                                          originalMatrix =
+                                                              _transformationController
+                                                                  .value
+                                                                  .clone();
+                                                          final double scale =
+                                                              originalMatrix
+                                                                  .entry(0, 0);
+                                                          // Adjust scroll sensitivity. dy is often 100 per tick.
+                                                          // We can multiply by a factor if needed, but 1.0 is standard.
+                                                          final double dy =
+                                                              event
+                                                                  .scrollDelta
+                                                                  .dy;
+
+                                                          double canvasHeight =
+                                                              1131.0 *
+                                                              (_hasPdf
+                                                                  ? _pdfPageCount
+                                                                  : activeNote
+                                                                        .pageCount);
+                                                          if (!_hasPdf) {
+                                                            final double
+                                                            viewportWidth =
+                                                                _viewportWidth;
+                                                            final double
+                                                            paperWidth =
+                                                                (viewportWidth >=
+                                                                    800)
+                                                                ? viewportWidth
+                                                                : 800.0;
+                                                            final double
+                                                            minScale =
+                                                                viewportWidth /
+                                                                paperWidth;
+                                                            final double
+                                                            minHeight =
+                                                                _viewportHeight /
+                                                                minScale;
+                                                            if (canvasHeight <
+                                                                minHeight) {
+                                                              canvasHeight =
+                                                                  minHeight;
+                                                            }
+                                                          }
+
+                                                          final double
+                                                          scaledHeight =
+                                                              canvasHeight *
+                                                              scale;
+                                                          double normalMinTy =
+                                                              _viewportHeight -
+                                                              scaledHeight;
+                                                          if (normalMinTy > 0) {
+                                                            normalMinTy = 0;
+                                                          }
+
+                                                          // allow 300px unscaled bottom margin
+                                                          final double minTy =
+                                                              normalMinTy -
+                                                              (300.0 * scale);
+
+                                                          double ty =
+                                                              originalMatrix
+                                                                  .entry(1, 3);
+                                                          double newTy =
+                                                              ty - dy;
+
+                                                          if (newTy > 0.0) {
+                                                            newTy = 0.0;
+                                                          }
+                                                          if (newTy < minTy) {
+                                                            newTy = minTy;
+                                                          }
+
+                                                          final Matrix4
+                                                          desiredMatrix =
+                                                              originalMatrix
+                                                                  .clone()
+                                                                ..setEntry(
+                                                                  1,
+                                                                  3,
+                                                                  newTy,
+                                                                );
+
+                                                          // Try to consume it standardly
+                                                          GestureBinding
+                                                              .instance
+                                                              .pointerSignalResolver
+                                                              .register(
+                                                                event,
+                                                                (
+                                                                  PointerSignalEvent
+                                                                  e,
+                                                                ) {},
+                                                              );
+
+                                                          // Force the correct matrix in a microtask.
+                                                          // This ensures that even if InteractiveViewer ignores the resolver
+                                                          // and applies a zoom synchronously, we overwrite it before the frame renders.
+                                                          Future.microtask(() {
+                                                            if (_transformationController
+                                                                    .value !=
+                                                                desiredMatrix) {
+                                                              _transformationController
+                                                                      .value =
+                                                                  desiredMatrix;
+                                                            }
+                                                          });
+                                                        }
+                                                      }
+                                                    },
+                                                    child: Container(
+                                                      key: _canvasKey,
+                                                      color: Colors.transparent,
+                                                      width: double.infinity,
+                                                      height: double.infinity,
+                                                      child: CustomPaint(
+                                                        painter: CachedDrawingPainter(
+                                                          pagePictures:
+                                                              _pageStrokePictures,
+                                                          pageCount: _hasPdf
+                                                              ? _pdfPageCount
+                                                              : activeNote
+                                                                    .pageCount,
+                                                          strokes: activeNote
+                                                              .strokes,
+                                                          currentStroke:
+                                                              _currentStroke,
+                                                          backgroundColor:
+                                                              canvasBackgroundColor,
+                                                          hasPdf: _hasPdf,
+                                                          transformationController:
+                                                              _transformationController,
+                                                          viewportSize: Size(
+                                                            _viewportWidth,
+                                                            _viewportHeight,
+                                                          ),
+                                                          repaint:
+                                                              _drawingRepaint,
                                                         ),
-                                                        repaint:
-                                                            _drawingRepaint,
                                                       ),
                                                     ),
                                                   ),
-                                                ),
-                                              ), // GestureDetector (LongPress paste)
+                                                ), // GestureDetector (LongPress paste)
+                                              ),
                                             ),
-                                          ),
 
-                                          // 3. Text Layer
-                                          _buildTextOverlays(
-                                            activeNote,
-                                            canvasBackgroundColor,
-                                            _hasPdf,
-                                          ),
-                                          // 3.1 Checklist Layer
-                                          _buildChecklistOverlays(activeNote),
-                                          // 3.1.1 "/" blok menüsünden eklenen Ayırıcı bloklar
-                                          _buildDividerOverlays(activeNote),
-                                          // 3.1.2 "/" blok menüsünden eklenen Katlanır liste bloklar
-                                          _buildToggleOverlays(activeNote),
-                                          // 3.1.3 "/" blok menüsünden eklenen Tablo bloklar
-                                          _buildTableOverlays(activeNote),
-                                          // 3.1.4 "/" blok menüsünden eklenen Kod bloğu bloklar
-                                          _buildCodeBlockOverlays(activeNote),
-                                          // 3.1.5 "/" blok menüsünden eklenen Yer işareti bloklar
-                                          _buildBookmarkOverlays(activeNote),
-                                          // 3.1.6 "/" blok menüsünden eklenen Gömülü içerik bloklar
-                                          _buildEmbedOverlays(activeNote),
-                                          // 3.1.7 "/" blok menüsünden eklenen Dosya eki bloklar
-                                          _buildFileAttachmentOverlays(
-                                            activeNote,
-                                          ),
-                                          // 3.2 Blok-düzeyinde çoklu seçim vurgusu
-                                          _buildBulkSelectionOverlay(
-                                            activeNote,
-                                          ),
-                                          // 3.3 PDF metin seçimi (satır bazlı, kopyalama için)
-                                          _buildPdfTextSelectionOverlay(
-                                            activeNote,
-                                          ),
-                                        ],
+                                            // 3. Text Layer
+                                            _buildTextOverlays(
+                                              activeNote,
+                                              canvasBackgroundColor,
+                                              _hasPdf,
+                                            ),
+                                            // 3.1 Checklist Layer
+                                            _buildChecklistOverlays(activeNote),
+                                            // 3.1.1 "/" blok menüsünden eklenen Ayırıcı bloklar
+                                            _buildDividerOverlays(activeNote),
+                                            // 3.1.2 "/" blok menüsünden eklenen Katlanır liste bloklar
+                                            _buildToggleOverlays(activeNote),
+                                            // 3.1.3 "/" blok menüsünden eklenen Tablo bloklar
+                                            _buildTableOverlays(activeNote),
+                                            // 3.1.4 "/" blok menüsünden eklenen Kod bloğu bloklar
+                                            _buildCodeBlockOverlays(activeNote),
+                                            // 3.1.5 "/" blok menüsünden eklenen Yer işareti bloklar
+                                            _buildBookmarkOverlays(activeNote),
+                                            // 3.1.6 "/" blok menüsünden eklenen Gömülü içerik bloklar
+                                            _buildEmbedOverlays(activeNote),
+                                            // 3.1.7 "/" blok menüsünden eklenen Dosya eki bloklar
+                                            _buildFileAttachmentOverlays(
+                                              activeNote,
+                                            ),
+                                            // 3.2 Blok-düzeyinde çoklu seçim vurgusu
+                                            _buildBulkSelectionOverlay(
+                                              activeNote,
+                                            ),
+                                            // 3.3 PDF metin seçimi (satır bazlı, kopyalama için)
+                                            _buildPdfTextSelectionOverlay(
+                                              activeNote,
+                                            ),
+                                          ],
+                                        ),
                                       ),
-                                    ),
-                                  ],
+                                    ],
+                                  ),
                                 ),
                               ),
                             ),
@@ -3188,6 +3466,19 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                                   ),
                                 ],
                               ),
+                            ),
+
+                          // VARDİYA RAPORU modu: yalnızca mobilde, notun sol alt
+                          // köşesinde. Mod açıkken uygulama içi öneri çubuğu
+                          // kapanır ve klavyenin kendi kelime tahminleri geri
+                          // gelir (bkz. _refreshWordSuggestions ve metin
+                          // kutusunun enableSuggestions ayarı). Klavye açıkken
+                          // düğme gizlenir; yazarken tuvalin üstünü kapatmaz.
+                          if (_isMobilePlatform && !_isKeyboardCurrentlyVisible)
+                            Positioned(
+                              left: 16,
+                              bottom: 80,
+                              child: _buildVardiyaRaporuModeButton(),
                             ),
 
                           // Pull-to-add Indicator
@@ -3298,17 +3589,16 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                                   ? _pdfPageCount
                                   : activeNote.pageCount;
                               if (totalPages < 1) totalPages = 1;
-                              double pageHeight =
-                                  (canvasHeight * scale) / totalPages;
-                              int currentPage =
-                                  ((currentOffset + (_viewportHeight / 3)) /
-                                          pageHeight)
-                                      .floor() +
+                              final double pageExtent =
+                                  _kPdfCanvasPageHeight * scale;
+                              final int currentPage =
+                                  _currentPageIndexForOffset(
+                                    currentOffset: currentOffset,
+                                    pageExtent: pageExtent,
+                                    maxOffset: maxOffset,
+                                    totalPages: totalPages,
+                                  ) +
                                   1;
-                              if (currentPage < 1) currentPage = 1;
-                              if (currentPage > totalPages) {
-                                currentPage = totalPages;
-                              }
 
                               return Positioned(
                                 right: 0,
@@ -4179,16 +4469,15 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                                 minLines: 1,
                                 maxLines: null,
                                 autocorrect: false,
-                                // VARDİYA RAPORU açıkken klavyenin kendi kelime önerisi
-                                // geçici olarak kapatılır: TurkishUpperCaseFormatter
-                                // harfleri anında büyük harfe çevirdiğinden klavyenin
-                                // tahminleri (küçük harf/yanlış İ-ı eşlemesi) anlamsız
-                                // kalıyor ve uygulama içi öneri çubuğuyla çakışıyordu.
-                                // Pasifken klavye önerileri normal şekilde çalışır.
-                                enableSuggestions:
-                                    !ref
-                                        .read(settingsProvider)
-                                        .isVardiyaRaporuEnabled,
+                                // VARDİYA RAPORU modu açıkken klavyenin kendi
+                                // kelime tahmin önizlemesi gösterilir; uygulama
+                                // içi öneri çubuğu ise kapatılır (bkz.
+                                // _refreshWordSuggestions). Mod kapalıyken
+                                // klavye tahminleri kapalıdır ve önerileri
+                                // uygulama çubuğu verir.
+                                enableSuggestions: ref
+                                    .read(settingsProvider)
+                                    .isVardiyaRaporuEnabled,
                                 // VARDİYA RAPORU açıkken yazılan harfler anında büyük harfe çevrilir.
                                 // Harfleri klavye büyütür (tahmin çubuğu bozulmaz); formatter
                                 // yalnızca kelime bittikten sonra kalan küçük harfleri düzeltir.
@@ -4546,12 +4835,11 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                                 // yutabiliyor.
                                 autocorrect: false,
                                 // Bkz. ana metin kutusu TextField'ındaki aynı ayarın
-                                // yorumu: VARDİYA RAPORU açıkken klavyenin kendi
-                                // kelime önerisi geçici olarak kapatılır.
-                                enableSuggestions:
-                                    !ref
-                                        .read(settingsProvider)
-                                        .isVardiyaRaporuEnabled,
+                                // yorumu: VARDİYA RAPORU modu açıkken klavyenin
+                                // kendi kelime tahminleri gösterilir.
+                                enableSuggestions: ref
+                                    .read(settingsProvider)
+                                    .isVardiyaRaporuEnabled,
                                 textCapitalization:
                                     ref
                                         .read(settingsProvider)
@@ -4935,16 +5223,17 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
           _kPageContentLeft + _kTextHorizontalPadding,
           t.y + _kTextVerticalPadding,
         );
-    final painter = TextPainter(
-      text: TextSpan(text: text, style: _noteTextStyle(t)),
-      textDirection: TextDirection.ltr,
-      textScaler: _kCanvasTextScaler,
-    )..layout(
-      maxWidth: (_kTextBoxWidth - 2 * _kTextHorizontalPadding).clamp(
-        1.0,
-        double.infinity,
-      ),
-    );
+    final painter =
+        TextPainter(
+          text: TextSpan(text: text, style: _noteTextStyle(t)),
+          textDirection: TextDirection.ltr,
+          textScaler: _kCanvasTextScaler,
+        )..layout(
+          maxWidth: (_kTextBoxWidth - 2 * _kTextHorizontalPadding).clamp(
+            1.0,
+            double.infinity,
+          ),
+        );
     final position = painter.getPositionForOffset(withinText);
     return position.offset.clamp(0, text.length);
   }
@@ -6349,8 +6638,10 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
   }) {
     _WordSuggestions? next;
     final selection = controller.selection;
-    // Öneri çubuğu Ayarlar > VARDİYA RAPORU ile açılıp kapatılır; pasifken hiç gösterilmez.
-    final enabled = ref.read(settingsProvider).isVardiyaRaporuEnabled;
+    // VARDİYA RAPORU modu açıkken uygulama içi öneri çubuğu tamamen kapatılır;
+    // yerine klavyenin kendi kelime tahmin önizlemesi gösterilir (bkz. metin
+    // kutusunun enableSuggestions ayarı). Mod kapalıyken çubuk çalışır.
+    final enabled = !ref.read(settingsProvider).isVardiyaRaporuEnabled;
     if (enabled && isEditing && selection.isValid && selection.isCollapsed) {
       final prefix = TurkishText.currentWordPrefix(
         controller.text,
@@ -6392,7 +6683,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
     required bool isEditing,
   }) {
     if (!isEditing) return null;
-    if (!ref.read(settingsProvider).isVardiyaRaporuEnabled) {
+    if (ref.read(settingsProvider).isVardiyaRaporuEnabled) {
       return null;
     }
     final selection = controller.selection;
@@ -9815,6 +10106,41 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
     );
   }
 
+  /// Mobilde notun köşesindeki VARDİYA RAPORU modu düğmesi. Mod açıkken
+  /// düğme dolu ikon ve vurgulu renkle gösterilir.
+  Widget _buildVardiyaRaporuModeButton() {
+    final enabled = ref.watch(settingsProvider).isVardiyaRaporuEnabled;
+    final theme = Theme.of(context);
+    return FloatingActionButton.small(
+      heroTag: 'vardiya_raporu_mode',
+      tooltip: enabled ? 'VARDİYA RAPORU modu açık' : 'VARDİYA RAPORU modu',
+      backgroundColor: enabled
+          ? theme.colorScheme.primary
+          : theme.colorScheme.surfaceContainerHighest,
+      foregroundColor: enabled
+          ? theme.colorScheme.onPrimary
+          : theme.colorScheme.onSurfaceVariant,
+      onPressed: () {
+        ref
+            .read(settingsProvider.notifier)
+            .updateVardiyaRaporuEnabled(!enabled);
+        // Mod değişince çubuk yeniden hesaplanır: açıkken gizlenir, kapanınca
+        // geri gelir (bkz. _refreshWordSuggestions).
+        _refreshWordSuggestions(
+          _textController,
+          isEditing: _activeEditingTextId != null && _textFocusNode.hasFocus,
+        );
+        _refreshWordSuggestions(
+          _checklistRowController,
+          isEditing:
+              _activeEditingChecklistId != null &&
+              _checklistRowFocusNode.hasFocus,
+        );
+      },
+      child: Icon(enabled ? Icons.assignment : Icons.assignment_outlined),
+    );
+  }
+
   /// Klavyenin hemen üstünde, yatay kaydırılabilir öneri düğmeleri. Dokunuşlar
   /// GestureDetector ile yakalanır; böylece düzenleyicinin odağı ve klavyesi
   /// kapanmaz.
@@ -10931,10 +11257,7 @@ class _CanvasWidgetState extends ConsumerState<CanvasWidget>
                         _selectedColor == color &&
                             !_isEraserMode &&
                             !_isHighlighterMode
-                        ? Border.all(
-                            color: theme.colorScheme.primary,
-                            width: 3,
-                          )
+                        ? Border.all(color: theme.colorScheme.primary, width: 3)
                         : Border.all(
                             color: theme.colorScheme.outlineVariant,
                             width: 1,

@@ -1,5 +1,5 @@
 import 'dart:io';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -21,7 +21,10 @@ class _FakeNotes extends NotesNotifier {
 
   @override
   Future<void> updateNote(InknoteModel note) async {
-    state = [for (final n in state) if (n.id == note.id) note else n];
+    state = [
+      for (final n in state)
+        if (n.id == note.id) note else n,
+    ];
   }
 }
 
@@ -80,9 +83,9 @@ void main() {
     );
     await tester.pump();
 
-    final richText = tester.widgetList<RichText>(find.byType(RichText)).where(
-      (w) => w.text.toPlainText().contains('italik metin'),
-    );
+    final richText = tester
+        .widgetList<RichText>(find.byType(RichText))
+        .where((w) => w.text.toPlainText().contains('italik metin'));
     expect(richText, isNotEmpty);
 
     // _buildColoredTextSpans iç içe TextSpan'lar üretir (renkli alt aralıklar
@@ -99,7 +102,11 @@ void main() {
     }
 
     final leaf = findLeafWithText(richText.first.text, 'italik metin');
-    expect(leaf, isNotNull, reason: 'italik metni taşıyan yaprak span bulunamadı');
+    expect(
+      leaf,
+      isNotNull,
+      reason: 'italik metni taşıyan yaprak span bulunamadı',
+    );
     expect(leaf!.style?.fontStyle, FontStyle.italic);
   });
 

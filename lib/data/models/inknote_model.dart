@@ -3,6 +3,10 @@ class InknoteModel {
   String title;
   String content;
   List<String> tags;
+
+  /// Notun bulunduğu klasörün kimliği (bkz. [NoteFolder]); null ise not
+  /// klasörsüzdür ve yalnızca "Tümü" / "Klasörsüz" görünümünde listelenir.
+  String? folderId;
   DateTime createdAt;
   DateTime updatedAt;
   List<Stroke> strokes;
@@ -47,6 +51,7 @@ class InknoteModel {
     this.title = '',
     this.content = '',
     List<String>? tags,
+    this.folderId,
     required this.createdAt,
     required this.updatedAt,
     List<Stroke>? strokes,
@@ -109,6 +114,7 @@ class InknoteModel {
     'title': title,
     'content': content,
     'tags': tags,
+    'folderId': folderId,
     'createdAt': createdAt.toIso8601String(),
     'updatedAt': updatedAt.toIso8601String(),
     'strokes': strokes.map((s) => s.toJson()).toList(),
@@ -139,6 +145,7 @@ class InknoteModel {
       title: json['title'] ?? '',
       content: json['content'] ?? '',
       tags: List<String>.from(json['tags'] ?? []),
+      folderId: json['folderId'] as String?,
       createdAt: DateTime.parse(json['createdAt']),
       updatedAt: DateTime.parse(json['updatedAt']),
       strokes:

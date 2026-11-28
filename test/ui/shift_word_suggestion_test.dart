@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -26,7 +26,10 @@ class _FakeNotes extends NotesNotifier {
 
   @override
   Future<void> updateNote(InknoteModel note) async {
-    state = [for (final n in state) if (n.id == note.id) note else n];
+    state = [
+      for (final n in state)
+        if (n.id == note.id) note else n,
+    ];
   }
 }
 
@@ -56,16 +59,15 @@ void main() {
   });
 
   ShiftSuccessorService fakeSuccessorService() {
-    return ShiftSuccessorService()
-      ..loadFromJson(
-        jsonEncode({
-          'TAKILDI': [
-            {'next': 'VE', 'count': 5},
-            {'next': 'SEALANT', 'count': 2},
-            {'next': 'B/C', 'count': 1},
-          ],
-        }),
-      );
+    return ShiftSuccessorService()..loadFromJson(
+      jsonEncode({
+        'TAKILDI': [
+          {'next': 'VE', 'count': 5},
+          {'next': 'SEALANT', 'count': 2},
+          {'next': 'B/C', 'count': 1},
+        ],
+      }),
+    );
   }
 
   InknoteModel makeNoteWithEmptyText() => InknoteModel(
@@ -73,7 +75,14 @@ void main() {
     createdAt: DateTime(2026, 11, 8),
     updatedAt: DateTime(2026, 11, 8),
     texts: [
-      TextData(id: 't1', text: 'x', x: 0, y: 100, colorValue: 0xFF000000, fontSize: 12.0),
+      TextData(
+        id: 't1',
+        text: 'x',
+        x: 0,
+        y: 100,
+        colorValue: 0xFF000000,
+        fontSize: 12.0,
+      ),
     ],
   );
 
@@ -93,7 +102,9 @@ void main() {
         suggestionServiceProvider.overrideWith((ref) => SuggestionService()),
         shiftSuccessorServiceProvider.overrideWithValue(fakeSuccessorService()),
         settingsProvider.overrideWith(
-          () => _FixedSettings(enabled: autocompleteEnabled),
+          // VARDİYA RAPORU modu açıkken uygulama içi öneri çubuğu kapalıdır;
+          // bu yüzden "autocompleteEnabled" bayrağı ters çevrilerek verilir.
+          () => _FixedSettings(enabled: !autocompleteEnabled),
         ),
       ],
     );
@@ -164,9 +175,7 @@ void main() {
     expect(find.text('VE'), findsNothing);
   });
 
-  testWidgets('imleç metnin ortasına taşınınca öneri kaybolur', (
-    tester,
-  ) async {
+  testWidgets('imleç metnin ortasına taşınınca öneri kaybolur', (tester) async {
     await pumpNote(tester, makeNoteWithEmptyText(), autocompleteEnabled: true);
     await enterEditMode(tester);
 

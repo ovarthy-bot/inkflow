@@ -1,5 +1,5 @@
 import 'dart:io';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../widgets/canvas_widget.dart';
 import '../widgets/voice/voice_notes_section.dart';
@@ -11,6 +11,7 @@ import '../../data/models/inknote_model.dart' as model;
 import 'package:file_picker/file_picker.dart' as file_picker;
 import '../widgets/reminder_sheet.dart';
 import '../widgets/note_tag_sheet.dart';
+import '../widgets/folder_sheets.dart';
 
 class CanvasScreen extends ConsumerStatefulWidget {
   final model.InknoteModel note;
@@ -288,6 +289,19 @@ class _CanvasScreenState extends ConsumerState<CanvasScreen> {
               case 'tag':
                 if (context.mounted) showNoteTagSheet(context, note);
                 break;
+              case 'folder':
+                {
+                  final choice = await showFolderPickerSheet(
+                    context,
+                    currentFolderId: note.folderId,
+                  );
+                  if (choice != null) {
+                    ref
+                        .read(notesProvider.notifier)
+                        .moveToFolder(note, choice.folderId);
+                  }
+                  break;
+                }
               case 'reminder':
                 if (context.mounted) showReminderSheet(context, note);
                 break;
@@ -299,10 +313,7 @@ class _CanvasScreenState extends ConsumerState<CanvasScreen> {
                 break;
               case 'share_pdf':
                 if (context.mounted) {
-                  await InknoteModelPdfExporter.showExportDialog(
-                    context,
-                    note,
-                  );
+                  await InknoteModelPdfExporter.showExportDialog(context, note);
                 }
                 break;
               case 'share_image':
@@ -323,6 +334,20 @@ class _CanvasScreenState extends ConsumerState<CanvasScreen> {
                   Icon(note.tags.isEmpty ? Icons.label_outline : Icons.label),
                   const SizedBox(width: 12),
                   const Text('Etiketle'),
+                ],
+              ),
+            ),
+            PopupMenuItem<String>(
+              value: 'folder',
+              child: Row(
+                children: [
+                  Icon(
+                    note.folderId == null
+                        ? Icons.drive_file_move_outline
+                        : Icons.folder,
+                  ),
+                  const SizedBox(width: 12),
+                  const Text('Klasöre taşı'),
                 ],
               ),
             ),

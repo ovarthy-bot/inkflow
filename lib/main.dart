@@ -1,6 +1,6 @@
 import 'dart:io';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'ui/screens/home_screen.dart';
@@ -96,14 +96,19 @@ class _InkFlowAppState extends ConsumerState<InkFlowApp> {
 
   void _initReceiveSharingIntent() {
     // Uygulama bellekte çalışırken gelen paylaşımlar
-    _intentSubscription = ReceiveSharingIntent.instance.getMediaStream().listen((List<SharedMediaFile> value) {
-      _handleSharedFiles(value);
-    }, onError: (err) {
-      print("getMediaStream error: $err");
-    });
+    _intentSubscription = ReceiveSharingIntent.instance.getMediaStream().listen(
+      (List<SharedMediaFile> value) {
+        _handleSharedFiles(value);
+      },
+      onError: (err) {
+        print("getMediaStream error: $err");
+      },
+    );
 
     // Uygulama kapalıyken gelen paylaşımlar
-    ReceiveSharingIntent.instance.getInitialMedia().then((List<SharedMediaFile> value) {
+    ReceiveSharingIntent.instance.getInitialMedia().then((
+      List<SharedMediaFile> value,
+    ) {
       _handleSharedFiles(value);
     });
   }
@@ -112,16 +117,19 @@ class _InkFlowAppState extends ConsumerState<InkFlowApp> {
     if (files.isEmpty) return;
 
     final pdfFile = files.firstWhere(
-      (f) => f.path.toLowerCase().endsWith('.pdf') || f.mimeType == 'application/pdf',
-      orElse: () => files.first
+      (f) =>
+          f.path.toLowerCase().endsWith('.pdf') ||
+          f.mimeType == 'application/pdf',
+      orElse: () => files.first,
     );
 
-    if (pdfFile.path.toLowerCase().endsWith('.pdf') || pdfFile.mimeType == 'application/pdf') {
+    if (pdfFile.path.toLowerCase().endsWith('.pdf') ||
+        pdfFile.mimeType == 'application/pdf') {
       final String noteId = DateTime.now().millisecondsSinceEpoch.toString();
       final String sourcePath = pdfFile.path;
       final String savedPath = await copyFileToAppStorage(sourcePath, noteId);
       final fileName = p.basename(sourcePath);
-      
+
       final newNote = model.InknoteModel(
         id: noteId,
         title: fileName.isNotEmpty ? fileName : 'Shared PDF',
@@ -131,10 +139,10 @@ class _InkFlowAppState extends ConsumerState<InkFlowApp> {
         updatedAt: DateTime.now(),
         pdfPath: savedPath,
       );
-      
+
       ref.read(activeNoteProvider.notifier).setNote(newNote);
       ref.read(notesProvider.notifier).addNote(newNote);
-      
+
       _navigatorKey.currentState?.push(
         MaterialPageRoute(builder: (_) => CanvasScreen(note: newNote)),
       );

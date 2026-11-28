@@ -1,15 +1,19 @@
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../providers/note_providers.dart';
 import '../../providers/tag_provider.dart';
+import '../../providers/folder_provider.dart';
 import '../../data/models/inknote_model.dart' as model;
 import '../../data/models/note_filter.dart';
+import '../../data/models/note_folder.dart';
 import '../../data/models/note_tag.dart';
 import '../widgets/canvas_widget.dart';
+import '../widgets/folder_sheets.dart';
 import '../widgets/note_filter_sheet.dart';
+import '../widgets/tag_quick_panel.dart';
 import 'canvas_screen.dart';
 import 'settings_screen.dart';
 import '../../utils/pdf_exporter.dart';
@@ -29,10 +33,25 @@ class HomeScreen extends ConsumerStatefulWidget {
 }
 
 class _HomeScreenState extends ConsumerState<HomeScreen> {
+  /// "Klasörsüz" görünümünü temsil eden yapay klasör kimliği; gerçek bir
+  /// klasör kimliğiyle çakışmaması için özel bir önek kullanılır.
+  static const String _unfiledFolderId = '__unfiled__';
+
   final TextEditingController _searchController = TextEditingController();
+
+  /// Sağ alttaki arama düğmesi bu düğüm üzerinden üstteki arama kutusuna
+  /// odaklanır (bkz. _focusSearchField).
+  final FocusNode _searchFocusNode = FocusNode();
   String _searchQuery = '';
   final Set<String> _selectedNotes = {};
   NoteFilter _filter = const NoteFilter();
+
+  /// Seçili klasör. null = "Tümü", [_unfiledFolderId] = klasörsüz notlar.
+  String? _selectedFolderId;
+
+  /// Masaüstünde köşedeki etiket düğmesi gösterilir.
+  bool get _isDesktop =>
+      Platform.isWindows || Platform.isLinux || Platform.isMacOS;
 
   @override
   void initState() {
@@ -65,6 +84,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   @override
   void dispose() {
     _searchController.dispose();
+    _searchFocusNode.dispose();
     super.dispose();
   }
 
@@ -83,6 +103,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     );
     if (!mounted) return;
     FocusScope.of(context).unfocus();
+    // Arama kutusu odaklı kalmışsa klavye geri açılmasın.
+    _searchFocusNode.unfocus();
     if (_searchQuery.isNotEmpty || _searchController.text.isNotEmpty) {
       _searchController.clear();
       setState(() {
@@ -125,6 +147,65 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     if (result != null && mounted) setState(() => _filter = result);
   }
 
+  /// Notun seçili klasör görünümüne girip girmediği. [folderId] null ise
+  /// "Tümü" görünümüdür ve tüm notlar geçer.
+  bool _matchesFolder(model.InknoteModel note, String? folderId) {
+    if (folderId == null) return true;
+    if (folderId == _unfiledFolderId) return note.folderId == null;
+    return note.folderId == folderId;
+  }
+
+  /// Masaüstü köşe düğmesinin açtığı etiket paneli. Seçim değiştikçe not
+  /// listesi anında filtrelenir.
+  void _openTagQuickPanel(Set<String> currentTagIds) {
+    showTagQuickPanel(
+      context,
+      selectedTagIds: currentTagIds,
+      onChanged: (tagIds) {
+        if (!mounted) return;
+        setState(() {
+          _filter = NoteFilter(
+            tagIds: tagIds,
+            date: _filter.date,
+            customRange: _filter.customRange,
+            quickMemo: _filter.quickMemo,
+          );
+        });
+      },
+    );
+  }
+
+  /// Seçili notları tek bir klasöre taşır.
+  Future<void> _moveSelectedToFolder(List<model.InknoteModel> allNotes) async {
+    final selected = allNotes
+        .where((n) => _selectedNotes.contains(n.id))
+        .toList();
+    if (selected.isEmpty) return;
+
+    final choice = await showFolderPickerSheet(
+      context,
+      currentFolderId: selected.first.folderId,
+      title: selected.length == 1
+          ? 'Klasöre taşı'
+          : '${selected.length} notu klasöre taşı',
+    );
+    if (choice == null || !mounted) return;
+
+    final notes = ref.read(notesProvider.notifier);
+    for (final note in selected) {
+      notes.moveToFolder(note, choice.folderId);
+    }
+    setState(() => _selectedNotes.clear());
+  }
+
+  /// Klasör çubuğundaki menüden yeni klasör oluşturur ve oluşturulan klasörü
+  /// hemen seçer.
+  Future<void> _createFolderFromBar() async {
+    final folder = await showCreateFolderDialog(context, ref);
+    if (folder == null || !mounted) return;
+    setState(() => _selectedFolderId = folder.id);
+  }
+
   /// Seçili notlar için tek bir "Paylaş" menüsü: PDF veya not (metin) olarak.
   Future<void> _showShareSheet(List<model.InknoteModel> notes) async {
     if (notes.isEmpty) return;
@@ -164,7 +245,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 onTap: () => Navigator.pop(sheetContext, 'text'),
               ),
               ListTile(
-                leading: const Icon(Icons.image_outlined, color: Colors.blueAccent),
+                leading: const Icon(
+                  Icons.image_outlined,
+                  color: Colors.blueAccent,
+                ),
                 title: const Text('Resim olarak paylaş'),
                 onTap: () => Navigator.pop(sheetContext, 'image'),
               ),
@@ -232,12 +316,24 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
 
     final tagById = {for (final tag in ref.watch(tagsProvider)) tag.id: tag};
+    final folders = ref.watch(foldersProvider);
+    final folderById = {for (final folder in folders) folder.id: folder};
     final filter = _filter.retainingTags(tagById.keys.toSet());
     final now = DateTime.now();
 
-    // Etiket / tarih / Quick Memo filtresi, ardından arama filtresi:
-    // Başlıkta veya içerikte (metinler veya OCR content) arama yap
+    // Silinmiş bir klasör seçili kalmışsa "Tümü" görünümüne dönülür.
+    final selectedFolderId =
+        _selectedFolderId == null ||
+            _selectedFolderId == _unfiledFolderId ||
+            folderById.containsKey(_selectedFolderId)
+        ? _selectedFolderId
+        : null;
+
+    // Önce klasör kısıtı, sonra etiket / tarih / Quick Memo filtresi, en son
+    // arama filtresi uygulanır. Böylece bir klasör seçiliyken arama yalnızca o
+    // klasördeki notlar üzerinde çalışır.
     final filteredNotes = allNotes.where((note) {
+      if (!_matchesFolder(note, selectedFolderId)) return false;
       if (!filter.matches(note, now)) return false;
       if (_searchQuery.isEmpty) return true;
 
@@ -274,6 +370,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   },
                 ),
                 IconButton(
+                  icon: const Icon(Icons.drive_file_move_outline),
+                  tooltip: 'Klasöre taşı',
+                  onPressed: () => _moveSelectedToFolder(allNotes),
+                ),
+                IconButton(
                   icon: const Icon(Icons.delete, color: Colors.red),
                   tooltip: 'Toplu Sil',
                   onPressed: () {
@@ -286,7 +387,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               ],
             )
           : AppBar(
-              title: _buildSearchBar(),
+              title: _buildSearchBar(folderById[selectedFolderId]?.name),
               actions: [
                 IconButton(
                   icon: syncIcon,
@@ -334,14 +435,20 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                         );
 
                         if (!wantsOcr) {
-                          PdfTextIndexService.instance
-                              .disableAutoOcrFor(savedPath);
+                          PdfTextIndexService.instance.disableAutoOcrFor(
+                            savedPath,
+                          );
                         }
 
                         final newNote = model.InknoteModel(
                           id: noteId,
                           title: file.name,
                           strokes: [],
+                          folderId:
+                              selectedFolderId == null ||
+                                  selectedFolderId == _unfiledFolderId
+                              ? null
+                              : selectedFolderId,
                           createdAt: DateTime.now(),
                           updatedAt: DateTime.now(),
                           pdfPath: savedPath,
@@ -377,6 +484,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                           id: noteId,
                           title: file.name,
                           strokes: [],
+                          folderId:
+                              selectedFolderId == null ||
+                                  selectedFolderId == _unfiledFolderId
+                              ? null
+                              : selectedFolderId,
                           createdAt: DateTime.now(),
                           updatedAt: DateTime.now(),
                         );
@@ -459,91 +571,225 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 ),
               ],
             ),
-      body: filteredNotes.isEmpty
-          ? Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    filter.isActive
-                        ? 'Filtreye uyan not bulunamadı.'
-                        : 'Not bulunamadı. Yeni bir not oluşturun!',
-                  ),
-                  if (filter.isActive)
-                    TextButton(
-                      onPressed: () =>
-                          setState(() => _filter = const NoteFilter()),
-                      child: const Text('Filtreleri temizle'),
+      body: Column(
+        children: [
+          _buildFolderBar(folders, selectedFolderId),
+          const Divider(height: 1),
+          Expanded(
+            child: filteredNotes.isEmpty
+                ? Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          filter.isActive
+                              ? 'Filtreye uyan not bulunamadı.'
+                              : selectedFolderId != null
+                              ? 'Bu klasörde not bulunamadı.'
+                              : 'Not bulunamadı. Yeni bir not oluşturun!',
+                        ),
+                        if (filter.isActive)
+                          TextButton(
+                            onPressed: () =>
+                                setState(() => _filter = const NoteFilter()),
+                            child: const Text('Filtreleri temizle'),
+                          ),
+                      ],
                     ),
-                ],
-              ),
-            )
-          : Scrollbar(
-              child: GridView.builder(
-                padding: const EdgeInsets.all(16),
-                gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                  maxCrossAxisExtent: 200,
-                  childAspectRatio: 0.7, // A4 roughly
-                  crossAxisSpacing: 16,
-                  mainAxisSpacing: 16,
-                ),
-                itemCount: filteredNotes.length,
-                itemBuilder: (context, index) {
-                  final note = filteredNotes[index];
-                  final isSelected = _selectedNotes.contains(note.id);
-                  return _NoteCard(
-                    note: note,
-                    tags: [
-                      for (final id in note.tags)
-                        if (tagById[id] != null) tagById[id]!,
-                    ],
-                    isSelected: isSelected,
-                    onTap: () {
-                      if (_selectedNotes.isNotEmpty) {
-                        setState(() {
-                          if (isSelected) {
-                            _selectedNotes.remove(note.id);
-                          } else {
-                            _selectedNotes.add(note.id);
-                          }
-                        });
-                      } else {
-                        ref.read(activeNoteProvider.notifier).setNote(note);
-                        _openScreen(CanvasScreen(note: note));
-                      }
-                    },
-                    onLongPress: () {
-                      if (_selectedNotes.isEmpty) {
-                        setState(() {
-                          _selectedNotes.add(note.id);
-                        });
-                      }
-                    },
-                  );
-                },
-              ),
+                  )
+                : Scrollbar(
+                    child: GridView.builder(
+                      padding: const EdgeInsets.all(16),
+                      gridDelegate:
+                          const SliverGridDelegateWithMaxCrossAxisExtent(
+                            maxCrossAxisExtent: 200,
+                            childAspectRatio: 0.7, // A4 roughly
+                            crossAxisSpacing: 16,
+                            mainAxisSpacing: 16,
+                          ),
+                      itemCount: filteredNotes.length,
+                      itemBuilder: (context, index) {
+                        final note = filteredNotes[index];
+                        final isSelected = _selectedNotes.contains(note.id);
+                        return _NoteCard(
+                          note: note,
+                          tags: [
+                            for (final id in note.tags)
+                              if (tagById[id] != null) tagById[id]!,
+                          ],
+                          isSelected: isSelected,
+                          onTap: () {
+                            if (_selectedNotes.isNotEmpty) {
+                              setState(() {
+                                if (isSelected) {
+                                  _selectedNotes.remove(note.id);
+                                } else {
+                                  _selectedNotes.add(note.id);
+                                }
+                              });
+                            } else {
+                              ref
+                                  .read(activeNoteProvider.notifier)
+                                  .setNote(note);
+                              _openScreen(CanvasScreen(note: note));
+                            }
+                          },
+                          onLongPress: () {
+                            if (_selectedNotes.isEmpty) {
+                              setState(() {
+                                _selectedNotes.add(note.id);
+                              });
+                            }
+                          },
+                        );
+                      },
+                    ),
+                  ),
+          ),
+        ],
+      ),
+      floatingActionButton: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (_isDesktop) ...[
+            FloatingActionButton.small(
+              heroTag: 'tagQuickPanel',
+              tooltip: 'Etiketler',
+              onPressed: () => _openTagQuickPanel(filter.tagIds),
+              child: const Icon(Icons.label_outline),
             ),
-      floatingActionButton: FloatingActionButton(
-        onPressed: () {
-          final newNote = model.InknoteModel(
-            id: DateTime.now().millisecondsSinceEpoch.toString(),
-            title: 'Yeni Not',
-            strokes: [],
-            createdAt: DateTime.now(),
-            updatedAt: DateTime.now(),
-          );
-          // activeNoteProvider'ı burada senkron olarak set ediyoruz.
-          // Notu henüz notesProvider'a eklemiyoruz; kullanıcı çizim, metin veya dosya
-          // eklediğinde otomatik olarak kaydedilecek. Hiçbir şey yapmadan çıkarsa boş not kalmayacak.
-          ref.read(activeNoteProvider.notifier).setNote(newNote);
-          _openScreen(CanvasScreen(note: newNote));
-        },
-        child: const Icon(Icons.add),
+            const SizedBox(height: 12),
+          ],
+          // Arama düğmesi: sayfa ekleme düğmesinin hemen üstünde, sağ altta.
+          // Basınca sayfanın üstündeki arama kutusuna odaklanır.
+          FloatingActionButton.small(
+            heroTag: 'searchNotes',
+            tooltip: 'Ara',
+            onPressed: () => _searchFocusNode.requestFocus(),
+            child: const Icon(Icons.search),
+          ),
+          const SizedBox(height: 12),
+          FloatingActionButton(
+            heroTag: 'newNote',
+            onPressed: () {
+              final newNote = model.InknoteModel(
+                id: DateTime.now().millisecondsSinceEpoch.toString(),
+                title: 'Yeni Not',
+                strokes: [],
+                // Seçili bir klasör varsa yeni not doğrudan oraya eklenir.
+                folderId:
+                    selectedFolderId == null ||
+                        selectedFolderId == _unfiledFolderId
+                    ? null
+                    : selectedFolderId,
+                createdAt: DateTime.now(),
+                updatedAt: DateTime.now(),
+              );
+              // activeNoteProvider'ı burada senkron olarak set ediyoruz.
+              // Notu henüz notesProvider'a eklemiyoruz; kullanıcı çizim, metin veya dosya
+              // eklediğinde otomatik olarak kaydedilecek. Hiçbir şey yapmadan çıkarsa boş not kalmayacak.
+              ref.read(activeNoteProvider.notifier).setNote(newNote);
+              _openScreen(CanvasScreen(note: newNote));
+            },
+            child: const Icon(Icons.add),
+          ),
+        ],
       ),
     );
   }
 
-  Widget _buildSearchBar() {
+  /// Not listesinin üstündeki klasör çubuğu: "Tümü", "Klasörsüz" ve kullanıcı
+  /// klasörleri. Seçim, listenin ve aramanın kapsamını belirler.
+  Widget _buildFolderBar(List<NoteFolder> folders, String? selectedFolderId) {
+    return SizedBox(
+      height: 52,
+      child: Row(
+        children: [
+          Expanded(
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              children: [
+                _folderChip(
+                  label: 'Tümü',
+                  icon: Icons.folder_copy_outlined,
+                  selected: selectedFolderId == null,
+                  onSelected: () => setState(() => _selectedFolderId = null),
+                ),
+                _folderChip(
+                  label: 'Klasörsüz',
+                  icon: Icons.folder_off_outlined,
+                  selected: selectedFolderId == _unfiledFolderId,
+                  onSelected: () =>
+                      setState(() => _selectedFolderId = _unfiledFolderId),
+                ),
+                for (final folder in folders)
+                  _folderChip(
+                    label: folder.name,
+                    icon: Icons.folder,
+                    color: folder.color,
+                    selected: selectedFolderId == folder.id,
+                    onSelected: () =>
+                        setState(() => _selectedFolderId = folder.id),
+                  ),
+              ],
+            ),
+          ),
+          PopupMenuButton<String>(
+            icon: const Icon(Icons.create_new_folder_outlined),
+            tooltip: 'Klasörler',
+            onSelected: (value) {
+              if (value == 'new') _createFolderFromBar();
+              if (value == 'manage') showFolderManagerSheet(context);
+            },
+            itemBuilder: (context) => const [
+              PopupMenuItem<String>(
+                value: 'new',
+                child: Row(
+                  children: [
+                    Icon(Icons.create_new_folder_outlined),
+                    SizedBox(width: 12),
+                    Text('Yeni klasör'),
+                  ],
+                ),
+              ),
+              PopupMenuItem<String>(
+                value: 'manage',
+                child: Row(
+                  children: [
+                    Icon(Icons.folder_open_outlined),
+                    SizedBox(width: 12),
+                    Text('Klasörleri yönet'),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(width: 4),
+        ],
+      ),
+    );
+  }
+
+  Widget _folderChip({
+    required String label,
+    required IconData icon,
+    required bool selected,
+    required VoidCallback onSelected,
+    Color? color,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.only(right: 8),
+      child: ChoiceChip(
+        avatar: Icon(icon, size: 18, color: color),
+        label: Text(label),
+        selected: selected,
+        onSelected: (_) => onSelected(),
+      ),
+    );
+  }
+
+  Widget _buildSearchBar(String? folderName) {
     return Container(
       height: 40,
       decoration: BoxDecoration(
@@ -552,9 +798,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       ),
       child: TextField(
         controller: _searchController,
+        focusNode: _searchFocusNode,
         contextMenuBuilder: buildEnlargedTextSelectionToolbar,
         decoration: InputDecoration(
-          hintText: 'Notlarda ara (Metin ve El Yazısı)...',
+          hintText: folderName == null
+              ? 'Notlarda ara (Metin ve El Yazısı)...'
+              : '"$folderName" içinde ara...',
           prefixIcon: const Icon(Icons.search),
           suffixIcon: _searchQuery.isNotEmpty
               ? IconButton(
@@ -580,38 +829,51 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 }
 
-/// Kart köşesinde etiket renklerini gösterir. Sığmayan etiketler "+N" ile
-/// özetlenir; etiket adları filtre panelinde renklerle birlikte görülebilir.
-class _TagDots extends StatelessWidget {
-  static const int _maxDots = 3;
+/// Kart köşesinde etiket ADLARINI gösterir. Sığmayan etiketler "+N" ile
+/// özetlenir; böylece sayfa listesinde her notun etiketleri okunabilir.
+class _TagChips extends StatelessWidget {
+  static const int _maxChips = 2;
 
   final List<NoteTag> tags;
 
-  const _TagDots({required this.tags});
+  const _TagChips({required this.tags});
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final visible = tags.take(_maxDots).toList();
+    final visible = tags.take(_maxChips).toList();
     final hidden = tags.length - visible.length;
 
-    return Row(
-      mainAxisSize: MainAxisSize.min,
+    return Wrap(
+      spacing: 4,
+      runSpacing: 4,
+      alignment: WrapAlignment.end,
       children: [
         for (final tag in visible)
           Container(
-            width: 12,
-            height: 12,
-            margin: const EdgeInsets.only(left: 4),
+            constraints: const BoxConstraints(maxWidth: 92),
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
             decoration: BoxDecoration(
-              color: tag.color,
-              shape: BoxShape.circle,
-              border: Border.all(color: theme.colorScheme.surface, width: 1.5),
+              color: tag.color.withValues(alpha: 0.18),
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(
+                color: tag.color.withValues(alpha: 0.55),
+                width: 1,
+              ),
+            ),
+            child: Text(
+              tag.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: theme.colorScheme.onSurface,
+                fontWeight: FontWeight.w600,
+              ),
             ),
           ),
         if (hidden > 0)
           Padding(
-            padding: const EdgeInsets.only(left: 4),
+            padding: const EdgeInsets.only(left: 2),
             child: Text(
               '+$hidden',
               style: theme.textTheme.bodySmall?.copyWith(
@@ -857,33 +1119,26 @@ class _NoteCardState extends State<_NoteCard> {
                 ),
                 Padding(
                   padding: const EdgeInsets.all(12),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.end,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              note.title,
-                              style: theme.textTheme.titleMedium,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              '${note.updatedAt.day}/${note.updatedAt.month}/${note.updatedAt.year}',
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                color: theme.colorScheme.onSurfaceVariant,
-                              ),
-                            ),
-                          ],
+                      Text(
+                        note.title,
+                        style: theme.textTheme.titleMedium,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        '${note.updatedAt.day}/${note.updatedAt.month}/${note.updatedAt.year}',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
                         ),
                       ),
-                      // Etiketler kartın sağ alt köşesinde sabit durur.
+                      // Etiket adları kartın altında, tarihin hemen altında.
                       if (widget.tags.isNotEmpty) ...[
-                        const SizedBox(width: 8),
-                        _TagDots(tags: widget.tags),
+                        const SizedBox(height: 6),
+                        _TagChips(tags: widget.tags),
                       ],
                     ],
                   ),

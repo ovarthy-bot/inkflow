@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:inkflow/data/models/inknote_model.dart';
 import 'package:inkflow/data/models/note_filter.dart';
@@ -32,18 +32,27 @@ void main() {
       expect(filter.matches(_note(), now), isTrue);
     });
 
-    test('etiket filtresi seçili etiketlerden en az birine sahip notları alır', () {
-      final filter = NoteFilter(tagIds: {'a', 'b'});
-      expect(filter.matches(_note(tags: ['a']), now), isTrue);
-      expect(filter.matches(_note(tags: ['c', 'b']), now), isTrue);
-      expect(filter.matches(_note(tags: ['c']), now), isFalse);
-      expect(filter.matches(_note(), now), isFalse);
-    });
+    test(
+      'etiket filtresi seçili etiketlerden en az birine sahip notları alır',
+      () {
+        final filter = NoteFilter(tagIds: {'a', 'b'});
+        expect(filter.matches(_note(tags: ['a']), now), isTrue);
+        expect(filter.matches(_note(tags: ['c', 'b']), now), isTrue);
+        expect(filter.matches(_note(tags: ['c']), now), isFalse);
+        expect(filter.matches(_note(), now), isFalse);
+      },
+    );
 
     test('bugün filtresi yalnızca aynı günü geçirir', () {
       const filter = NoteFilter(date: DateFilter.today);
-      expect(filter.matches(_note(updatedAt: DateTime(2026, 10, 5, 0, 1)), now), isTrue);
-      expect(filter.matches(_note(updatedAt: DateTime(2026, 10, 4, 23, 59)), now), isFalse);
+      expect(
+        filter.matches(_note(updatedAt: DateTime(2026, 10, 5, 0, 1)), now),
+        isTrue,
+      );
+      expect(
+        filter.matches(_note(updatedAt: DateTime(2026, 10, 4, 23, 59)), now),
+        isFalse,
+      );
     });
 
     test('son 7 gün ve son 30 gün sınırları', () {
@@ -67,23 +76,38 @@ void main() {
           end: DateTime(2026, 10, 3, 9),
         ),
       );
-      expect(filter.matches(_note(updatedAt: DateTime(2026, 10, 1, 0, 5)), now), isTrue);
-      expect(filter.matches(_note(updatedAt: DateTime(2026, 10, 3, 23, 50)), now), isTrue);
-      expect(filter.matches(_note(updatedAt: DateTime(2026, 10, 4, 0, 1)), now), isFalse);
-      expect(filter.matches(_note(updatedAt: DateTime(2026, 9, 30, 23, 59)), now), isFalse);
+      expect(
+        filter.matches(_note(updatedAt: DateTime(2026, 10, 1, 0, 5)), now),
+        isTrue,
+      );
+      expect(
+        filter.matches(_note(updatedAt: DateTime(2026, 10, 3, 23, 50)), now),
+        isTrue,
+      );
+      expect(
+        filter.matches(_note(updatedAt: DateTime(2026, 10, 4, 0, 1)), now),
+        isFalse,
+      );
+      expect(
+        filter.matches(_note(updatedAt: DateTime(2026, 9, 30, 23, 59)), now),
+        isFalse,
+      );
     });
 
-    test('Quick Memo filtresi yalnız hızlı notları / hızlı notlar hariç tutar', () {
-      const only = NoteFilter(quickMemo: QuickMemoFilter.onlyQuickMemo);
-      const exclude = NoteFilter(quickMemo: QuickMemoFilter.excludeQuickMemo);
-      final memo = _note(isQuickMemo: true);
-      final regular = _note();
+    test(
+      'Quick Memo filtresi yalnız hızlı notları / hızlı notlar hariç tutar',
+      () {
+        const only = NoteFilter(quickMemo: QuickMemoFilter.onlyQuickMemo);
+        const exclude = NoteFilter(quickMemo: QuickMemoFilter.excludeQuickMemo);
+        final memo = _note(isQuickMemo: true);
+        final regular = _note();
 
-      expect(only.matches(memo, now), isTrue);
-      expect(only.matches(regular, now), isFalse);
-      expect(exclude.matches(memo, now), isFalse);
-      expect(exclude.matches(regular, now), isTrue);
-    });
+        expect(only.matches(memo, now), isTrue);
+        expect(only.matches(regular, now), isFalse);
+        expect(exclude.matches(memo, now), isFalse);
+        expect(exclude.matches(regular, now), isTrue);
+      },
+    );
 
     test('silinmiş etiketler filtreden çıkarılır', () {
       final filter = NoteFilter(tagIds: {'a', 'silinmis'});
@@ -98,14 +122,21 @@ void main() {
         tagIds: {'a'},
         quickMemo: QuickMemoFilter.onlyQuickMemo,
       );
-      expect(filter.matches(_note(tags: ['a'], isQuickMemo: true), now), isTrue);
+      expect(
+        filter.matches(_note(tags: ['a'], isQuickMemo: true), now),
+        isTrue,
+      );
       expect(filter.matches(_note(tags: ['a']), now), isFalse);
       expect(filter.matches(_note(isQuickMemo: true), now), isFalse);
     });
   });
 
   group('InknoteModel.isQuickMemo', () {
-    Map<String, dynamic> json({String? title, bool? isQuickMemo, String? pdfPath}) => {
+    Map<String, dynamic> json({
+      String? title,
+      bool? isQuickMemo,
+      String? pdfPath,
+    }) => {
       'id': '1',
       'title': title ?? 'Not',
       'createdAt': DateTime(2026, 10, 5).toIso8601String(),
@@ -128,7 +159,10 @@ void main() {
     });
 
     test('PDF içeren ya da normal notlar hızlı not sayılmaz', () {
-      expect(InknoteModel.fromJson(json(title: 'Ders notu')).isQuickMemo, isFalse);
+      expect(
+        InknoteModel.fromJson(json(title: 'Ders notu')).isQuickMemo,
+        isFalse,
+      );
       expect(
         InknoteModel.fromJson(
           json(title: 'Quick Memo - belge.pdf', pdfPath: '/x/belge.pdf'),
@@ -147,9 +181,12 @@ void main() {
       expect(restored.colorValue, 0xFF1E88E5);
     });
 
-    test('palet renkleri birbirinden farklıdır (her etiket özel renk alır)', () {
-      final values = noteTagPalette.map((c) => c.toARGB32()).toSet();
-      expect(values.length, noteTagPalette.length);
-    });
+    test(
+      'palet renkleri birbirinden farklıdır (her etiket özel renk alır)',
+      () {
+        final values = noteTagPalette.map((c) => c.toARGB32()).toSet();
+        expect(values.length, noteTagPalette.length);
+      },
+    );
   });
 }

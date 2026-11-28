@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../../../data/models/inknote_model.dart';
@@ -23,7 +23,10 @@ class InteractiveTranscriptWidget extends StatelessWidget {
   void _copySegment(BuildContext context, TranscriptSegment segment) {
     Clipboard.setData(ClipboardData(text: segment.text));
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Kopyalandı'), duration: Duration(seconds: 1)),
+      const SnackBar(
+        content: Text('Kopyalandı'),
+        duration: Duration(seconds: 1),
+      ),
     );
   }
 

@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:collection';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:record/record.dart';
 
 /// Kayıt sırasında canlı genlik (amplitude) çubukları gösterir. [amplitudeStream]

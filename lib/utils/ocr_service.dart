@@ -1,6 +1,6 @@
 // ignore_for_file: avoid_print
 import 'dart:io' show Platform;
-import 'package:flutter/material.dart' hide Ink;
+import 'package:material_ui/material_ui.dart' hide Ink;
 import 'package:google_mlkit_digital_ink_recognition/google_mlkit_digital_ink_recognition.dart';
 import '../data/models/inknote_model.dart' as model;
 import 'windows_ocr_helper.dart';

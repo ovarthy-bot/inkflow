@@ -1,5 +1,6 @@
 {
     "cmake.sourceDirectory": "C:/Users/Onur/Documents/GitHub/inkflow/windows",
+    "cmake.configureOnOpen": false,
     "java.compile.nullAnalysis.mode": "automatic",
     "java.configuration.updateBuildConfiguration": "automatic"
 }

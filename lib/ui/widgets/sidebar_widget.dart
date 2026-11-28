@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
 import '../../providers/note_providers.dart';
@@ -59,18 +59,21 @@ class SidebarWidget extends ConsumerWidget {
               ],
             ),
           ),
-          
+
           // Notes List
           Expanded(
             child: Scrollbar(
               child: ListView.separated(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
                 itemCount: sortedNotes.length,
                 separatorBuilder: (context, index) => const SizedBox(height: 8),
                 itemBuilder: (context, index) {
                   final note = sortedNotes[index];
                   final isActive = activeNote?.id == note.id;
-  
+
                   return _NoteCard(
                     note: note,
                     isActive: isActive,
@@ -114,15 +117,15 @@ class _NoteCard extends StatelessWidget {
 
     return Card(
       elevation: 0,
-      color: isActive 
-        ? theme.colorScheme.primaryContainer 
-        : theme.colorScheme.surface,
+      color: isActive
+          ? theme.colorScheme.primaryContainer
+          : theme.colorScheme.surface,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(16),
         side: BorderSide(
-          color: isActive 
-            ? theme.colorScheme.primary.withValues(alpha: 0.5) 
-            : Colors.transparent,
+          color: isActive
+              ? theme.colorScheme.primary.withValues(alpha: 0.5)
+              : Colors.transparent,
           width: 1,
         ),
       ),
@@ -141,7 +144,9 @@ class _NoteCard extends StatelessWidget {
                     child: Text(
                       note.title.isNotEmpty ? note.title : 'Untitled',
                       style: theme.textTheme.titleMedium?.copyWith(
-                        fontWeight: isActive ? FontWeight.bold : FontWeight.w500,
+                        fontWeight: isActive
+                            ? FontWeight.bold
+                            : FontWeight.w500,
                       ),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
@@ -154,9 +159,11 @@ class _NoteCard extends StatelessWidget {
                     child: Padding(
                       padding: const EdgeInsets.all(4.0),
                       child: Icon(
-                        Icons.delete_outline, 
-                        size: 20, 
-                        color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.7),
+                        Icons.delete_outline,
+                        size: 20,
+                        color: theme.colorScheme.onSurfaceVariant.withValues(
+                          alpha: 0.7,
+                        ),
                       ),
                     ),
                   ),

@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -23,7 +23,10 @@ class _FakeNotes extends NotesNotifier {
 
   @override
   Future<void> updateNote(InknoteModel note) async {
-    state = [for (final n in state) if (n.id == note.id) note else n];
+    state = [
+      for (final n in state)
+        if (n.id == note.id) note else n,
+    ];
   }
 }
 
@@ -58,7 +61,14 @@ void main() {
     createdAt: DateTime(2026, 11, 8),
     updatedAt: DateTime(2026, 11, 8),
     texts: [
-      TextData(id: 't1', text: 'x', x: 0, y: 100, colorValue: 0xFF000000, fontSize: 12.0),
+      TextData(
+        id: 't1',
+        text: 'x',
+        x: 0,
+        y: 100,
+        colorValue: 0xFF000000,
+        fontSize: 12.0,
+      ),
     ],
   );
 
@@ -103,7 +113,7 @@ void main() {
 
   testWidgets(
     'VARDİYA RAPORU aktifken ana metin kutusunun klavye kelime önerisi '
-    'kapatılır',
+    'gösterilir',
     (tester) async {
       await pumpNote(
         tester,
@@ -113,13 +123,13 @@ void main() {
       await enterEditMode(tester);
 
       final field = tester.widget<TextField>(find.byType(TextField).first);
-      expect(field.enableSuggestions, isFalse);
+      expect(field.enableSuggestions, isTrue);
     },
   );
 
   testWidgets(
     'VARDİYA RAPORU pasifken ana metin kutusunun klavye kelime önerisi '
-    'normal şekilde açık kalır',
+    'kapalı kalır',
     (tester) async {
       await pumpNote(
         tester,
@@ -129,7 +139,7 @@ void main() {
       await enterEditMode(tester);
 
       final field = tester.widget<TextField>(find.byType(TextField).first);
-      expect(field.enableSuggestions, isTrue);
+      expect(field.enableSuggestions, isFalse);
     },
   );
 }

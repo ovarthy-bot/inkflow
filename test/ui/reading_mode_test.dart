@@ -1,5 +1,5 @@
 import 'dart:io';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -21,7 +21,10 @@ class _FakeNotes extends NotesNotifier {
 
   @override
   Future<void> updateNote(InknoteModel note) async {
-    state = [for (final n in state) if (n.id == note.id) note else n];
+    state = [
+      for (final n in state)
+        if (n.id == note.id) note else n,
+    ];
   }
 }
 
@@ -82,7 +85,8 @@ void main() {
       );
       await tester.pump();
 
-      final tapPoint = tester.getTopLeft(find.textContaining('Merhaba')) +
+      final tapPoint =
+          tester.getTopLeft(find.textContaining('Merhaba')) +
           const Offset(20, 10);
       await tester.tapAt(tapPoint);
       await tester.pump(const Duration(milliseconds: 100));
@@ -110,69 +114,69 @@ void main() {
     },
   );
 
-  testWidgets(
-    'Bir metin kutusu aktif düzenlenirken okuma moduna geçmek açık '
-    'oturumu hemen kapatır (klavye/EditableText kaybolur) ve metni korur; '
-    'yazmaya devam edilemez.',
-    (tester) async {
-      tester.view.physicalSize = const Size(900, 900);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+  testWidgets('Bir metin kutusu aktif düzenlenirken okuma moduna geçmek açık '
+      'oturumu hemen kapatır (klavye/EditableText kaybolur) ve metni korur; '
+      'yazmaya devam edilemez.', (tester) async {
+    tester.view.physicalSize = const Size(900, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
 
-      final note = InknoteModel(
-        id: 'n1',
-        createdAt: DateTime(2026, 11, 8),
-        updatedAt: DateTime(2026, 11, 8),
-        texts: [
-          TextData(
-            id: 't1',
-            text: 'Merhaba dünya',
-            x: 0,
-            y: 50,
-            colorValue: 0xFF000000,
-            fontSize: 12.0,
-          ),
-        ],
-      );
-
-      final container = ProviderContainer(
-        overrides: [
-          notesProvider.overrideWith(() => _FakeNotes([note])),
-          suggestionServiceProvider.overrideWith((ref) => SuggestionService()),
-        ],
-      );
-      addTearDown(container.dispose);
-      container.read(activeNoteProvider.notifier).setNote(note);
-
-      await tester.pumpWidget(
-        UncontrolledProviderScope(
-          container: container,
-          child: const MaterialApp(home: Scaffold(body: CanvasWidget())),
+    final note = InknoteModel(
+      id: 'n1',
+      createdAt: DateTime(2026, 11, 8),
+      updatedAt: DateTime(2026, 11, 8),
+      texts: [
+        TextData(
+          id: 't1',
+          text: 'Merhaba dünya',
+          x: 0,
+          y: 50,
+          colorValue: 0xFF000000,
+          fontSize: 12.0,
         ),
-      );
-      await tester.pump();
+      ],
+    );
 
-      final tapPoint = tester.getTopLeft(find.textContaining('Merhaba')) +
-          const Offset(20, 10);
-      await tester.tapAt(tapPoint);
-      await tester.pump(const Duration(milliseconds: 100));
-      await tester.tapAt(tapPoint);
-      await tester.pumpAndSettle();
+    final container = ProviderContainer(
+      overrides: [
+        notesProvider.overrideWith(() => _FakeNotes([note])),
+        suggestionServiceProvider.overrideWith((ref) => SuggestionService()),
+      ],
+    );
+    addTearDown(container.dispose);
+    container.read(activeNoteProvider.notifier).setNote(note);
 
-      expect(find.byType(EditableText), findsWidgets);
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: const MaterialApp(home: Scaffold(body: CanvasWidget())),
+      ),
+    );
+    await tester.pump();
 
-      // Hâlâ düzenleme açıkken (gerçek kullanımda: klavye hâlâ ekranda,
-      // kullanıcı yazmaya devam ediyor) okuma moduna geçiliyor.
-      container.read(canvasReadOnlyProvider.notifier).toggle();
-      await tester.pumpAndSettle();
+    final tapPoint =
+        tester.getTopLeft(find.textContaining('Merhaba')) +
+        const Offset(20, 10);
+    await tester.tapAt(tapPoint);
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.tapAt(tapPoint);
+    await tester.pumpAndSettle();
 
-      // Açık oturum hemen kapanmalı: artık hiçbir EditableText kalmamalı.
-      expect(find.byType(EditableText), findsNothing);
-      // Metin, oturum kapanırken kaydedilen hâliyle sayfada kalmalı.
-      expect(find.textContaining('Merhaba'), findsOneWidget);
-      expect(container.read(activeNoteProvider)!.texts.single.text,
-          'Merhaba dünya');
-    },
-  );
+    expect(find.byType(EditableText), findsWidgets);
+
+    // Hâlâ düzenleme açıkken (gerçek kullanımda: klavye hâlâ ekranda,
+    // kullanıcı yazmaya devam ediyor) okuma moduna geçiliyor.
+    container.read(canvasReadOnlyProvider.notifier).toggle();
+    await tester.pumpAndSettle();
+
+    // Açık oturum hemen kapanmalı: artık hiçbir EditableText kalmamalı.
+    expect(find.byType(EditableText), findsNothing);
+    // Metin, oturum kapanırken kaydedilen hâliyle sayfada kalmalı.
+    expect(find.textContaining('Merhaba'), findsOneWidget);
+    expect(
+      container.read(activeNoteProvider)!.texts.single.text,
+      'Merhaba dünya',
+    );
+  });
 }

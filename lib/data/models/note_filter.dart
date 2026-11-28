@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'inknote_model.dart';
 
 enum QuickMemoFilter { all, onlyQuickMemo, excludeQuickMemo }
@@ -69,7 +69,11 @@ class NoteFilter {
       case DateFilter.custom:
         final range = customRange;
         if (range == null) return true;
-        final start = DateTime(range.start.year, range.start.month, range.start.day);
+        final start = DateTime(
+          range.start.year,
+          range.start.month,
+          range.start.day,
+        );
         final endExclusive = DateTime(
           range.end.year,
           range.end.month,

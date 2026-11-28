@@ -1,6 +1,6 @@
 import 'dart:io';
 import 'dart:math';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../../data/models/inknote_model.dart';
 import '../../utils/image_manipulation_helper.dart';
 
@@ -95,7 +95,12 @@ class ImageTransformHit {
 
     if (selected) {
       final mw = menuWidth(showPaste: showPaste);
-      final menuRect = Rect.fromLTWH((w - mw) / 2, menuTopFor(img), mw, menuHeight);
+      final menuRect = Rect.fromLTWH(
+        (w - mw) / 2,
+        menuTopFor(img),
+        mw,
+        menuHeight,
+      );
       if (menuRect.contains(local)) {
         final relX = local.dx - menuRect.left - menuPadding;
         final index = (relX / menuBtn).floor().clamp(0, showPaste ? 4 : 3);
@@ -767,9 +772,7 @@ class _InPlaceCropOverlayState extends State<InPlaceCropOverlay> {
           // Karartma overlay
           Positioned.fill(
             child: IgnorePointer(
-              child: CustomPaint(
-                painter: _CropDimPainter(_crop),
-              ),
+              child: CustomPaint(painter: _CropDimPainter(_crop)),
             ),
           ),
 
@@ -833,7 +836,6 @@ class _InPlaceCropOverlayState extends State<InPlaceCropOverlay> {
     }).toList();
   }
 }
-
 
 class _CropDimPainter extends CustomPainter {
   final Rect crop;

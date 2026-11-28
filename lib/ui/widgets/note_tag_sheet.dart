@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../data/models/inknote_model.dart' as model;
 import '../../data/models/note_tag.dart';
@@ -70,11 +70,8 @@ class _NoteTagSheet extends ConsumerWidget {
                         ),
                       ],
                     ),
-                    onTap: () => _setTagOnNote(
-                      ref,
-                      tag,
-                      !note.tags.contains(tag.id),
-                    ),
+                    onTap: () =>
+                        _setTagOnNote(ref, tag, !note.tags.contains(tag.id)),
                     trailing: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
@@ -127,7 +124,11 @@ class _NoteTagSheet extends ConsumerWidget {
     _setTagOnNote(ref, tag, true);
   }
 
-  Future<void> _editTag(BuildContext context, WidgetRef ref, NoteTag tag) async {
+  Future<void> _editTag(
+    BuildContext context,
+    WidgetRef ref,
+    NoteTag tag,
+  ) async {
     final draft = await showDialog<_TagDraft>(
       context: context,
       builder: (_) => _TagEditDialog(existing: tag),
@@ -135,10 +136,16 @@ class _NoteTagSheet extends ConsumerWidget {
     if (draft == null) return;
     await ref
         .read(tagsProvider.notifier)
-        .updateTag(tag.copyWith(name: draft.name, colorValue: draft.colorValue));
+        .updateTag(
+          tag.copyWith(name: draft.name, colorValue: draft.colorValue),
+        );
   }
 
-  Future<void> _deleteTag(BuildContext context, WidgetRef ref, NoteTag tag) async {
+  Future<void> _deleteTag(
+    BuildContext context,
+    WidgetRef ref,
+    NoteTag tag,
+  ) async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -283,8 +290,7 @@ class _TagEditDialogState extends ConsumerState<_TagEditDialog> {
                     enabled:
                         _colorValue == color.toARGB32() ||
                         !_isUsed(color.toARGB32(), notifier),
-                    onTap: () =>
-                        setState(() => _colorValue = color.toARGB32()),
+                    onTap: () => setState(() => _colorValue = color.toARGB32()),
                   ),
               ],
             ),

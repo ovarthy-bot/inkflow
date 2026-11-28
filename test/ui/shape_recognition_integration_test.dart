@@ -2,7 +2,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -24,7 +24,10 @@ class _FakeNotes extends NotesNotifier {
 
   @override
   Future<void> updateNote(InknoteModel note) async {
-    state = [for (final n in state) if (n.id == note.id) note else n];
+    state = [
+      for (final n in state)
+        if (n.id == note.id) note else n,
+    ];
   }
 }
 
@@ -104,9 +107,11 @@ void main() {
       // merkez varsaymak yerine stroke'un KENDİ ortalama merkezine göre
       // tutarlılığı (tüm noktaların o merkeze EŞİT uzaklıkta olup olmadığını)
       // ölçüyoruz — bu, herhangi bir öteleme/ölçeklemeden bağımsızdır.
-      final cx = stroke.points.map((p) => p.x).reduce((a, b) => a + b) /
+      final cx =
+          stroke.points.map((p) => p.x).reduce((a, b) => a + b) /
           stroke.points.length;
-      final cy = stroke.points.map((p) => p.y).reduce((a, b) => a + b) /
+      final cy =
+          stroke.points.map((p) => p.y).reduce((a, b) => a + b) /
           stroke.points.length;
       final distances = [
         for (final p in stroke.points)
